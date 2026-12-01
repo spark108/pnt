@@ -13,14 +13,14 @@ static class TapChecks
 
     public static async Task Main()
     {
-        CheckSettings();
+        await CheckSettings();
         CheckFrameAndWire();
         await CheckRoutedEthernet();
         await CheckVpnFailover();
         Console.WriteLine("TAP checks passed.");
     }
 
-    static void CheckSettings()
+    static async Task CheckSettings()
     {
         var path = Path.Combine(Path.GetTempPath(), $"pnt-tap-test-{Guid.NewGuid():N}");
         Directory.CreateDirectory(path);
@@ -72,6 +72,13 @@ static class TapChecks
             first.AllocateTapOctets(a);
             second.MergeTap(new Message("sync", Tap: first.TapConfig(), TapAddresses: first.TapPool()));
             Require(second.TapPool()!.Octets[c] == 3 && second.TapPool()!.Octets[b] == 2, "New allocation did not replicate.");
+            var retired = first.Resolve(b)!;
+            await first.MergeState(new Message("sync", Nodes: [retired with { Removed = true, Version = retired.Version + 1 }]));
+            Require(first.Nodes().Any(node => node.Id == b && node.Removed), "The exclusion must remain available for synchronization.");
+            var activeRows = App.NodeRows(first, null);
+            Require(activeRows.Any(row => row[0].Value == a) &&
+                activeRows.All(row => row[0].Value != b && row[2].Value != "10.234.42.2"),
+                "The node list must omit excluded nodes and their TAP addresses.");
             Require(!TapControl.ValidSubnet("37.0.0.1/24") && !TapControl.ValidSubnet("37.0.0.0/16") && !TapControl.ValidSubnet("037.0.0.0/24"),
                 "Noncanonical prefixes were accepted.");
             Require(TapAdapter.Overlap([37,0,0], "37.0.0.12/32") && TapAdapter.Overlap([37,0,0], "37.0.0.0/8")

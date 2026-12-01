@@ -270,17 +270,16 @@ static class App
         var tapPings = tapSource?.Pings;
         var now = Now;
         var rows = new List<CliCell[]>();
-        foreach (var node in nodes)
+        foreach (var node in nodes.Where(node => !node.Removed))
         {
             var ping = source.Id == node.Id ? new PingReport(source.Id, node.Id, 0, Now, true, [source.Id])
                 : pings.FirstOrDefault(x => x.Source == source.Id && x.Target == node.Id);
-            var status = node.Removed ? "исключён"
-                : node.Updating && node.UpdatingSince > 0 && Now - node.UpdatingSince < 3600_000 ? "update"
+            var status = node.Updating && node.UpdatingSince > 0 && Now - node.UpdatingSince < 3600_000 ? "update"
                 : ping is not null ? $"{ping.Ms:0.0} ms" + (ping.Direct ? "" :
                     ping.Route is { Length: > 2 } route ? " через " + string.Join(" → ", route.Skip(1).SkipLast(1).Select(x => nodes.FirstOrDefault(n => n.Id == x)?.Name ?? x)) : " через другой узел")
                 : long.TryParse(db.Get("peer_sync_seen:"+node.Id),out var seen)&&Now-seen<30_000?"нет замера":"нет связи";
-            rows.Add([node.Id,node.Name,new(node.Ip,node.BehindNat?"grey":null),new(status,node.Removed||status=="нет связи"?"red":status is "update" or "нет замера"?"yellow":"green"),new(node.BehindNat?"NAT":"—",node.BehindNat?"cyan":"grey"),new(node.RelayEnabled?"да":"резерв",node.RelayEnabled?"green":"yellow")]);
-            if (!node.Removed && pool?.Octets.TryGetValue(node.Id, out var octet) == true)
+            rows.Add([node.Id,node.Name,new(node.Ip,node.BehindNat?"grey":null),new(status,status=="нет связи"?"red":status is "update" or "нет замера"?"yellow":"green"),new(node.BehindNat?"NAT":"—",node.BehindNat?"cyan":"grey"),new(node.RelayEnabled?"да":"резерв",node.RelayEnabled?"green":"yellow")]);
+            if (pool?.Octets.TryGetValue(node.Id, out var octet) == true)
             {
                 var tapIp = TapControl.Address(tap!.Subnet, octet).ToString();
                 var tapPing = tapPings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
