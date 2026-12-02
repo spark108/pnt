@@ -308,7 +308,7 @@ sealed partial class Store : IDisposable
     public void PutVpn(VpnServer value)
     {
         using var c=Open();using var q=c.CreateCommand();
-        q.CommandText="INSERT INTO vpn_servers VALUES($id,$json,$version) ON CONFLICT(id) DO UPDATE SET json=excluded.json,version=excluded.version WHERE excluded.version>vpn_servers.version";
+        q.CommandText=VpnServerSql;
         q.Parameters.AddWithValue("$id",value.Id);q.Parameters.AddWithValue("$json",JsonSerializer.Serialize(value,App.Json));q.Parameters.AddWithValue("$version",value.Version);q.ExecuteNonQuery();
     }
     const string VpnClientSql = "INSERT INTO vpn_clients(id,json,version) VALUES($id,$json,$version) ON CONFLICT(id) DO UPDATE SET json=CASE WHEN json_extract(vpn_clients.json,'$.cert')=json_extract(excluded.json,'$.cert') THEN json_set(excluded.json,'$.protectedIdentity',coalesce(json_extract(excluded.json,'$.protectedIdentity'),json_extract(vpn_clients.json,'$.protectedIdentity')),'$.deviceAuthority',coalesce(json_extract(vpn_clients.json,'$.deviceAuthority'),json_extract(excluded.json,'$.deviceAuthority'))) ELSE excluded.json END,version=excluded.version WHERE (excluded.version>vpn_clients.version OR (json_extract(excluded.json,'$.removed')=1 AND json_extract(vpn_clients.json,'$.removed')=0)) AND NOT (json_extract(vpn_clients.json,'$.removed')=1 AND json_extract(excluded.json,'$.removed')=0)";

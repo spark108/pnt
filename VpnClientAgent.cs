@@ -65,7 +65,9 @@ static class VpnClientAgent
             }
             if(action!="connect")throw new ArgumentException("Неизвестная операция клиента.");
             var target=root.GetProperty("server").GetString()??throw new ArgumentException("Сервер не выбран.");
-            var reply=await Request(profile,identity,"ensure",target);
+            var supportsSplit = root.TryGetProperty("splitPolicyVersion", out var version) && version.ValueKind == JsonValueKind.Number &&
+                version.TryGetInt32(out var number) && number == VpnSplit.ProtocolVersion;
+            var reply=await Request(profile,identity,"ensure",target, supportsSplit:supportsSplit);
             var config=JsonSerializer.Deserialize<VpnConfiguration>(reply.VpnPayload!,App.Json)!;
             var epoch=reply.DeviceEpoch??throw new IOException("Сервер не вернул поколение сессии устройства.");
             var initial=await Request(profile,identity,"stats",target,epoch:epoch);
@@ -77,7 +79,7 @@ static class VpnClientAgent
             var relay=new VpnRelay(async(avoid,ct)=>
             {
                 if(!profile.Entrypoints.Any(n=>!n.Removed&&n.Id!=avoid))return null;
-                return await Open(profile,identity,"udp",target,ct,avoid,epoch);
+                return await Open(profile,identity,"udp",target,ct,avoid,epoch,supportsSplit);
             },peer=>Output(new{status="routing",mode="relay",route=peer.RouteReady?.Hops,server=target}));
             long lastTraffic=0;
             var token=stop.Token;
@@ -124,7 +126,8 @@ static class VpnClientAgent
             }
             var endpoint=(IPEndPoint)local.Client.LocalEndPoint!;
             var native=Regex.Replace(config.Config,@"(?m)^Endpoint\s*=.*$","Endpoint = 127.0.0.1:"+endpoint.Port);
-            Output(new{ok=true,config=native,server=target,host=config.Host,mode="direct",entrypoints=profile.Entrypoints.Select(n=>n.Ip).Distinct().ToArray()});
+            Output(new{ok=true,config=native,server=target,host=config.Host,mode="direct",splitPolicy=config.SplitPolicy,
+                entrypoints=profile.Entrypoints.Select(n=>n.Ip).Distinct().ToArray()});
             var tasks=new[]{Upload(),DirectDownload(),Monitor(),relay.Run(async packet=>
             {
                 Volatile.Write(ref lastTraffic,Environment.TickCount64);
@@ -141,11 +144,11 @@ static class VpnClientAgent
         }
         catch(Exception e){Output(new{error=e.Message});return 1;}
     }
-    static async Task<Message> Request(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token=default,string? epoch=null)
+    static async Task<Message> Request(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token=default,string? epoch=null,bool supportsSplit=false)
     {
-        using var peer=await Open(profile,identity,action,target,token,epoch:epoch);return peer.RouteReady!;
+        using var peer=await Open(profile,identity,action,target,token,epoch:epoch,supportsSplit:supportsSplit);return peer.RouteReady!;
     }
-    static async Task<Peer> Open(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token,string? exclude=null,string? epoch=null)
+    static async Task<Peer> Open(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token,string? exclude=null,string? epoch=null,bool supportsSplit=false)
     {
         Exception? failure=null;
         var candidates=profile.Entrypoints.Where(n=>!n.Removed&&n.Id!=exclude).OrderBy(n=>n.Id!=target).ToArray();
@@ -158,7 +161,8 @@ static class VpnClientAgent
                 using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);timeout.CancelAfter(TimeSpan.FromSeconds(50));
                 peer=await Peer.ConnectRaw(node.Ip,node.Cert,identity,timeout.Token);
                 if(action=="udp")peer.EnableKeepAlive();
-                await Peer.Send(peer.Stream,new Message("vpn-client",profile.ClientId,Name:action,Target:target,DeviceEpoch:epoch)).WaitAsync(timeout.Token);
+                await Peer.Send(peer.Stream,new Message("vpn-client",profile.ClientId,Name:action,Target:target,DeviceEpoch:epoch,
+                    Command:action=="udp"?"vpn-keepalive-v1":null, SplitPolicyVersion:supportsSplit?VpnSplit.ProtocolVersion:null)).WaitAsync(timeout.Token);
                 var reply=await Peer.Read(peer.Stream).WaitAsync(timeout.Token);
                 if(reply?.Name=="vpn-device-denied")throw new UnauthorizedAccessException(reply.Error);
                 if(reply?.Type!="vpn-device-challenge"||reply.VpnPayload is null)throw new IOException(reply?.Error??"Обновите узел PNT: сервер не поддерживает привязку устройства.");

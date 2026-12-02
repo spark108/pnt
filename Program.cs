@@ -28,7 +28,7 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     string? Host = null, double? PingMs = null, bool Interactive = false,
     string? RequestId = null, long Deadline = 0, string[][]? Routes = null, PingReport[]? Links = null,
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
-    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null);
+    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null);
 
 static class App
 {
@@ -341,11 +341,11 @@ static class App
         return password.ToString();
     }
 
-    internal static async Task<string> Broadcast(Store db, X509Certificate2 cert)
+    internal static async Task<string> Broadcast(Store db, X509Certificate2 cert, VpnServer[]? vpnServers = null)
     {
         var self = db.Self()!;
         var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
-            Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool());
+            Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers);
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);
         var results = await Task.WhenAll(peers.Select(async node =>

@@ -153,13 +153,11 @@ sealed partial class Store
         {
             if (message.VpnServers is { Length: > 0 })
             {
-                var servers = Read<VpnServer>("vpn_servers").ToDictionary(s => s.Id);
                 foreach (var value in message.VpnServers)
                 {
-                    if (!VpnControl.Valid(value) || servers.TryGetValue(value.Id, out var old) && old.Version >= value.Version) continue;
-                    Execute("INSERT INTO vpn_servers VALUES($id,$json,$version) ON CONFLICT(id) DO UPDATE SET json=excluded.json,version=excluded.version WHERE excluded.version>vpn_servers.version",
+                    if (!VpnControl.Valid(value)) continue;
+                    Execute(VpnServerSql,
                         ("$id", value.Id), ("$json", JsonSerializer.Serialize(value, App.Json)), ("$version", value.Version));
-                    servers[value.Id] = value;
                 }
             }
             if (message.VpnClients is { Length: > 0 })

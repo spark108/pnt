@@ -61,6 +61,29 @@ static class VpnChecks
         using var db=new Store(Path.Combine(directory,"pnt.db"));var self=Certificate.Id(cert);
         db.Set("self",self);db.Set("cluster","test-cluster");db.Set("key_hash",new string('1',64));db.Put(new Node(self,"local","127.0.0.1",Certificate.Fingerprint(cert),App.Now));
         db.PutVpn(new VpnServer(self,"Test VPN",App.Now));
+        using (var splitReplica = new Store(Path.Combine(directory, "split-replica.db")))
+        {
+            var original = db.VpnServers().Single();
+            var stored = db.ChangeVpnSplit(self, old => VpnSplit.Change(old, "set", ["Example.COM.", "192.0.2.9/24", "2001:db8::/32"]));
+            Assert(stored.Targets.SequenceEqual(["example.com", "192.0.2.0/24", "2001:db8::/32"]), "Split destinations were not normalized");
+            var enforced = db.ChangeVpnSplit(self, old => VpnSplit.Change(old, "enable", ["all-except"]));
+            try { VpnControl.DemandSplitSupport(enforced, false); throw new Exception("A legacy client bypassed the policy"); }
+            catch (UnauthorizedAccessException) { }
+            VpnControl.DemandSplitSupport(enforced, true);
+            splitReplica.PutVpn(original with { Name = "Renamed", Version = original.Version + 1 });
+            await splitReplica.MergeState(new Message("sync", VpnServers: db.VpnServers().ToArray()));
+            Assert(splitReplica.VpnServers().Single() is { Name: "Renamed", SplitPolicy.Mode: "all-except" }, "Policy replication clobbered the server name");
+            var only = splitReplica.ChangeVpnSplit(self, old => VpnSplit.Change(old, "enable", ["only-listed"]));
+            var removed = splitReplica.ChangeVpnSplit(self, old => VpnSplit.Change(old, "remove", ["192.0.2.12/24"]));
+            Assert(removed.Mode == only.Mode && removed.Targets.SequenceEqual(["example.com", "2001:db8::/32"]), "Remove changed more than the exact normalized rule");
+            try { splitReplica.ChangeVpnSplit(self, old => VpnSplit.Change(old, "remove", removed.Targets)); throw new Exception("An empty policy was enabled"); }
+            catch (ArgumentException) { }
+            Assert(splitReplica.VpnServers().Single().SplitPolicy!.ChangeId == removed.ChangeId, "A failed removal changed the policy");
+            var disabled = splitReplica.ChangeVpnSplit(self, old => VpnSplit.Change(old, "disable", []));
+            VpnControl.DemandSplitSupport(disabled, false);
+            Assert(disabled.Mode is null && disabled.Targets.SequenceEqual(removed.Targets), "Disabling discarded split rules");
+            db.ChangeVpnSplit(self, old => VpnSplit.Change(VpnSplit.Change(old, "disable", []), "set", []));
+        }
         var originalOutput=Console.Out;
         try
         {
@@ -199,6 +222,11 @@ static class VpnChecks
         {
             var catalog=await Request(new Message("vpn-client",profile.ClientId,Name:"catalog"));
             Assert(catalog.Type=="vpn-result"&&catalog.VpnServers?.Single().Id==self,"Authorized catalog missing");
+            db.ChangeVpnSplit(self, old => VpnSplit.Change(VpnSplit.Change(old, "set", ["example.com"]), "enable", ["only-listed"]));
+            var splitDenied = await Request(new Message("vpn-client", profile.ClientId, Name: "ensure", Target: self));
+            Assert(splitDenied.Name == "vpn-device-denied" && splitDenied.Error?.Contains("обновите PNTVPN") == true,
+                "The entry point did not reject a legacy client before giving it the enforced configuration");
+            db.ChangeVpnSplit(self, old => VpnSplit.Change(old, "disable", []));
             const string notificationText = "Maintenance [test] <b>plain text</b>";
             var selector = CommandSelectors.Create(db, ["vpn", "client", "notif", "send", "*", notificationText]);
             Assert(selector?.Commands().Single()[4] == profile.ClientId, "Notification selector did not resolve the client");

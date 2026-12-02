@@ -21,6 +21,7 @@ static class CommandLine
         {
             var child = current.Subcommands.FirstOrDefault(c => c.Name == token);
             if(child is null&&current.Name=="node"&&!targetSeen&&(token=="*"||token.Length==16&&token.All(Uri.IsHexDigit))){targetSeen=true;continue;}
+            if (child is null && current.Name == "server" && !targetSeen && !token.StartsWith('-')) { targetSeen = true; continue; }
             if (child is null) { groupsOnly = false; break; }
             current = child;
         }
@@ -166,6 +167,49 @@ static class CommandLine
         Leaf("vpn server remove", "Исключить узел из каталога VPN.", [("node", "ID или имя узла.")]);
         Leaf("vpn server list", "Показать разрешённые VPN-серверы.");
         Leaf("vpn server status", "Состояние VPN и накопительная статистика подключений, клиентов и маршрутов.", [("node", "ID, имя или IP выходного узла.")]);
+        var vpnServer = groups["vpn server"];
+        var splitTarget = new Argument<string>("server") { Arity = ArgumentArity.ZeroOrOne, Description = "Сервер указывается перед split." };
+        vpnServer.Arguments.Add(splitTarget);
+        foreach (var command in vpnServer.Subcommands)
+            command.Validators.Add(result =>
+            {
+                if (result.GetValue(splitTarget) is not null) result.AddError("Сервер перед подкомандой указывается только для split.");
+            });
+        Group("vpn server split", "Политика раздельного туннелирования: pnt vpn server <server> split <команда>.");
+        foreach (var action in new[] { "enable", "disable", "set", "add", "remove", "show" })
+        {
+            var command = new Command(action, action switch
+            {
+                "enable" => "Включить выбранный режим.",
+                "disable" => "Отключить политику, сохранив список.",
+                "set" => "Заменить список адресов.",
+                "add" => "Добавить адреса в список.",
+                "remove" => "Удалить точные записи из списка.",
+                _ => "Показать режим и список адресов."
+            });
+            var mode = action == "enable" ? new Argument<string>("mode")
+            {
+                Arity = ArgumentArity.ExactlyOne,
+                Description = "all-except или only-listed."
+            } : null;
+            Argument<string[]>? values = action is "set" or "add" or "remove"
+                ? new("address")
+                {
+                    Arity = action == "set" ? ArgumentArity.ZeroOrMore : ArgumentArity.OneOrMore,
+                    Description = "IP, подсети CIDR или домены."
+                } : null;
+            if (mode is not null) command.Arguments.Add(mode);
+            if (values is not null) command.Arguments.Add(values);
+            command.Validators.Add(result =>
+            {
+                if (result.GetValue(splitTarget) is null) result.AddError("Укажите сервер перед split.");
+                if (mode is not null && result.GetValue(mode) is not ("all-except" or "only-listed"))
+                    result.AddError("Укажите all-except или only-listed.");
+            });
+            command.SetAction((result, _) => execute(["vpn", "server", result.GetValue(splitTarget)!, "split", action,
+                .. (mode is not null ? [result.GetValue(mode)!] : values is null ? [] : result.GetValue(values) ?? [])]));
+            groups["vpn server split"].Subcommands.Add(command);
+        }
         Leaf("vpn client create", "Создать клиента и экспортировать подписанный профиль доступа.", [("name", "Уникальное имя клиента.")],
             [("--servers", "VPN-узлы: id1,id2 или *,-id для всех кроме указанных. Требуется Y/N.", true), ("--out", "Путь нового файла .pnt; существующий файл не перезаписывается.", true)]);
         Leaf("vpn client get", "Выгрузить профиль доступа клиента в консоль или файл.", [("client", "ID или имя клиента.")],

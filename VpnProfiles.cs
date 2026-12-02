@@ -53,7 +53,8 @@ static class VpnProfiles
                 throw new IOException("Сохранённый ключ не соответствует клиенту.");
             if(credential.NotAfter.ToUniversalTime()<DateTime.UtcNow)throw new IOException("Срок действия ключа клиента истёк.");
             var nodes=db.Nodes().Where(n=>!n.Removed).ToArray();
-            var servers=db.VpnServers().Where(s=>!s.Removed&&client.Servers.Contains(s.Id)&&nodes.Any(n=>n.Id==s.Id)).ToArray();
+            var servers=db.VpnServers().Where(s=>!s.Removed&&client.Servers.Contains(s.Id)&&nodes.Any(n=>n.Id==s.Id))
+                .Select(s => s with { SplitPolicy = null }).ToArray();
             if(servers.Length==0)throw new ArgumentException("У клиента нет доступных VPN-серверов.");
             var profile=new VpnProfile(1,db.Get("cluster")!,client.Id,Convert.ToBase64String(identity),nodes,servers,Convert.ToBase64String(cert.RawData),"");
             using var signer=cert.GetECDsaPrivateKey()!;

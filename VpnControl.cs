@@ -6,20 +6,22 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
-record VpnServer(string Id,string Name,long Version,bool Removed=false);
+record VpnServer(string Id,string Name,long Version,bool Removed=false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VpnSplitPolicy? SplitPolicy = null);
 record VpnClient(string Id,string Name,string Cert,string[] Servers,long Version,bool Removed=false,string? ProtectedIdentity=null,string? DeviceAuthority=null);
 record VpnProfile(int Format,string Cluster,string ClientId,string Identity,Node[] Entrypoints,VpnServer[] Servers,string Issuer,string Signature);
-record VpnOperation(string Action,string? Client=null,string? Fingerprint=null,bool KeepAlive=false,string? DeviceKey=null,string? DeviceEpoch=null);
-record VpnConfiguration(string Config,string Host,int Port,string LocalHost,int LocalPort);
+record VpnOperation(string Action,string? Client=null,string? Fingerprint=null,bool KeepAlive=false,string? DeviceKey=null,string? DeviceEpoch=null,bool SupportsSplit=false);
+record VpnConfiguration(string Config,string Host,int Port,string LocalHost,int LocalPort,VpnSplitPolicy? SplitPolicy=null);
 record VpnStatistics(long Handshake,long Received,long Sent,bool Exists,bool? Connected=null,string? Mode=null,string? Address=null,string[]? Route=null);
 
 static class VpnControl
 {
     static bool Key(string? value)=>value is {Length:16}&&value.All(Uri.IsHexDigit);
-    public static bool Valid(VpnServer value)=>Key(value.Id)&&value.Name.Length is >0 and <=64&&value.Version>0;
+    public static bool Valid(VpnServer value)=>Key(value.Id)&&value.Name.Length is >0 and <=64&&value.Version>0&&VpnSplit.Valid(value.SplitPolicy);
     public static bool Valid(VpnClient value)=>Key(value.Id)&&value.Name.Length is >0 and <=64&&value.Cert.Length==64&&value.Cert.All(Uri.IsHexDigit)&&value.Servers.Length<=1024&&value.Servers.All(Key)&&value.Version>0&&(value.ProtectedIdentity is null||value.ProtectedIdentity.Length is >0 and <=32768)&&(value.DeviceAuthority is null||Key(value.DeviceAuthority));
     public static VpnClient FindClient(Store db,string name)
     {
@@ -33,12 +35,20 @@ static class VpnControl
     {
         var node=FindNode(db,name);return db.VpnServers().FirstOrDefault(s=>s.Id==node.Id&&!s.Removed)??throw new ArgumentException("На узле не разрешено использование VPN.");
     }
+    static VpnServer FindSplitServer(Store db, string name)
+    {
+        if (db.Resolve(name) is not null) return FindServer(db, name);
+        var matches = db.VpnServers().Where(s => !s.Removed && s.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && db.Resolve(s.Id) is not null).ToArray();
+        return matches is [var match] ? match : throw new ArgumentException("VPN-сервер не найден или имя неоднозначно; укажите ID.");
+    }
     public static bool Permitted(Store db,VpnClient client,string server)=>!client.Removed&&client.Servers.Contains(server)&&db.VpnServers().Any(s=>s.Id==server&&!s.Removed)&&db.Resolve(server)!=null&&db.Get("left")!="1"&&db.Self()?.Removed==false;
     public static async Task Command(Store db,X509Certificate2 cert,string[] args)
     {
         if(db.Self() is null||db.Get("left")=="1")throw new Exception("Сначала присоединитесь к кластеру.");
         switch(args)
         {
+            case ["server", var serverName, "split", var splitAction, .. var splitArguments]:
+                await VpnSplit.Command(db, cert, FindSplitServer(db, serverName), splitAction, splitArguments); break;
             case ["status",var targetName]:
                 await ServerStatus(db,cert,FindNode(db,targetName));break;
             case ["server","status",var targetName]:
@@ -299,6 +309,9 @@ static class VpnControl
         try
         {
             VpnDevices.VerifyOperation(db,operation);
+            var self = db.Get("self");
+            var policy = db.VpnServers().First(s => s.Id == self && !s.Removed).SplitPolicy;
+            DemandSplitSupport(policy, operation.SupportsSplit);
             if(db.Get("vpn_profile_epoch:"+operation.Client)!=operation.DeviceEpoch)
             {
                 await VpnAdapter.Run("reset",operation.Client,[],token);
@@ -307,9 +320,14 @@ static class VpnControl
             var output=await VpnAdapter.Run("ensure",operation.Client,[],token);
             VpnDevices.VerifyOperation(db,operation);
             var config=JsonSerializer.Deserialize<VpnConfiguration>(output,App.Json)!;
-            return config with{Host=db.Self()!.Ip,Config=config.Config.Replace("PNT_ENDPOINT",db.Self()!.Ip+":"+config.Port)};
+            return config with{Host=db.Self()!.Ip,Config=config.Config.Replace("PNT_ENDPOINT",db.Self()!.Ip+":"+config.Port),SplitPolicy=policy};
         }
         finally{gate.Release();}
+    }
+    internal static void DemandSplitSupport(VpnSplitPolicy? policy, bool supported)
+    {
+        if (policy?.Mode is not null && !supported)
+            throw new UnauthorizedAccessException("Для этого VPN-сервера обновите PNTVPN: сервер требует раздельное туннелирование.");
     }
     public static async Task ClientRequest(Store db,X509Certificate2 cert,Peer peer,Message request,CancellationToken token,TapService? tap=null)
     {
@@ -321,6 +339,10 @@ static class VpnControl
             if(request.Name is not ("catalog" or "notifications" or "ensure" or "udp" or "stats"))throw new UnauthorizedAccessException("Операция не разрешена клиенту.");
             var profileRequest = request.Name is "catalog" or "notifications";
             if(!profileRequest&&(request.Target is null||!Permitted(db,client,request.Target)))throw new UnauthorizedAccessException("Сервер не разрешён клиенту.");
+            var supportsSplit = request.SplitPolicyVersion == VpnSplit.ProtocolVersion;
+            var policy = request.Name is "ensure" or "udp"
+                ? db.VpnServers().FirstOrDefault(server => server.Id == request.Target && !server.Removed)?.SplitPolicy : null;
+            DemandSplitSupport(policy, supportsSplit);
             var deviceKey=await VpnDevices.Challenge(peer.Stream,request,timeout.Token);
             var deviceState=VpnDevices.Access(db,client,deviceKey,request.Name=="ensure"&&request.DeviceEpoch is null?"bind-device":profileRequest?"catalog-device":"check-device");
             if(!profileRequest&&(request.Name!="ensure"||request.DeviceEpoch is not null)&&request.DeviceEpoch!=deviceState.Epoch)throw new UnauthorizedAccessException("Сессия деавторизована. Подключитесь заново.");
@@ -348,7 +370,8 @@ static class VpnControl
             }
             if(request.Target is null||!Permitted(db,client,request.Target))throw new UnauthorizedAccessException("Сервер не разрешён клиенту.");
             if(request.Name is not ("ensure" or "udp" or "stats"))throw new UnauthorizedAccessException("Операция не разрешена клиенту.");
-            var op=new VpnOperation(request.Name,client.Id,client.Cert,request.Name=="udp"&&request.Command=="vpn-keepalive-v1",deviceKey,deviceState.Epoch);
+            var op=new VpnOperation(request.Name,client.Id,client.Cert,
+                request.Name=="udp" && request.Command=="vpn-keepalive-v1",deviceKey,deviceState.Epoch,supportsSplit);
             if(request.Name=="udp")
             {
                 using var outgoing=await new RouteTransport(db,cert).Connect(request.Target,cancellation:timeout.Token);
@@ -363,6 +386,9 @@ static class VpnControl
                 await VpnDatagrams.Relay(peer.Stream,outgoing.Stream,()=>db.HasDeviceEpoch(client.Id,deviceState.Epoch)&&db.VpnClients().Any(c=>c.Id==client.Id&&Permitted(db,c,request.Target)),token,keepAlive,path);return;
             }
             var result=await Query(db,cert,request.Target,op,timeout.Token);
+            if (request.Name == "ensure" && policy?.Mode is not null &&
+                JsonSerializer.Deserialize<VpnConfiguration>(result, App.Json)?.SplitPolicy is null)
+                throw new UnauthorizedAccessException("Выходной узел PNT не подтвердил политику раздельного туннелирования. Обновите выходной узел.");
             await Peer.Send(peer.Stream,new Message("vpn-result",VpnPayload:result,DeviceEpoch:deviceState.Epoch));
         }
         catch(Exception e){await Peer.Send(peer.Stream,new Message("error",Name:e is UnauthorizedAccessException or CryptographicException?"vpn-device-denied":null,Error:e.Message));}

@@ -29,6 +29,11 @@ async Task<(int Code, string Output)> Invoke(params string[] args)
 var rootHelp = await Invoke("--help");
 await Invoke("vpn","server","status","0123456789abcdef");Require(executed!.SequenceEqual(new[]{"vpn","server","status","0123456789abcdef"}),"VPN server status dispatch failed");
 Require((await Invoke("vpn","server","status")).Code!=0&&executed is null,"VPN server status accepted missing node");
+await Invoke("vpn", "server", "Amsterdam", "split", "remove", "api.example.com", "2001:db8::/32");
+Require(executed is ["vpn", "server", "Amsterdam", "split", "remove", "api.example.com", "2001:db8::/32"],
+    "VPN policy remove lost the server or the address list");
+Require((await Invoke("vpn", "server", "Amsterdam", "split", "enable", "invalid")).Code != 0 && executed is null, "VPN policy accepted an unknown mode");
+Require((await Invoke("vpn", "server", "split", "show")).Code != 0 && executed is null, "VPN policy accepted a missing server");
 foreach(var verb in new[]{"enable","disable","status"}){await Invoke("ftp",verb);Require(executed!.SequenceEqual(new[]{"ftp",verb}),"FTPS command dispatch failed");}
 Require((await Invoke("ftp","enable","extra")).Code!=0&&executed is null,"FTPS accepted unknown arguments");
 await Invoke("tap","enable","--subnet","10.234.42.0/24");
