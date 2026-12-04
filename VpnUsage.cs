@@ -38,9 +38,37 @@ static class VpnUsage
         catch(Exception e){Console.Error.WriteLine("pnt: VPN usage: "+e.Message);}
     }
 
-    internal static void Record(Store db,string node,IReadOnlyDictionary<string,VpnStatistics> samples,long now)
+    internal static void Record(Store db,string node,IReadOnlyDictionary<string,VpnStatistics> samples,long now) =>
+        db.RecordVpnUsage(node,samples,now);
+
+    internal static VpnUsageReport Read(Store db,long now) => db.ReadVpnUsage(now);
+
+    internal static void Print(Store db,VpnUsageReport report,long now)
     {
-        using var connection=db.Open();using var tx=connection.BeginTransaction(deferred:false);
+        var nodeNames=db.Nodes().ToDictionary(n=>n.Id,n=>n.Name);
+        var clientNames=db.VpnClients().ToDictionary(c=>c.Id,c=>c.Name);
+        string Date(long value)=>value==0?"—":DateTimeOffset.FromUnixTimeMilliseconds(value).ToString("u");
+        string Bytes(long value)=>$"{value:N0} Б";
+        string NodeName(string id)=>nodeNames.GetValueOrDefault(id,id);
+        string ClientName(string id)=>clientNames.GetValueOrDefault(id,id);
+        Console.WriteLine("Накопительная статистика подключений (наблюдения AmneziaWG)");
+        CliOutput.Table(["С начала (UTC)","Последний замер (UTC)","Подключений","Клиентов","Активно","Принято сервером","Отправлено сервером"],[[Date(report.Since),Date(report.Updated),report.Clients.Sum(c=>c.Connections).ToString(),report.Clients.Length.ToString(),report.Clients.Sum(c=>c.Active).ToString(),Bytes(report.Clients.Sum(c=>c.Received)),Bytes(report.Clients.Sum(c=>c.Sent))]]);
+        if(report.Since==0){Console.WriteLine("Наблюдения ещё не собраны службой выходного VPN-узла.");return;}
+        if(report.Updated==0||now-report.Updated>60_000)Console.WriteLine("Замеры устарели или недоступны; исторические данные сохранены.");
+        if(report.Clients.Length==0){Console.WriteLine("VPN-подключения пока не наблюдались.");return;}
+        CliOutput.Table(["Способ","Подключений"],[[CliOutput.Mode("прямое"),report.Clients.Sum(c=>c.Direct).ToString()],[CliOutput.Mode("транспорт"),report.Clients.Sum(c=>c.Relay).ToString()]]);
+        CliOutput.Table(["ID клиента","Имя","Подключений","Активно","Прямое","Транспорт","Принято","Отправлено","Последний раз (UTC)"],report.Clients.Select(c=>new CliCell[]{c.Client,ClientName(c.Client),c.Connections.ToString(),c.Active.ToString(),c.Direct.ToString(),c.Relay.ToString(),Bytes(c.Received),Bytes(c.Sent),Date(c.LastSeen)}));
+        CliOutput.Table(["Способ","Подключений","Принято","Отправлено","Маршрут (имя / ID)"],report.Routes.Select(r=>new CliCell[]{CliOutput.Mode(r.Mode=="relay"?"транспорт":"прямое"),r.Connections.ToString(),Bytes(r.Received),Bytes(r.Sent),string.Join(" → ",r.Route.Select(id=>NodeName(id)+" / "+id))}));
+        if(report.Nodes.Length>0)CliOutput.Table(["ID узла","Узел","Подключений","Клиентов","Вход","Транзит","Принято","Отправлено"],report.Nodes.Select(n=>new CliCell[]{n.Node,NodeName(n.Node),n.Connections.ToString(),n.Clients.ToString(),n.Entry.ToString(),n.Transit.ToString(),Bytes(n.Received),Bytes(n.Sent)}));
+        Console.WriteLine("Опрос каждые 15 с; перерыв более 180 с означает новое подключение. Способы и маршруты одного сеанса могут пересекаться. Трафик — с начала наблюдений; распределение по маршрутам приблизительное.");
+    }
+}
+
+sealed partial class Store
+{
+    internal void RecordVpnUsage(string node,IReadOnlyDictionary<string,VpnStatistics> samples,long now) => Write(connection =>
+    {
+        using var tx=connection.BeginTransaction(deferred:false);
         SqliteCommand Command(string sql,params (string,object?)[] values)
         {
             var command=connection.CreateCommand();command.Transaction=tx;command.CommandText=sql;
@@ -65,7 +93,7 @@ static class VpnUsage
             var deltaRx=known&&stats?.Exists==true?(rx>=old.Rx?rx-old.Rx:rx):0;
             var deltaTx=known&&stats?.Exists==true?(sent>=old.Tx?sent-old.Tx:sent):0;
             var session=old.Session;
-            if(session is not null&&(!connected||now-old.Time>SessionGap))
+            if(session is not null&&(!connected||now-old.Time>VpnUsage.SessionGap))
             {
                 Execute("UPDATE vpn_usage_sessions SET ended=last_seen WHERE id=$id AND ended=0",("$id",session));session=null;
             }
@@ -88,13 +116,13 @@ static class VpnUsage
         }
         Execute("INSERT INTO meta(k,v) VALUES('vpn_usage_updated',$now) ON CONFLICT(k) DO UPDATE SET v=excluded.v",("$now",now.ToString()));
         tx.Commit();
-    }
+    });
 
-    internal static VpnUsageReport Read(Store db,long now)
+    internal VpnUsageReport ReadVpnUsage(long now)
     {
-        using var connection=db.Open();using var tx=connection.BeginTransaction(deferred:true);
+        using var connection=OpenRead();using var tx=connection.BeginTransaction(deferred:true);
         SqliteCommand Command(string sql)
-        {var command=connection.CreateCommand();command.Transaction=tx;command.CommandText=sql;command.Parameters.AddWithValue("$minimum",now-SessionGap);return command;}
+        {var command=connection.CreateCommand();command.Transaction=tx;command.CommandText=sql;command.Parameters.AddWithValue("$minimum",now-VpnUsage.SessionGap);return command;}
         var clients=new List<VpnUsageClient>();var routes=new List<VpnUsageRoute>();var nodes=new List<VpnUsageNode>();long since=0,updated=0;
         using(var command=Command("SELECT v FROM meta WHERE k='vpn_usage_since'"))long.TryParse(command.ExecuteScalar() as string,out since);
         using(var command=Command("SELECT v FROM meta WHERE k='vpn_usage_updated'"))long.TryParse(command.ExecuteScalar() as string,out updated);
@@ -105,25 +133,5 @@ static class VpnUsage
         using(var command=Command("SELECT j.value,count(DISTINCT p.session),count(DISTINCT s.client),count(DISTINCT CASE WHEN j.key=0 THEN p.session END),count(DISTINCT CASE WHEN j.key>0 THEN p.session END),sum(p.received),sum(p.sent) FROM vpn_usage_paths p JOIN vpn_usage_sessions s ON s.id=p.session JOIN json_each(p.route) j WHERE p.mode='relay' AND (j.key=0 OR j.key<json_array_length(p.route)-1) GROUP BY j.value ORDER BY count(DISTINCT p.session) DESC,j.value"))
         using(var reader=command.ExecuteReader())while(reader.Read())nodes.Add(new(reader.GetString(0),reader.GetInt64(1),reader.GetInt64(2),reader.GetInt64(3),reader.GetInt64(4),reader.GetInt64(5),reader.GetInt64(6)));
         tx.Commit();return new(since,updated,clients.ToArray(),routes.ToArray(),nodes.ToArray());
-    }
-
-    internal static void Print(Store db,VpnUsageReport report,long now)
-    {
-        var nodeNames=db.Nodes().ToDictionary(n=>n.Id,n=>n.Name);
-        var clientNames=db.VpnClients().ToDictionary(c=>c.Id,c=>c.Name);
-        string Date(long value)=>value==0?"—":DateTimeOffset.FromUnixTimeMilliseconds(value).ToString("u");
-        string Bytes(long value)=>$"{value:N0} Б";
-        string NodeName(string id)=>nodeNames.GetValueOrDefault(id,id);
-        string ClientName(string id)=>clientNames.GetValueOrDefault(id,id);
-        Console.WriteLine("Накопительная статистика подключений (наблюдения AmneziaWG)");
-        CliOutput.Table(["С начала (UTC)","Последний замер (UTC)","Подключений","Клиентов","Активно","Принято сервером","Отправлено сервером"],[[Date(report.Since),Date(report.Updated),report.Clients.Sum(c=>c.Connections).ToString(),report.Clients.Length.ToString(),report.Clients.Sum(c=>c.Active).ToString(),Bytes(report.Clients.Sum(c=>c.Received)),Bytes(report.Clients.Sum(c=>c.Sent))]]);
-        if(report.Since==0){Console.WriteLine("Наблюдения ещё не собраны службой выходного VPN-узла.");return;}
-        if(report.Updated==0||now-report.Updated>60_000)Console.WriteLine("Замеры устарели или недоступны; исторические данные сохранены.");
-        if(report.Clients.Length==0){Console.WriteLine("VPN-подключения пока не наблюдались.");return;}
-        CliOutput.Table(["Способ","Подключений"],[[CliOutput.Mode("прямое"),report.Clients.Sum(c=>c.Direct).ToString()],[CliOutput.Mode("транспорт"),report.Clients.Sum(c=>c.Relay).ToString()]]);
-        CliOutput.Table(["ID клиента","Имя","Подключений","Активно","Прямое","Транспорт","Принято","Отправлено","Последний раз (UTC)"],report.Clients.Select(c=>new CliCell[]{c.Client,ClientName(c.Client),c.Connections.ToString(),c.Active.ToString(),c.Direct.ToString(),c.Relay.ToString(),Bytes(c.Received),Bytes(c.Sent),Date(c.LastSeen)}));
-        CliOutput.Table(["Способ","Подключений","Принято","Отправлено","Маршрут (имя / ID)"],report.Routes.Select(r=>new CliCell[]{CliOutput.Mode(r.Mode=="relay"?"транспорт":"прямое"),r.Connections.ToString(),Bytes(r.Received),Bytes(r.Sent),string.Join(" → ",r.Route.Select(id=>NodeName(id)+" / "+id))}));
-        if(report.Nodes.Length>0)CliOutput.Table(["ID узла","Узел","Подключений","Клиентов","Вход","Транзит","Принято","Отправлено"],report.Nodes.Select(n=>new CliCell[]{n.Node,NodeName(n.Node),n.Connections.ToString(),n.Clients.ToString(),n.Entry.ToString(),n.Transit.ToString(),Bytes(n.Received),Bytes(n.Sent)}));
-        Console.WriteLine("Опрос каждые 15 с; перерыв более 180 с означает новое подключение. Способы и маршруты одного сеанса могут пересекаться. Трафик — с начала наблюдений; распределение по маршрутам приблизительное.");
     }
 }

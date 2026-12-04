@@ -120,7 +120,11 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
                 catch (Exception e)
                 {
                     var error = e.GetBaseException().Message;
-                    Status(epoch, address, null, "резервный транспорт", error[..Math.Min(error.Length, 1024)], []);
+                    try { Status(epoch, address, null, "резервный транспорт", error[..Math.Min(error.Length, 1024)], []); }
+                    catch (Microsoft.Data.Sqlite.SqliteException statusError)
+                    {
+                        Console.Error.WriteLine("pnt: TAP status: " + statusError.Message);
+                    }
                 }
                 await Task.Delay(2500, token);
             }

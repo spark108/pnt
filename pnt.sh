@@ -209,7 +209,7 @@ install_remote() {
     # Keep the cluster credential off command lines, disk and operation logs.
     remote_identity=$(remote_ssh 'pnt _node-provision identity')
     connection_bundle=$(printf '%s\n' "$remote_identity" | "$BIN" _node-provision export)
-    printf '%s\n' "$connection_bundle" | remote_ssh 'set -e; systemctl stop pnt.service; trap "systemctl start pnt.service" EXIT; pnt _node-provision import'
+    printf '%s\n' "$connection_bundle" | remote_ssh 'pnt _node-provision import'
     unset connection_bundle remote_identity
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
     begin_stage 'Новый узел подключён к кластеру'

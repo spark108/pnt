@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Diagnostics;
 
@@ -21,7 +22,7 @@ static class LocalAccess
                 var groups=new uint[count];
                 if(getegid()!=gid && (getgroups(count,groups)<0 || !groups.Contains(gid)))throw Denied();
             }
-            umask(7); // Shared state stays writable by pnt, never by other users.
+            umask(7);
             return;
         }
         if(OperatingSystem.IsWindows()) {DemandWindows();return;}
@@ -50,9 +51,14 @@ static class LocalAccess
             if(getgrnam("pnt")==IntPtr.Zero)Run("/usr/sbin/groupadd","--system","pnt");
             Directory.CreateDirectory(App.Dir);
             Run("chown","root:pnt",App.Dir);
-            Run("chmod","2770",App.Dir);
             Run("find",App.Dir,"-xdev","-type","d","-exec","chgrp","pnt","{}","+","-exec","chmod","2770","{}","+");
-            Run("find",App.Dir,"-xdev","-type","f","-exec","chgrp","pnt","{}","+","-exec","chmod","g+rwX,o-rwx","{}","+");
+            Run("find", App.Dir, "-xdev", "-type", "f",
+                "!", "-path", Path.Combine(App.Dir, "pnt.db"),
+                "!", "-path", Path.Combine(App.Dir, "pnt.db-*"),
+                "!", "-path", Path.Combine(App.Dir, "core.lock"),
+                "-exec", "chgrp", "pnt", "{}", "+", "-exec", "chmod", "g+rwX,o-rwx", "{}", "+");
+            Run("chmod", "3770", App.Dir);
+            RestrictDatabaseFiles(Path.Combine(App.Dir, "pnt.db"));
             if(Directory.Exists(App.ConfigDir))
             {
                 Run("chown","root:pnt",App.ConfigDir);Run("chmod","2750",App.ConfigDir);
@@ -64,6 +70,42 @@ static class LocalAccess
             }
         }
         else if(OperatingSystem.IsWindows())PrepareWindows();
+    }
+
+    internal static void ProtectDatabase(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        if (!File.Exists(path))
+        {
+            using var database = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+            });
+        }
+        RestrictDatabaseFiles(path);
+    }
+
+    [SupportedOSPlatform("linux")]
+    static void RestrictDatabaseFiles(string path)
+    {
+        foreach (var file in new[] { path, path + "-wal", path + "-shm", path + "-journal", Path.Combine(App.Dir, "core.lock") })
+        {
+            if (!File.Exists(file)) continue;
+            Run("chown", "root:pnt", file);
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    internal static void AllowGroupRead(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var group = (SecurityIdentifier)new NTAccount(Environment.MachineName, "PNTAdmin").Translate(typeof(SecurityIdentifier));
+        var file = new FileInfo(path);
+        var acl = file.GetAccessControl(AccessControlSections.Access);
+        acl.SetAccessRule(new FileSystemAccessRule(group, FileSystemRights.Read, AccessControlType.Allow));
+        file.SetAccessControl(acl);
     }
 
     [SupportedOSPlatform("windows")]

@@ -65,13 +65,32 @@ foreach (var path in Directory.EnumerateFileSystemEntries(fixture, "*", SearchOp
     FileSystemSecurity security = isDirectory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
     var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
     if (!security.AreAccessRulesProtected || rules.Any(r => r.AccessControlType != AccessControlType.Allow || r.IsInherited)) throw new Exception("Unprotected ACL: " + path);
-    foreach (var (sid, rights) in new[] { (identity.Value, FileSystemRights.FullControl), ("S-1-5-18", FileSystemRights.FullControl), (group.Value, FileSystemRights.Modify) })
+    var required = new List<(string Sid, FileSystemRights Rights, InheritanceFlags Inherit)>
+    {
+        (identity.Value, FileSystemRights.FullControl, isDirectory ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None),
+        ("S-1-5-18", FileSystemRights.FullControl, isDirectory ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None)
+    };
+    if (path == fixture)
+        required.Add((group.Value, FileSystemRights.ReadAndExecute | FileSystemRights.Write, InheritanceFlags.None));
+    else if (!path.StartsWith(database, StringComparison.OrdinalIgnoreCase))
+        required.Add((group.Value, FileSystemRights.Modify, isDirectory ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None));
+    foreach (var (sid, rights, inherit) in required)
     {
         var rule = rules.Single(r => r.IdentityReference.Value == sid);
         if ((rule.FileSystemRights & rights) != rights || rule.PropagationFlags != PropagationFlags.None ||
-            rule.InheritanceFlags != (isDirectory ? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit : InheritanceFlags.None)) throw new Exception("Wrong ACL: " + path);
+            rule.InheritanceFlags != inherit) throw new Exception("Wrong ACL: " + path);
     }
-    if (rules.Length != 3) throw new Exception("Unexpected access: " + path);
+    if (rules.Length != required.Count) throw new Exception("Unexpected access: " + path);
+}
+var nextSidecar = Path.Combine(fixture, "pnt.db-journal");
+File.WriteAllText(nextSidecar, "new private sidecar");
+AssertPrivate(nextSidecar);
+File.Delete(nextSidecar);
+void AssertPrivate(string path)
+{
+    var rules = new FileInfo(path).GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier));
+    if (rules.Cast<FileSystemAccessRule>().Any(rule => rule.IdentityReference.Value == group.Value))
+        throw new Exception("A new database file inherited the CLI group's access.");
 }
 if (!wal.SequenceEqual(ReadShared(database + "-wal")) || !shm.SequenceEqual(ReadShared(database + "-shm")) ||
     !File.ReadAllBytes(certificate).SequenceEqual(new byte[] { 1, 2, 3, 4 }) || File.ReadAllText(protectedFile) != "preserve me") throw new Exception("State changed during repair.");

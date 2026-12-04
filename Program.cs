@@ -6,7 +6,6 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
@@ -28,7 +27,7 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     string? Host = null, double? PingMs = null, bool Interactive = false,
     string? RequestId = null, long Deadline = 0, string[][]? Routes = null, PingReport[]? Links = null,
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
-    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null);
+    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null);
 
 static class App
 {
@@ -60,21 +59,31 @@ static class App
         {
             if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_vpn-server-setup" or "_node-provision") return await Execute(a);
             LocalAccess.Demand();
-            var clustered = false;
-            if(a.Length==0 || a[0] is "node" or "help" or "--help" or "-h" or "-?")
-            {
-                var path=Path.Combine(Dir,"pnt.db");
-                if(File.Exists(path))
-                {
-                    using var connection=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path,Mode=SqliteOpenMode.ReadOnly,Pooling=false}.ToString());
-                    connection.Open();using var command=connection.CreateCommand();
-                    command.CommandText="SELECT v FROM meta WHERE k='cluster'";
-                    clustered=command.ExecuteScalar() is string;
-                }
-            }
+            var clustered = (a.Length == 0 || a[0] is "help" or "--help" or "-h" or "-?" ||
+                             a[0] == "node" && (a.Length == 1 || a.Any(arg => arg is "--help" or "-h" or "-?"))) &&
+                            ClusteredForHelp();
             return await CommandLine.Run(a, Execute, clustered);
         }
         catch (Exception e) { CliOutput.Error("pnt: " + e.GetBaseException().Message); return 1; }
+    }
+
+    static bool ClusteredForHelp()
+    {
+        try
+        {
+            using var cert = LoadServiceCertificate();
+            using var db = Store.Connect(cert);
+            return db.Get("cluster") is not null;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    static X509Certificate2 LoadServiceCertificate()
+    {
+        var path = Path.Combine(Dir, "node.pfx");
+        if (!File.Exists(path)) throw new IOException("Сначала запустите службу PNT.");
+        return Certificate.LoadExisting(path);
     }
 
     static async Task<int> Execute(string[] a)
@@ -88,10 +97,24 @@ static class App
 
             if(a is ["update","--check"])return await Management.CheckUpdate();
             if(a is ["install"] or ["update"])return await Management.Local(a[0]);
-            if(OperatingSystem.IsWindows() && a is ["serve"])LocalAccess.Prepare();
-            Directory.CreateDirectory(Dir);
-            using var db = new Store(Path.Combine(Dir, "pnt.db"));
-            var cert = Certificate.Load(Path.Combine(Dir, "node.pfx"));
+            if (a is ["serve"])
+            {
+                LocalAccess.DemandAdministrator();
+                Directory.CreateDirectory(Dir);
+                using var owner = Store.AcquireOwnership(Dir);
+                if (OperatingSystem.IsWindows()) LocalAccess.Prepare();
+                var databasePath = Path.Combine(Dir, "pnt.db");
+                LocalAccess.ProtectDatabase(databasePath);
+                using var local = new Store(databasePath);
+                var identityPath = Path.Combine(Dir, "node.pfx");
+                using var identity = Certificate.Load(identityPath);
+                LocalAccess.AllowGroupRead(identityPath);
+                if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity);
+                else await new Service(local, identity).Run();
+                return 0;
+            }
+            using var cert = LoadServiceCertificate();
+            using var db = Store.Connect(cert);
             if(a is ["_node-provision",var provisionAction]){await Provisioning.Run(db,cert,provisionAction);return 0;}
             var selectorPlan=CommandSelectors.Create(db,a);
             if(selectorPlan is null)return await ExecuteResolved(db,cert,a);
@@ -111,9 +134,6 @@ static class App
             case ["node","relay",var action,..var relayArgs]:await NodeManagement.Relay(db,cert,action,relayArgs);break;
             case ["cesium", .. var cesiumArgs]:await CesiumControl.Command(db,cesiumArgs);break;
             case ["install", "-r", var remoteHost]: return await Management.Remote(db, cert, remoteHost);
-            case ["serve"]:
-                if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(db,cert);
-                else await new Service(db, cert).Run(); break;
             case ["identity"]: Console.WriteLine(me); break;
             case ["identity", "--fingerprint"]: Console.WriteLine(Certificate.Fingerprint(cert));break;
             case ["node", "status"]:

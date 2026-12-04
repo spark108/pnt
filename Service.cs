@@ -88,6 +88,15 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
+        if (request.Type == LocalStore.RequestType)
+        {
+            if (peer.RemoteAddress is { } address && IPAddress.IsLoopback(address) && peer.RemoteId == id &&
+                peer.RemoteFingerprint == Certificate.Fingerprint(cert))
+                await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else
+                await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному хранилищу запрещён."));
+            return;
+        }
         if(request.Type=="enroll"){await Enrollment.Receive(db,cert,peer,request,stop.Token);return;}
         if (request.Type == "join") { await Join(peer, request); return; }
         if(request.Type=="vpn-client") {await VpnControl.ClientRequest(db,cert,peer,request,stop.Token,tap);return;}

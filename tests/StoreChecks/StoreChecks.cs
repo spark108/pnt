@@ -7,7 +7,7 @@ static class StoreChecks
     const string A = "aaaaaaaaaaaaaaaa", B = "bbbbbbbbbbbbbbbb", C = "cccccccccccccccc";
     static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
     static long Version(SqliteConnection c) { using var q = c.CreateCommand(); q.CommandText = "PRAGMA data_version"; return Convert.ToInt64(q.ExecuteScalar()); }
-    static void Execute(Store db, string sql) { using var c = db.Open(); using var q = c.CreateCommand(); q.CommandText = sql; q.ExecuteNonQuery(); }
+    static void Execute(SqliteConnection connection, string sql) { using var q = connection.CreateCommand(); q.CommandText = sql; q.ExecuteNonQuery(); }
 
     public static async Task Main(string[] args)
     {
@@ -16,7 +16,8 @@ static class StoreChecks
         Directory.CreateDirectory(directory);
         try
         {
-            using var db = new Store(Path.Combine(directory, "node;sync.db"));
+            var path = Path.Combine(directory, "node;sync.db");
+            using var db = new Store(path);
             var now = App.Now;
             var a = new Node(A, "A", "192.0.2.1", new string('A', 64), now);
             var b = new Node(B, "B", "192.0.2.2", new string('B', 64), now);
@@ -26,7 +27,8 @@ static class StoreChecks
             var rate = new LinkTrafficReport(A, B, 1024, 2048, now, 5000);
             var message = new Message("sync", Nodes: [a, b], Rules: [rule], VpnServers: [new(A, "VPN", now)], VpnClients: [client],
                 Pings: [ping], Links: [ping], Traffic: [rate]);
-            using var observer = db.Open();
+            using var observer = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+            observer.Open();
             var before = Version(observer);
             await db.MergeState(message);
             Assert(Version(observer) == before + 1, "A full sync was not committed as one transaction");
@@ -54,7 +56,15 @@ static class StoreChecks
             await db.MergeState(new Message("sync", Traffic: [rate with { SentBytesPerSecond = 1, Updated = now + 30 }]));
             Assert(db.Traffic().Single().SentBytesPerSecond == 4096, "Remote gossip replaced local traffic measurements");
 
-            Execute(db, "CREATE TRIGGER fail_sync BEFORE INSERT ON rules BEGIN SELECT RAISE(ABORT,'injected failure'); END");
+            var tap = new Message("sync", TapStatuses:
+                [new(A, null, null, null, "one", null, now, []), new(B, null, null, null, "two", null, now, [])]);
+            before = Version(observer);
+            db.MergeTap(tap);
+            Assert(Version(observer) == before + 1 && db.TapStatuses().Length == 2, "TAP synchronization was not committed as one update");
+            db.MergeTap(tap);
+            Assert(Version(observer) == before + 1, "Duplicate TAP reports rewrote the database");
+
+            Execute(observer, "CREATE TRIGGER fail_sync BEFORE INSERT ON rules BEGIN SELECT RAISE(ABORT,'injected failure'); END");
             try
             {
                 await db.MergeState(new Message("sync", Nodes: [a with { Name = "rollback", Version = now + 100 }], Rules: [rule with { Version = now + 100 }]));
@@ -62,7 +72,7 @@ static class StoreChecks
             }
             catch (SqliteException) { }
             Assert(db.Resolve(A)!.Name == "new", "A failed sync left partially committed records");
-            Execute(db, "DROP TRIGGER fail_sync");
+            Execute(observer, "DROP TRIGGER fail_sync");
             using (var cancelled = new CancellationTokenSource())
             {
                 cancelled.Cancel();
@@ -74,8 +84,53 @@ static class StoreChecks
             await db.MergeState(message with { Nodes = [b with { Version = now + 1000 }], Rules = [rule with { Version = now + 1000 }],
                 VpnClients = [client with { Version = now + 1000 }] });
             Assert(db.Nodes().Single(n => n.Id == B).Removed && db.Rules().Single().Removed && db.VpnClients().Single().Removed, "Stale resurrection defeated tombstones");
+            await CheckLocalAccess(directory, db);
             Console.WriteLine("PASS: one-commit sync, unchanged gossip performs no writes, concurrent freshness, immutable identities, validation, rollback, cancellation, tombstones and pooled file cleanup");
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    static async Task CheckLocalAccess(string directory, Store db)
+    {
+        Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL", "0");
+        using var owner = Store.AcquireOwnership(directory);
+        try
+        {
+            using var duplicate = Store.AcquireOwnership(directory);
+            throw new Exception("Two services opened the same store");
+        }
+        catch (IOException) { }
+        using var cert = Certificate.Load(Path.Combine(directory, "node.pfx"));
+        using var unrelated = Certificate.Load(Path.Combine(directory, "other.pfx"));
+        var service = new Service(db, cert, 0);
+        var running = service.Run();
+        try
+        {
+            using var client = Store.Connect(cert, service.ControlPort);
+            Assert(client.Get("unassigned") is null && client.Nodes().Count == db.Nodes().Count, "Remote store reads failed");
+            client.Set("through-core", "yes");
+            Assert(db.Get("through-core") == "yes", "Remote write missed the owner");
+            client.PutVpnNotification(new(Guid.NewGuid().ToString("N"), C, "sample", App.Now));
+            Assert(client.VpnNotifications().Single().Value.Text == "sample", "Remote notification data was lost");
+            await Task.WhenAll(Enumerable.Range(0, 32).Select(i => Task.Run(() =>
+            {
+                using var connection = Store.Connect(cert, service.ControlPort);
+                connection.ChangeRoutes(C, routes =>
+                {
+                    routes.Add(new CachedRoute(C, [A, C], i, App.Now, 0, 0, 0));
+                    return routes;
+                });
+            }))).WaitAsync(TimeSpan.FromSeconds(45));
+            Assert(db.Routes(C).Count == 32, "Concurrent remote changes lost route data");
+            using var foreign = await Peer.ConnectRaw("127.0.0.1", Certificate.Fingerprint(cert), unrelated, port: service.ControlPort);
+            await Peer.Send(foreign.Stream, new Message(LocalStore.RequestType, Command: nameof(Store.Nodes),
+                StoreData: System.Text.Json.JsonSerializer.SerializeToElement(Array.Empty<string>())));
+            Assert((await Peer.Read(foreign.Stream))?.Type == "error", "A different certificate obtained local store access");
+        }
+        finally { service.Stop(); await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        using var offline = Store.Connect(cert, service.ControlPort);
+        try { offline.Get("through-core"); throw new Exception("Unavailable core did not reject a read"); }
+        catch (IOException) { }
+        Console.WriteLine("PASS: exclusive owner, local TLS reads and writes, concurrent compare-and-swap, rejected foreign identity");
     }
 }

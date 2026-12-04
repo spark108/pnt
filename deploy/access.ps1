@@ -21,7 +21,11 @@ function Set-PntDirectoryAcl {
         foreach($sid in @([Security.Principal.SecurityIdentifier]::new('S-1-5-18'),$AdministratorSid)){
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
         }
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($GroupSid,[Security.AccessControl.FileSystemRights]::Modify,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+        if($Path -eq $directory){
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($GroupSid,[Security.AccessControl.FileSystemRights]'ReadAndExecute,Write',[Security.AccessControl.AccessControlType]::Allow))
+        }elseif([IO.Path]::GetDirectoryName($Path) -ne $directory -or [IO.Path]::GetFileName($Path) -notin @('pnt.db','pnt.db-wal','pnt.db-shm','pnt.db-journal','core.lock')){
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($GroupSid,[Security.AccessControl.FileSystemRights]::Modify,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+        }
         # Persist only the DACL. Set-Acl can also attempt to write the SACL and require SeSecurityPrivilege.
         function Write-PntAcl {
             if($IsDirectory){[IO.Directory]::SetAccessControl($Path,$acl)}else{[IO.File]::SetAccessControl($Path,$acl)}

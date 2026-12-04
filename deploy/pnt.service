@@ -15,7 +15,7 @@ Restart=on-failure
 RestartSec=3
 WorkingDirectory=/var/lib/pnt
 StateDirectory=pnt
-StateDirectoryMode=2770
+StateDirectoryMode=3770
 UMask=0007
 NoNewPrivileges=true
 

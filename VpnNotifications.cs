@@ -20,19 +20,25 @@ sealed partial class Store
 
     internal void PutVpnNotification(VpnNotification value)
     {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = InsertVpnNotification;
-        command.Parameters.AddWithValue("$id", value.Id);
-        command.Parameters.AddWithValue("$client", value.Client);
-        command.Parameters.AddWithValue("$text", value.Text);
-        command.Parameters.AddWithValue("$created", value.Created);
-        command.ExecuteNonQuery();
+        if (remote is not null) { remote.Call(nameof(PutVpnNotification), value); return; }
+        Write(connection =>
+        {
+            using var command = connection.CreateCommand();
+            command.CommandText = InsertVpnNotification;
+            command.Parameters.AddWithValue("$id", value.Id);
+            command.Parameters.AddWithValue("$client", value.Client);
+            command.Parameters.AddWithValue("$text", value.Text);
+            command.Parameters.AddWithValue("$created", value.Created);
+            command.ExecuteNonQuery();
+        });
     }
 
     internal (long Sequence, VpnNotification Value)[] VpnNotifications(long after = 0, string? client = null, int limit = int.MaxValue)
     {
-        using var connection = Open();
+        if (remote is not null)
+            return remote.Call<VpnNotificationRow[]>(nameof(VpnNotifications), after, client, limit)
+                .Select(row => (row.Sequence, row.Value)).ToArray();
+        using var connection = OpenRead();
         using var command = connection.CreateCommand();
         command.CommandText = client is null
             ? "SELECT seq,id,client,text,created FROM vpn_notifications WHERE seq>$after ORDER BY seq LIMIT $limit"

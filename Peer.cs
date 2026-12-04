@@ -14,7 +14,7 @@ static class Certificate
     public static string Id(X509Certificate2 cert) => Convert.ToHexString(SHA256.HashData(cert.GetPublicKey()))[..16].ToLowerInvariant();
     public static X509Certificate2 Load(string path)
     {
-        if (File.Exists(path)) return X509CertificateLoader.LoadPkcs12FromFile(path, null, X509KeyStorageFlags.Exportable);
+        if (File.Exists(path)) return LoadExisting(path);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var req = new CertificateRequest("CN=pnt-node", key, HashAlgorithmName.SHA256);
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
@@ -22,8 +22,11 @@ static class Certificate
         using var created = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
         File.WriteAllBytes(path, created.Export(X509ContentType.Pkcs12));
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.GroupWrite);
-        return X509CertificateLoader.LoadPkcs12FromFile(path, null, X509KeyStorageFlags.Exportable);
+        return LoadExisting(path);
     }
+
+    internal static X509Certificate2 LoadExisting(string path) =>
+        X509CertificateLoader.LoadPkcs12FromFile(path, null, X509KeyStorageFlags.Exportable);
 }
 
 sealed class Peer : IDisposable
@@ -100,30 +103,30 @@ sealed class Peer : IDisposable
         catch { tcp.Dispose(); throw; }
     }
 
-    public static async Task Send(Stream stream, Message m)
+    public static async Task Send(Stream stream, Message m, CancellationToken token = default)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(m, App.Json);
         if (bytes.Length > 4_000_000) throw new Exception("Слишком большое сообщение.");
-        await stream.WriteAsync(BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(bytes.Length)));
-        await stream.WriteAsync(bytes);
-        await stream.FlushAsync();
+        await stream.WriteAsync(BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(bytes.Length)), token);
+        await stream.WriteAsync(bytes, token);
+        await stream.FlushAsync(token);
     }
-    public static async Task<Message?> Read(Stream stream)
+    public static async Task<Message?> Read(Stream stream, CancellationToken token = default)
     {
         var len = new byte[4];
-        if (!await ReadExact(stream, len)) return null;
+        if (!await ReadExact(stream, len, token)) return null;
         var size = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(len));
         if (size is < 1 or > 4_000_000) throw new Exception("Недопустимая длина сообщения.");
         var data = new byte[size];
-        if (!await ReadExact(stream, data)) return null;
+        if (!await ReadExact(stream, data, token)) return null;
         return JsonSerializer.Deserialize<Message>(data, App.Json);
     }
-    static async Task<bool> ReadExact(Stream stream, byte[] bytes)
+    static async Task<bool> ReadExact(Stream stream, byte[] bytes, CancellationToken token)
     {
         var offset = 0;
         while (offset < bytes.Length)
         {
-            var n = await stream.ReadAsync(bytes.AsMemory(offset));
+            var n = await stream.ReadAsync(bytes.AsMemory(offset), token);
             if (n == 0) return false;
             offset += n;
         }

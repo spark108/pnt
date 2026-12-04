@@ -280,7 +280,9 @@ static class VpnChecks
                 legacy.Set("self",self);
                 legacy.PutVpn(savedClient);
                 VpnDevices.Access(legacy,savedClient,deviceAKey,"bind-device");
-                using var connection=legacy.Open();
+                using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+                    new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = migratedPath, Pooling = false }.ToString());
+                connection.Open();
                 using var schema=connection.CreateCommand();
                 schema.CommandText="ALTER TABLE vpn_devices DROP COLUMN version";
                 schema.ExecuteNonQuery();

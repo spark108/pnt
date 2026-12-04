@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
+using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
@@ -17,6 +18,7 @@ static class TapChecks
         CheckFrameAndWire();
         await CheckRoutedEthernet();
         await CheckVpnFailover();
+        await CheckDatabaseLockRecovery();
         Console.WriteLine("TAP checks passed.");
     }
 
@@ -206,7 +208,58 @@ static class TapChecks
         return frame;
     }
 
-    sealed class FakeAdapter(IPAddress address, byte[] mac) : TapAdapter
+    static async Task CheckDatabaseLockRecovery()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"pnt-tap-lock-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "node.db");
+            using var store = new Store(path);
+            using var certificate = Certificate.Load(Path.Combine(directory, "node.pfx"));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+            var token = cancellation.Token;
+            var self = Certificate.Id(certificate);
+            store.Set("cluster", "test");
+            store.Set("self", self);
+            store.Put(new Node(self, "local", "127.0.0.1", Certificate.Fingerprint(certificate), 1));
+            store.ChangeTapConfig(self, true, "10.234.42.0/24");
+            var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reopened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var opens = 0;
+            var runtime = new TapService.Runtime(0, (ip, mac) =>
+            {
+                if (Interlocked.Increment(ref opens) > 1) reopened.TrySetResult();
+                return new FakeAdapter(ip, mac, () => closed.TrySetResult());
+            }, (_, _) => throw new InvalidOperationException("The isolated node has no peers."));
+            var running = Task.Run(() => new TapService(store, certificate, runtime).Run(token), token);
+            try
+            {
+                while (store.TapStatus(self)?.Address is null) await Task.Delay(50, token);
+                var previous = store.TapStatus(self)!.Updated;
+                using (var external = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()))
+                {
+                    external.Open();
+                    using var writeLock = external.BeginTransaction(deferred: false);
+                    await closed.Task.WaitAsync(token);
+                    await Task.Delay(TimeSpan.FromSeconds(6.5), token);
+                    writeLock.Rollback();
+                }
+                await reopened.Task.WaitAsync(token);
+                while (store.TapStatus(self) is not { Address: not null } current || current.Updated <= previous)
+                    await Task.Delay(50, token);
+                Require(!running.IsCompleted, "A temporary SQLite lock stopped the TAP service.");
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await running;
+            }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    sealed class FakeAdapter(IPAddress address, byte[] mac, Action? disposed = null) : TapAdapter
     {
         internal readonly IPAddress Address = address;
         internal readonly Channel<byte[]> Outbound = Channel.CreateUnbounded<byte[]>();
@@ -219,7 +272,11 @@ static class TapChecks
             return data.Length;
         }
         internal override ValueTask Write(byte[] frame, CancellationToken token) => Inbound.Writer.WriteAsync(frame, token);
-        public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public override ValueTask DisposeAsync()
+        {
+            disposed?.Invoke();
+            return ValueTask.CompletedTask;
+        }
     }
 
     static async Task CheckVpnFailover()

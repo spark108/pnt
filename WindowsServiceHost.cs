@@ -15,10 +15,16 @@ sealed class WindowsServiceHost(Store db,X509Certificate2 cert) : ServiceBase
     {
         Directory.CreateDirectory(App.Dir);
         var logPath=Path.Combine(App.Dir,"service.log");
-        log=new ServiceLog(logPath);
+        log=new ServiceLog(logPath, OpenLog);
         var writer=TextWriter.Synchronized(log);Console.SetOut(writer);Console.SetError(writer);
         running=Task.Run(service.Run);
         _=running.ContinueWith(t=>{if(t.IsFaulted){Console.Error.WriteLine(t.Exception?.GetBaseException());Environment.Exit(1);}},TaskScheduler.Default);
+    }
+    static Stream OpenLog(string path)
+    {
+        var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+        try { LocalAccess.AllowGroupRead(path); return stream; }
+        catch { stream.Dispose(); throw; }
     }
     protected override void OnStop()
     {

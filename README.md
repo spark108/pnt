@@ -258,6 +258,8 @@ Add-LocalGroupMember -Group PNTAdmin -Member '<user>'
 
 Log in again after membership changes. These groups and cluster members have full PNT administration, including certificates and remote commands. There is no member-admin quorum or automatic key rotation on removal. Disconnected partitions can retain stale membership until synchronization.
 
+The PNT service owns SQLite. The CLI uses the node certificate over loopback to request reads and updates from the running service. The service uses a pool of read-only connections and a single writer that processes queued updates. TAP statuses received in one synchronization are applied together. Access to the database files is reserved for the service and operating-system administrators.
+
 | Platform | State / logs |
 | --- | --- |
 | Debian | `/var/lib/pnt`; `journalctl -u pnt.service`; configuration `/etc/default/pnt` |

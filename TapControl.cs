@@ -100,6 +100,7 @@ sealed partial class Store
 
     internal void ChangeTapConfig(string self, bool enabled, string? subnet)
     {
+        if (remote is not null) { remote.Call(nameof(ChangeTapConfig), self, enabled, subnet); return; }
         var members = Nodes().ToArray();
         TapWrite((read, write) =>
         {
@@ -115,8 +116,11 @@ sealed partial class Store
 
     internal void AllocateTapOctets(string self)
     {
-        if (TapPool()?.Allocator != self) return;
+        if (remote is not null) { remote.Call(nameof(AllocateTapOctets), self); return; }
+        var pool = TapPool();
+        if (pool?.Allocator != self) return;
         var members = Nodes().ToArray();
+        if (members.All(node => node.Removed || pool.Octets.ContainsKey(node.Id))) return;
         TapWrite((read, write) =>
         {
             if (read.Get<TapPool>(TapPoolKey) is not { } old || old.Allocator != self) return;
@@ -127,9 +131,12 @@ sealed partial class Store
 
     internal void MergeTap(Message message)
     {
+        if (remote is not null) { remote.Call(nameof(MergeTap), message); return; }
         var config = message.Tap;
         var pool = message.TapAddresses;
-        if (config is not null || pool is not null) TapWrite((read, write) =>
+        var statuses = (message.TapStatuses ?? []).Where(ValidTapStatus).ToArray();
+        if (config is null && pool is null && statuses.Length == 0) return;
+        TapWrite((read, write) =>
         {
             if (config is { Version: > 0 and < long.MaxValue } && TapControl.Hex(config.Id, 32) && TapControl.ValidSubnet(config.Subnet))
             {
@@ -145,28 +152,36 @@ sealed partial class Store
                 if (old is null || string.CompareOrdinal(pool.Id, old.Id) < 0 || pool.Id == old.Id && pool.Allocator == old.Allocator &&
                     pool.Revision > old.Revision && old.Octets.All(p => pool.Octets.GetValueOrDefault(p.Key) == p.Value)) write(TapPoolKey, pool);
             }
+            foreach (var status in statuses) SaveTapStatus(read, write, status);
         });
-        foreach (var status in message.TapStatuses ?? []) PutTapStatus(status);
     }
 
     internal void PutTapStatus(TapStatus value)
     {
+        if (remote is not null) { remote.Call(nameof(PutTapStatus), value); return; }
+        if (ValidTapStatus(value)) TapWrite((read, write) => SaveTapStatus(read, write, value));
+    }
+
+    static bool ValidTapStatus(TapStatus value)
+    {
+        if (value is null) return false;
         if (!TapControl.Hex(value.Node, 16) || value.Updated <= 0 || value.Updated > App.Now + 60_000 ||
             value.Links is not { Length: <= 254 } || value.Links.Any(l => l is null || !TapControl.Hex(l.Node, 16) || !double.IsFinite(l.Ms) || l.Ms < 0) ||
-            value.Epoch is not null && !TapControl.Hex(value.Epoch, 64) || value.Port is < 0 or > 65535 || value.Error?.Length > 1024) return;
-        if (value.Pings is { } pings && (pings.Length > 254 ||
-            pings.Any(p => p is null || !TapControl.Hex(p.Node, 16) || p.Ms is < 0 or > 1300 || p.Updated <= 0 || p.Updated > value.Updated)))
-            return;
-        TapWrite((read, write) =>
-        {
-            var key = "tap_status:" + value.Node;
-            if (value.Updated > (read.Get<TapStatus>(key)?.Updated ?? 0)) write(key, value);
-        });
+            value.Epoch is not null && !TapControl.Hex(value.Epoch, 64) || value.Port is < 0 or > 65535 || value.Error?.Length > 1024) return false;
+        return value.Pings is not { } pings || (pings.Length <= 254 &&
+            pings.All(p => p is not null && TapControl.Hex(p.Node, 16) && p.Ms is >= 0 and <= 1300 && p.Updated > 0 && p.Updated <= value.Updated));
+    }
+
+    static void SaveTapStatus(ITapRead read, Action<string, object> write, TapStatus value)
+    {
+        var key = "tap_status:" + value.Node;
+        if (value.Updated > (read.Get<TapStatus>(key)?.Updated ?? 0)) write(key, value);
     }
 
     internal TapStatus[] TapStatuses()
     {
-        using var c = Open(); using var q = c.CreateCommand();
+        if (remote is not null) return remote.Call<TapStatus[]>(nameof(TapStatuses));
+        using var c = OpenRead(); using var q = c.CreateCommand();
         q.CommandText = "SELECT v FROM meta WHERE k LIKE 'tap_status:%'";
         using var rows = q.ExecuteReader(); var result = new List<TapStatus>();
         while (rows.Read()) if (JsonSerializer.Deserialize<TapStatus>(rows.GetString(0), App.Json) is { } status) result.Add(status);
@@ -174,9 +189,9 @@ sealed partial class Store
     }
 
     internal interface ITapRead { T? Get<T>(string key) where T : class; }
-    void TapWrite(Action<ITapRead, Action<string, object>> change)
+    void TapWrite(Action<ITapRead, Action<string, object>> change) => Write(c =>
     {
-        using var c = Open(); using var tx = c.BeginTransaction(deferred: false);
+        using var tx = c.BeginTransaction(deferred: false);
         change(new TapReader(tx), (key, value) =>
         {
             using var command = c.CreateCommand(); command.Transaction = tx;
@@ -184,7 +199,7 @@ sealed partial class Store
             command.Parameters.AddWithValue("$k", key); command.Parameters.AddWithValue("$v", JsonSerializer.Serialize(value, App.Json)); command.ExecuteNonQuery();
         });
         tx.Commit();
-    }
+    });
     sealed class TapReader(Microsoft.Data.Sqlite.SqliteTransaction tx) : ITapRead
     {
         public T? Get<T>(string key) where T : class

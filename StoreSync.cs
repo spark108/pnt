@@ -5,12 +5,11 @@ namespace Pnt;
 
 sealed partial class Store
 {
-    internal async Task MergeState(Message message, CancellationToken token = default)
-    {
-        await mergeGate.WaitAsync(token);
-        try
+    internal Task MergeState(Message message, CancellationToken token = default) =>
+        QueueWrite(connection =>
         {
-            using var batch = new SyncBatch(this);
+            token.ThrowIfCancellationRequested();
+            using var batch = new SyncBatch(connection);
             var nodes = batch.Read<Node>("nodes").ToDictionary(n => n.Id);
             foreach (var incoming in message.Nodes ?? [])
             {
@@ -86,16 +85,19 @@ sealed partial class Store
             }
             token.ThrowIfCancellationRequested();
             batch.Commit();
-        }
-        finally { mergeGate.Release(); }
-    }
+            return true;
+        }, token);
 
     internal void MergeVpnState(Message message)
     {
+        if (remote is not null) { remote.Call(nameof(MergeVpnState), message); return; }
         if (message.VpnServers is not { Length: > 0 } && message.VpnClients is not { Length: > 0 } && message.VpnDevices is not { Length: > 0 }) return;
-        using var batch = new SyncBatch(this);
-        batch.Vpn(message);
-        batch.Commit();
+        Write(connection =>
+        {
+            using var batch = new SyncBatch(connection);
+            batch.Vpn(message);
+            batch.Commit();
+        });
     }
 
     sealed class SyncBatch : IDisposable
@@ -104,11 +106,10 @@ sealed partial class Store
         readonly SqliteTransaction transaction;
         readonly Dictionary<string, SqliteCommand> commands = new();
 
-        public SyncBatch(Store store)
+        public SyncBatch(SqliteConnection connection)
         {
-            connection = store.Open();
-            try { transaction = connection.BeginTransaction(deferred: false); }
-            catch { connection.Dispose(); throw; }
+            this.connection = connection;
+            transaction = connection.BeginTransaction(deferred: false);
         }
 
         SqliteCommand Command(string sql, params (string Name, object Value)[] parameters)
@@ -192,7 +193,7 @@ sealed partial class Store
         public void Dispose()
         {
             foreach (var command in commands.Values) command.Dispose();
-            transaction.Dispose(); connection.Dispose();
+            transaction.Dispose();
         }
     }
 }

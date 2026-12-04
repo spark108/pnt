@@ -88,7 +88,7 @@ static class VpnSplit
 
     internal static async Task Command(Store db, X509Certificate2 cert, VpnServer server, string action, string[] values)
     {
-        var policy = action == "show" ? server.SplitPolicy : db.ChangeVpnSplit(server.Id, previous => Change(previous, action, values));
+        var policy = action == "show" ? server.SplitPolicy : db.ChangeVpnSplit(server.Id, action, values);
         if (action != "show")
         {
             var updated = db.VpnServers().Single(s => s.Id == server.Id);
@@ -101,9 +101,12 @@ static class VpnSplit
 
 sealed partial class Store
 {
-    internal VpnSplitPolicy ChangeVpnSplit(string id, Func<VpnSplitPolicy?, VpnSplitPolicy> change)
+    internal VpnSplitPolicy ChangeVpnSplit(string id, string action, string[] values) => remote is null
+        ? ChangeVpnSplit(id, previous => VpnSplit.Change(previous, action, values))
+        : remote.Call<VpnSplitPolicy>(nameof(ChangeVpnSplit), id, action, values);
+
+    internal VpnSplitPolicy ChangeVpnSplit(string id, Func<VpnSplitPolicy?, VpnSplitPolicy> change) => Write(connection =>
     {
-        using var connection = Open();
         using var transaction = connection.BeginTransaction(deferred: false);
         using var read = connection.CreateCommand();
         read.Transaction = transaction;
@@ -121,7 +124,7 @@ sealed partial class Store
         write.ExecuteNonQuery();
         transaction.Commit();
         return policy;
-    }
+    });
 
     internal const string VpnServerSql = """
         INSERT INTO vpn_servers VALUES($id,$json,$version)
