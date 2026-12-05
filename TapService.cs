@@ -10,7 +10,7 @@ namespace Pnt;
 
 sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? runtime = null)
 {
-    internal sealed record Runtime(int Port, Func<IPAddress, byte[], TapAdapter> Adapter,
+    internal sealed record Runtime(int? Port, Func<IPAddress, byte[], TapAdapter> Adapter,
         Func<Node, CancellationToken, Task<Peer>> Connect);
     readonly string self = Certificate.Id(cert);
     readonly ConcurrentDictionary<string, (string Node, TapVpnSession Session)> vpnSessions = new();
@@ -260,10 +260,16 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             this.db = db; this.cert = cert; this.self = self; this.epoch = epoch; this.address = address;
             this.octet = octet; this.adapter = adapter; this.observed = observed; this.runtime = runtime; prefix = address.GetAddressBytes()[..3];
             var setting = Environment.GetEnvironmentVariable("PNT_TAP_PORT");
-            port = runtime?.Port ?? (setting is null ? TapControl.DefaultPort : int.TryParse(setting, out var number) && number is > 0 and <= 65535
-                ? number : throw new IOException("PNT_TAP_PORT должен быть номером UDP-порта 1–65535."));
-            if (port == 442) throw new IOException("UDP 442 зарезервирован для служебного канала PNT.");
-            udp = new UdpClient(new IPEndPoint(IPAddress.Any, port));
+            var requestedPort = runtime?.Port ?? (setting is null ? 0 : int.TryParse(setting, out var number) && number is >= 0 and <= 65535
+                ? number : throw new IOException("PNT_TAP_PORT должен быть номером UDP-порта 0–65535."));
+            if (requestedPort == 442) throw new IOException("UDP 442 зарезервирован для служебного канала PNT.");
+            var socket = new UdpClient(new IPEndPoint(IPAddress.Any, requestedPort));
+            if (((IPEndPoint)socket.Client.LocalEndPoint!).Port == 442)
+            {
+                using (socket) udp = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+            }
+            else udp = socket;
+            port = ((IPEndPoint)udp.Client.LocalEndPoint!).Port;
         }
 
         internal string Epoch => epoch;
@@ -310,14 +316,17 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             });
         }
 
-        IPEndPoint[] Endpoints(Node node, int remotePort)
+        IEnumerable<IPAddress> LinkAddresses(Node node)
         {
             IPAddress.TryParse(node.Ip, out var registered);
             IPAddress.TryParse(MultiplexPool.Address(self, node.Cert, node.Ip), out var configured);
             IPAddress?[] addresses = [configured, observed.GetValueOrDefault(node.Id), registered];
             return addresses.OfType<IPAddress>().Distinct().Where(ip => ip.AddressFamily == AddressFamily.InterNetwork &&
-                !ip.GetAddressBytes().AsSpan().StartsWith(prefix)).Select(ip => new IPEndPoint(ip, remotePort)).ToArray();
+                !ip.GetAddressBytes().AsSpan().StartsWith(prefix));
         }
+
+        IPEndPoint[] Endpoints(Node node, int remotePort) =>
+            LinkAddresses(node).Select(ip => new IPEndPoint(ip, remotePort)).ToArray();
 
         async Task Dial(Node node, CancellationToken token)
         {
@@ -377,7 +386,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
                 if (Environment.TickCount64 >= nextDial)
                 {
                     nextDial = Environment.TickCount64 + 2500;
-                    var candidates = nodes.Where(n => n.Id != self && Endpoints(n, TapControl.DefaultPort).Length > 0 &&
+                    var candidates = nodes.Where(n => n.Id != self && LinkAddresses(n).Any() &&
                         !active.Any(l => l.Node == n.Id) && Environment.TickCount64 >= retry.GetValueOrDefault(n.Id))
                         .OrderBy(n => retry.GetValueOrDefault(n.Id)).ThenBy(n => n.BehindNat).Take(8).ToArray();
                     foreach (var node in candidates) retry[node.Id] = Environment.TickCount64 + (string.CompareOrdinal(self, node.Id) < 0 ? 7000 : 10_000);

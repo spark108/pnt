@@ -14,7 +14,6 @@ record TapStatus(string Node, string? Epoch, string? Address, string? Mac, strin
 static class TapControl
 {
     internal const string DefaultSubnet = "37.0.0.0/24";
-    internal const int DefaultPort = 44342;
     internal const string RestartRequest = "local-tap-restart";
     internal const string RestartReply = "local-tap-restarted";
     internal static bool Hex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
@@ -82,6 +81,7 @@ static class TapControl
         if (state is null) { Console.WriteLine("Состояние адаптера неизвестно."); return; }
         Console.WriteLine($"Состояние: {state.State}{(live ? "" : " (последнее известное)")}. Проверка: {DateTimeOffset.FromUnixTimeMilliseconds(state.Updated):u}");
         if (state.Address is not null) Console.WriteLine($"IP: {state.Address}. MAC: {state.Mac}.");
+        if (state.Port > 0) Console.WriteLine($"UDP-порт TAP: {state.Port}.");
         if (state.Error is not null) Console.WriteLine(state.Error);
         if (state.Links.Length > 0) CliOutput.Table(["Прямой TAP-канал", "RTT UDP, мс"], state.Links.Select(l => new CliCell[] { l.Node, l.Ms.ToString("F1") }));
         if (target.Id != self && live && desired is { Enabled: true } && state.Epoch == Epoch(desired, db.TapPool()) &&

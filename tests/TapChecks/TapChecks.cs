@@ -120,6 +120,8 @@ static class TapChecks
         var stores = Enumerable.Range(0,3).Select(i => new Store(Path.Combine(path, $"{i}.db"))).ToArray();
         var controls = Enumerable.Range(0,3).Select(_ => new TcpListener(IPAddress.Loopback,0)).ToArray();
         var adapters = new FakeAdapter?[3];
+        using var occupied = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+        var occupiedPort = ((IPEndPoint)occupied.Client.LocalEndPoint!).Port;
         var members = certs.Select((certificate, i) => new Node(Certificate.Id(certificate), $"tap-{i}", "127.0.0.1",
             Certificate.Fingerprint(certificate), 1)).ToArray();
         var running = new List<Task>();
@@ -136,14 +138,12 @@ static class TapChecks
             var config = stores[0].TapConfig()!;
             var pool = stores[0].TapPool()!;
             var initial = new Message("sync", Tap: config, TapAddresses: pool);
-            var reserved = Enumerable.Range(0,3).Select(_ => new UdpClient(new IPEndPoint(IPAddress.Loopback,0))).ToArray();
-            var ports = reserved.Select(u => ((IPEndPoint)u.Client.LocalEndPoint!).Port).ToArray();
-            Array.ForEach(reserved, u => u.Dispose());
+            Environment.SetEnvironmentVariable("PNT_TAP_PORT", null);
             for (var i = 0; i < 3; i++)
             {
                 var from = i;
                 stores[from].MergeTap(initial);
-                var runtime = new TapService.Runtime(ports[from], (ip, mac) =>
+                var runtime = new TapService.Runtime(null, (ip, mac) =>
                 {
                     var adapter = new FakeAdapter(ip, mac);
                     Volatile.Write(ref adapters[from], adapter);
@@ -167,6 +167,7 @@ static class TapChecks
                     var message = await Peer.Read(peer.Stream).WaitAsync(token);
                     Require(message is { Type: "tap-link" } && stores[i].Resolve(peer.RemoteId)?.Cert == peer.RemoteFingerprint,
                         "TAP control was not authenticated by the expected node certificate.");
+                    Require(message?.TapOffer is { Port: > 0 }, "A TAP offer did not carry its bound port.");
                     await service.Accept(peer.Stream, message!, token);
                 }
             }
@@ -188,6 +189,9 @@ static class TapChecks
             }
             Require(frame is not null && reply?.SequenceEqual(frame) == true, "The relayed Ethernet frame was corrupted.");
             Require(adapters[1] is { } middle && !middle.Inbound.Reader.TryRead(out _), "The relay injected transit traffic into its operating system.");
+            var boundPorts = stores.Select((store, i) => store.TapStatus(members[i].Id)?.Port ?? 0).ToArray();
+            Require(boundPorts.All(port => port > 0 && port != occupiedPort) && boundPorts.Distinct().Count() == 3,
+                "The kernel did not provide separate unoccupied ports.");
         }
         finally
         {
