@@ -1,0 +1,144 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace Pnt;
+
+record ProxyRule(string Destination, string Exit);
+record ProxySettings(bool Enabled, ProxyRule[] Rules);
+record ProxyStatus(bool Enabled, int Active, ProxyRule[] Rules, string? Error);
+record ProxyProof(byte[] Certificate, byte[] Signature);
+record ProxyEvent(DateTimeOffset Time, string Id, string State, string Protocol, string Destination, int Port,
+    string Exit, long Sent = 0, long Received = 0, string? Error = null)
+{
+    public override string ToString() =>
+        $"{Time:u} {Id} {State} {Protocol.ToUpperInvariant()} {Destination} порт {Port} → {Exit}, отправлено {Sent} Б, принято {Received} Б" +
+        (Error is null ? "" : $" · {Error}");
+}
+
+static class ProxyControl
+{
+    internal const string Local = "proxy-local";
+    internal const string Remote = "proxy-control";
+    internal const string Open = "proxy-open";
+    internal const string StateKey = "proxy_settings";
+
+    internal static string Normalize(string value)
+    {
+        if (value.Contains('/'))
+        {
+            if (value.Split('/') is not [var host, var length] || !IPAddress.TryParse(host, out var address) ||
+                !int.TryParse(length, NumberStyles.None, CultureInfo.InvariantCulture, out var bits) || !Usable(address))
+                throw new ArgumentException("Укажите IPv4/IPv6-подсеть в формате CIDR.");
+            var bytes = address.GetAddressBytes();
+            if (bits < 1 || bits > bytes.Length * 8) throw new ArgumentException("Недопустимый размер подсети.");
+            for (var i = 0; i < bytes.Length; i++)
+                bytes[i] &= (byte)(0xff << (8 - Math.Clamp(bits - i * 8, 0, 8)));
+            return bits == bytes.Length * 8 ? new IPAddress(bytes).ToString() : $"{new IPAddress(bytes)}/{bits}";
+        }
+        if (IPAddress.TryParse(value, out var ip))
+        {
+            if (!Usable(ip)) throw new ArgumentException("Укажите IPv4/IPv6-адрес ресурса.");
+            return ip.ToString();
+        }
+        var domain = new IdnMapping().GetAscii(value.TrimEnd('.')).ToLowerInvariant();
+        if (domain.Length > 253 || Uri.CheckHostName(domain) != UriHostNameType.Dns ||
+            domain.Split('.').Any(label => label.Length is < 1 or > 63 || label[0] == '-' || label[^1] == '-' ||
+                label.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
+            throw new ArgumentException("Укажите точное имя домена, IP или подсеть.");
+        return domain;
+    }
+
+    static bool Usable(IPAddress address) => address.AddressFamily == AddressFamily.InterNetwork ||
+        address.AddressFamily == AddressFamily.InterNetworkV6 && !address.IsIPv4MappedToIPv6 && address.ScopeId == 0;
+
+    internal static IPNetwork? Network(string destination) =>
+        IPNetwork.TryParse(destination, out var network) ? network :
+        IPAddress.TryParse(destination, out var address) ? new IPNetwork(address, address.GetAddressBytes().Length * 8) : null;
+
+    internal static bool Matches(string rule, string host) => Network(rule) is { } network
+        ? IPAddress.TryParse(host, out var address) && address.AddressFamily == network.BaseAddress.AddressFamily && network.Contains(address)
+        : rule == host;
+
+    internal static ProxySettings Read(Store db) =>
+        db.Get(StateKey) is { } stored ? JsonSerializer.Deserialize<ProxySettings>(stored, App.Json)! : new(false, []);
+
+    internal static async Task Command(Store db, X509Certificate2 certificate, string[] args, int port = 442)
+    {
+        var self = Certificate.Id(certificate);
+        var action = args[0];
+        var target = action is "add" or "remove" && args.Length == 4 ? args[3] :
+            action == "list" && args.Length == 2 ? args[1] : self;
+        var destination = action is "add" or "remove" ? Normalize(args[1]) : null;
+        var exit = action is "add" or "remove" ? args[2] : null;
+        var recipient = target == self ? self : db.Resolve(target)?.Id ?? throw new ArgumentException("Узел применения правила не найден.");
+        var request = new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
+        using var cancel = new CancellationTokenSource();
+        ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
+        Console.CancelKeyPress += handler;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
+            using var peer = recipient == self
+                ? await Peer.ConnectRaw(IPAddress.Loopback.ToString(), Certificate.Fingerprint(certificate), certificate, timeout.Token, port)
+                : await new RouteTransport(db, certificate).Connect(recipient, cancellation: timeout.Token);
+            if (recipient == self) await Peer.Send(peer.Stream, request, timeout.Token);
+            else request = await Send(peer, request, certificate, timeout.Token);
+            var reply = await Peer.Read(peer.Stream, timeout.Token);
+            if (reply?.Type != "proxy-result" || reply.RequestId != request.RequestId || reply.Error is not null)
+                throw new IOException(reply?.Error ?? "Узел PNT не подтвердил операцию прокси.");
+
+            if (action == "trace")
+            {
+                Console.WriteLine("Трассировка прокси запущена. Ctrl+C завершает просмотр.");
+                while (await Peer.Read(peer.Stream, cancel.Token) is { Type: "proxy-event", StoreData: { } data })
+                    Console.WriteLine(data.Deserialize<ProxyEvent>(App.Json));
+                return;
+            }
+            var status = reply.StoreData?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования.");
+            if (action == "list")
+                CliOutput.Table(["Назначение", "Узел выхода"], status.Rules.Select(rule => new CliCell[] { rule.Destination, rule.Exit }));
+            Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");
+            if (status.Error is not null)
+            {
+                if (action is "add" or "remove" or "enable" or "disable") throw new IOException(status.Error);
+                Console.WriteLine(status.Error);
+            }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        finally { Console.CancelKeyPress -= handler; }
+    }
+
+    static byte[] SignedFields(Message request) => JsonSerializer.SerializeToUtf8Bytes(
+        new { request.Type, request.Id, request.Target, request.Name, request.Host, request.Port, request.Via,
+            request.Command, request.RequestId, request.Deadline }, App.Json);
+
+    internal static async Task<Message> Send(Peer peer, Message request, X509Certificate2 certificate, CancellationToken token)
+    {
+        request = request with { RequestId = peer.RouteReady!.RequestId, Deadline = App.Now + 30_000 };
+        using var key = certificate.GetECDsaPrivateKey() ?? throw new IOException("Сертификат узла не поддерживает подпись.");
+        var proof = new ProxyProof(certificate.RawData, key.SignData(SignedFields(request), HashAlgorithmName.SHA256));
+        request = request with { StoreData = JsonSerializer.SerializeToElement(proof, App.Json) };
+        await Peer.Send(peer.Stream, request, token);
+        return request;
+    }
+
+    internal static bool Authorized(Store db, Message request)
+    {
+        if (request.Id is not { } origin || db.Resolve(origin) is not { } member ||
+            request.Deadline <= App.Now || request.Deadline > App.Now + 60_000 || request.StoreData is not { } data) return false;
+        try
+        {
+            if (data.Deserialize<ProxyProof>(App.Json) is not { Certificate.Length: <= 4096, Signature.Length: <= 256 } proof) return false;
+            using var certificate = X509CertificateLoader.LoadCertificate(proof.Certificate);
+            if (Certificate.Fingerprint(certificate) != member.Cert || Certificate.Id(certificate) != member.Id) return false;
+            using var key = certificate.GetECDsaPublicKey();
+            return key?.VerifyData(SignedFields(request), proof.Signature, HashAlgorithmName.SHA256) == true;
+        }
+        catch (Exception e) when (e is CryptographicException or JsonException) { return false; }
+    }
+}

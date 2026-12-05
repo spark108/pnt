@@ -1,0 +1,614 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+
+namespace Pnt;
+
+sealed class ProxyService(Store db, X509Certificate2 certificate)
+{
+    readonly string self = Certificate.Id(certificate);
+    readonly RouteTransport routing = new(db, certificate);
+    readonly SemaphoreSlim mutations = new(1, 1);
+    readonly SemaphoreSlim sessions = new(256, 256);
+    readonly ConcurrentDictionary<Channel<ProxyEvent>, byte> traces = new();
+    readonly ConcurrentDictionary<string, (ProxyEvent Event, ProxyTransfer.Counters Counters)> active = new();
+    ProxyRuntime? runtime;
+    ProxySettings? applied;
+    string? failure;
+    bool initialized;
+
+    internal async Task Run(CancellationToken token)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+            do
+            {
+                await mutations.WaitAsync(token);
+                try { await Apply(ProxyControl.Read(db), token); }
+                catch (Exception e) when (e is not OperationCanceledException) { RecordFailure(e); }
+                finally { mutations.Release(); }
+            } while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            await mutations.WaitAsync();
+            try { await Stop(); }
+            catch (Exception e) { RecordFailure(e); }
+            finally { mutations.Release(); }
+        }
+    }
+
+    void RecordFailure(Exception error)
+    {
+        var message = error.GetBaseException().Message;
+        if (failure != message) Console.Error.WriteLine("pnt: proxy: " + message);
+        failure = message;
+    }
+
+    internal async Task Control(Stream stream, Message request, CancellationToken token)
+    {
+        if (request.Command == "trace")
+        {
+            await Trace(stream, request, token);
+            return;
+        }
+        Message response;
+        await mutations.WaitAsync(token);
+        try
+        {
+            var settings = ProxyControl.Read(db);
+            var next = Change(settings, request);
+            if (next != settings)
+            {
+                if (next.Enabled) _ = Plan(next);
+                db.Set(ProxyControl.StateKey, JsonSerializer.Serialize(next, App.Json));
+                try { await Apply(next, token); }
+                catch (Exception e) when (e is not OperationCanceledException) { RecordFailure(e); }
+            }
+            var status = new ProxyStatus(next.Enabled, runtime is { Running: true } ? applied!.Rules.Length : 0, next.Rules, failure);
+            response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            response = new Message("proxy-result", RequestId: request.RequestId, Error: e.GetBaseException().Message);
+        }
+        finally { mutations.Release(); }
+        await Peer.Send(stream, response, token);
+    }
+
+    ProxySettings Change(ProxySettings settings, Message request)
+    {
+        if (request.Command is "status" or "list") return settings;
+        if (request.Command == "disable") return settings with { Enabled = false };
+        if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
+            throw new IOException("Узел не состоит в активном кластере.");
+        if (request.Command == "enable") return settings with { Enabled = true };
+        if (request.Command is not ("add" or "remove") || request.Name is null || request.Via is null)
+            throw new ArgumentException("Неверное правило проксирования.");
+        var destination = ProxyControl.Normalize(request.Name);
+        var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "remove" ? request.Via : null);
+        if (exit is null || exit == self) throw new ArgumentException("Выберите другой узел PNT в качестве выхода.");
+        if (request.Command == "remove")
+        {
+            if (!settings.Rules.Any(rule => rule.Destination == destination && rule.Exit == exit))
+                throw new ArgumentException("Такое правило проксирования не найдено.");
+            return settings with { Rules = settings.Rules.Where(rule => rule.Destination != destination).ToArray() };
+        }
+        var rules = settings.Rules.Where(rule => rule.Destination != destination).Append(new(destination, exit))
+            .OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
+        _ = new ProxyPlan(rules, ProxyPlan.ProtectedAddresses(db));
+        return settings with { Rules = rules };
+    }
+
+    ProxyPlan Plan(ProxySettings settings) => new(settings.Rules, ProxyPlan.ProtectedAddresses(db), Socket.OSSupportsIPv6);
+
+    async Task Apply(ProxySettings settings, CancellationToken token)
+    {
+        if (initialized && applied is not null && applied.Enabled == settings.Enabled && applied.Rules.SequenceEqual(settings.Rules) &&
+            (runtime is { Running: true } || (!settings.Enabled || settings.Rules.Length == 0) && runtime is null)) return;
+        await Stop();
+        initialized = true;
+        if (settings.Enabled && settings.Rules.Length > 0)
+        {
+            if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
+                throw new IOException("Для проксирования требуется активное участие в кластере.");
+            runtime = await ProxyRuntime.Start(this, Plan(settings), token);
+        }
+        applied = settings;
+        failure = null;
+    }
+
+    async Task Stop()
+    {
+        var previous = runtime;
+        runtime = null;
+        try { if (previous is not null || db.Get(ProxyControl.StateKey) is not null) ProxyHosts.Apply([]); }
+        finally
+        {
+            if (previous is not null) await previous.DisposeAsync();
+            else await ProxyCapture.CleanupWindows(CancellationToken.None);
+        }
+    }
+
+    internal void StartFlow(ProxyEvent entry, ProxyTransfer.Counters counters)
+    {
+        active[entry.Id] = (entry, counters);
+        Log(entry);
+    }
+
+    internal void EndFlow(ProxyEvent entry, string? error)
+    {
+        if (active.TryRemove(entry.Id, out var flow))
+            Log(Snapshot(flow, error is null ? "закрытие" : "ошибка") with { Error = error });
+    }
+
+    static ProxyEvent Snapshot((ProxyEvent Event, ProxyTransfer.Counters Counters) flow, string state) =>
+        flow.Event with { Time = DateTimeOffset.UtcNow, State = state,
+            Sent = Interlocked.Read(ref flow.Counters.Sent), Received = Interlocked.Read(ref flow.Counters.Received) };
+
+    void Log(ProxyEvent entry)
+    {
+        Console.Error.WriteLine("pnt: proxy: " + entry);
+        foreach (var channel in traces.Keys) channel.Writer.TryWrite(entry);
+    }
+
+    async Task Trace(Stream stream, Message request, CancellationToken token)
+    {
+        var channel = Channel.CreateBounded<ProxyEvent>(new BoundedChannelOptions(512)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true
+        });
+        traces.TryAdd(channel, 0);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var disconnect = Peer.Read(stream, stop.Token);
+        try
+        {
+            await Peer.Send(stream, new Message("proxy-result", RequestId: request.RequestId), stop.Token);
+            foreach (var flow in active.Values) channel.Writer.TryWrite(Snapshot(flow, "передача"));
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+            var tick = timer.WaitForNextTickAsync(stop.Token).AsTask();
+            var next = channel.Reader.ReadAsync(stop.Token).AsTask();
+            while (true)
+            {
+                var ready = await Task.WhenAny(disconnect, tick, next);
+                if (ready == disconnect) break;
+                if (ready == tick)
+                {
+                    if (!await tick) break;
+                    foreach (var flow in active.Values) channel.Writer.TryWrite(Snapshot(flow, "передача"));
+                    tick = timer.WaitForNextTickAsync(stop.Token).AsTask();
+                    continue;
+                }
+                await Peer.Send(stream, new Message("proxy-event", StoreData: JsonSerializer.SerializeToElement(await next, App.Json)), stop.Token);
+                next = channel.Reader.ReadAsync(stop.Token).AsTask();
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally
+        {
+            traces.TryRemove(channel, out _);
+            stop.Cancel();
+            try { await disconnect; } catch (Exception e) when (e is IOException or OperationCanceledException) { }
+        }
+    }
+
+    internal async Task<Peer> Connect(ProxyRule rule, string host, int port, string protocol, CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(35));
+        var peer = await routing.Connect(rule.Exit, cancellation: timeout.Token);
+        try
+        {
+            var request = await ProxyControl.Send(peer, new Message(ProxyControl.Open, self, Name: rule.Destination,
+                Target: rule.Exit, Host: host, Port: port, Command: protocol), certificate, timeout.Token);
+            var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(15), timeout.Token);
+            if (reply.Type != "ready") throw new IOException(reply.Error ?? "Выходной узел не открыл соединение.");
+            return peer;
+        }
+        catch { peer.Dispose(); throw; }
+    }
+
+    internal async Task Exit(Stream stream, Message request, CancellationToken token)
+    {
+        var accepted = false;
+        var entered = false;
+        try
+        {
+            if (request.Id == self || request.Name is null || request.Host is null || request.Port is < 1 or > 65535 ||
+                request.Command is not ("tcp" or "udp") || ProxyControl.Normalize(request.Name) != request.Name ||
+                !ProxyControl.Matches(request.Name, request.Host))
+                throw new IOException("Назначение соединения не соответствует правилу проксирования.");
+            entered = await sessions.WaitAsync(0, token);
+            if (!entered) throw new IOException("Слишком много соединений через прокси.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(12));
+            var addresses = IPAddress.TryParse(request.Host, out var direct) ? [direct] :
+                await Dns.GetHostAddressesAsync(request.Host, timeout.Token);
+            var addressesToTry = addresses.Where(address => runtime?.Plan.Match(address) is null).ToArray();
+            if (addressesToTry.Length == 0) throw new IOException("Адрес ресурса не найден или образует петлю проксирования.");
+
+            if (request.Command == "udp")
+            {
+                using var udp = new UdpClient(addressesToTry[0].AddressFamily);
+                udp.Connect(addressesToTry[0], request.Port);
+                await Peer.Send(stream, new Message("ready", RequestId: request.RequestId), timeout.Token);
+                accepted = true;
+                await ProxyTransfer.Udp(
+                    async t => (await udp.ReceiveAsync(t)).Buffer,
+                    (packet, t) => udp.SendAsync(packet, t).AsTask(),
+                    stream, new(), token);
+                return;
+            }
+            using var tcp = Socket.OSSupportsIPv6 ? new TcpClient(AddressFamily.InterNetworkV6) : new TcpClient(AddressFamily.InterNetwork);
+            if (Socket.OSSupportsIPv6) tcp.Client.DualMode = true;
+            await tcp.ConnectAsync(addressesToTry, request.Port, timeout.Token);
+            await Peer.Send(stream, new Message("ready", RequestId: request.RequestId), timeout.Token);
+            accepted = true;
+            await ProxyTransfer.Tcp(tcp, stream, new(), token);
+        }
+        catch (Exception e) when (!token.IsCancellationRequested)
+        {
+            if (!accepted) await Peer.Send(stream, new Message("error", Error: e.GetBaseException().Message, RequestId: request.RequestId), token);
+        }
+        finally { if (entered) sessions.Release(); }
+    }
+}
+
+sealed class ProxyRuntime : IAsyncDisposable
+{
+    readonly ProxyService service;
+    readonly CancellationTokenSource stop;
+    readonly TcpListener socks = new(IPAddress.Loopback, 0);
+    readonly string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+    readonly ConcurrentDictionary<long, Task> pending = new();
+    ProxyCapture? capture;
+    Task accept = Task.CompletedTask;
+    long sequence;
+    internal ProxyPlan Plan { get; }
+    internal bool Running => capture is { Running: true };
+
+    ProxyRuntime(ProxyService service, ProxyPlan plan, CancellationToken token)
+    {
+        this.service = service;
+        Plan = plan;
+        stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+    }
+
+    internal static async Task<ProxyRuntime> Start(ProxyService service, ProxyPlan plan, CancellationToken token)
+    {
+        var runtime = new ProxyRuntime(service, plan, token);
+        try
+        {
+            runtime.socks.Start(64);
+            runtime.accept = runtime.Accept();
+            runtime.capture = await ProxyCapture.Start(plan, ((IPEndPoint)runtime.socks.LocalEndpoint).Port, runtime.password, token);
+            return runtime;
+        }
+        catch
+        {
+            await runtime.DisposeAsync();
+            throw;
+        }
+    }
+
+    async Task Accept()
+    {
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var client = await socks.AcceptTcpClientAsync(stop.Token);
+                if (pending.Count >= 256) { client.Dispose(); continue; }
+                var id = ++sequence;
+                var task = Handle(client, stop.Token);
+                pending[id] = task;
+                _ = task.ContinueWith(completed => pending.TryRemove(id, out _), CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        catch (Exception e) when (stop.IsCancellationRequested && e is OperationCanceledException or SocketException or ObjectDisposedException) { }
+    }
+
+    async Task Handle(TcpClient client, CancellationToken token)
+    {
+        using (client)
+        {
+            try
+            {
+                var stream = client.GetStream();
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+                limit.CancelAfter(TimeSpan.FromSeconds(8));
+                var request = await SocksRequest.Read(stream, password, limit.Token);
+                if (request.Command == 3) await Udp(stream, token);
+                else if (request.Command == 1) await Tcp(client, request.Endpoint, token);
+                else await SocksRequest.Reply(stream, 7, null, token);
+            }
+            catch (Exception e) when (e is OperationCanceledException or IOException or SocketException) { }
+        }
+    }
+
+    async Task Tcp(TcpClient client, IPEndPoint destination, CancellationToken token)
+    {
+        var stream = client.GetStream();
+        if (Plan.Match(destination.Address) is not { } match)
+        {
+            await SocksRequest.Reply(stream, 2, null, token);
+            return;
+        }
+        var opened = false;
+        await Transfer(match, destination.Port, "tcp", async (peer, counters) =>
+        {
+            await SocksRequest.Reply(stream, 0, null, token);
+            opened = true;
+            await ProxyTransfer.Tcp(client, peer, counters, token);
+        }, token);
+        if (!opened && !token.IsCancellationRequested) await SocksRequest.Reply(stream, 4, null, token);
+    }
+
+    async Task Udp(Stream control, CancellationToken token)
+    {
+        using var socket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(token);
+        end.CancelAfter(TimeSpan.FromSeconds(90));
+        var t = end.Token;
+        await SocksRequest.Reply(control, 0, (IPEndPoint)socket.Client.LocalEndPoint!, t);
+        var disconnected = control.ReadAsync(new byte[1], t).AsTask();
+        var firstPacket = socket.ReceiveAsync(t).AsTask();
+        try
+        {
+            if (await Task.WhenAny(disconnected, firstPacket) == disconnected) return;
+            var first = await firstPacket;
+            if (!SocksRequest.ParseDatagram(first.Buffer, out var destination, out var header) ||
+                Plan.Match(destination.Address) is not { } match) return;
+            socket.Connect(first.RemoteEndPoint);
+            var transfer = Transfer(match, destination.Port, "udp", async (stream, counters) =>
+            {
+                async ValueTask<byte[]> Receive(CancellationToken cancellation)
+                {
+                    if (first.Buffer.Length != 0)
+                    {
+                        var payload = first.Buffer[header..];
+                        first = new UdpReceiveResult([], first.RemoteEndPoint);
+                        return payload;
+                    }
+                    while (true)
+                    {
+                        var packet = await socket.ReceiveAsync(cancellation);
+                        if (SocksRequest.ParseDatagram(packet.Buffer, out var target, out var offset) && target.Equals(destination))
+                            return packet.Buffer[offset..];
+                    }
+                }
+                Task<int> Send(byte[] packet, CancellationToken cancellation) =>
+                    socket.SendAsync(SocksRequest.Datagram(destination, packet), cancellation).AsTask();
+                await ProxyTransfer.Udp(Receive, Send, stream, counters, t, () => end.CancelAfter(TimeSpan.FromSeconds(90)));
+            }, t);
+            await Task.WhenAny(transfer, disconnected);
+            end.Cancel();
+            await transfer;
+        }
+        finally
+        {
+            end.Cancel();
+            try { await disconnected; } catch (Exception e) when (e is IOException or OperationCanceledException) { }
+            try { await firstPacket; } catch (Exception e) when (e is SocketException or OperationCanceledException) { }
+        }
+    }
+
+    async Task Transfer((ProxyRule Rule, string Host) match, int port, string protocol,
+        Func<Stream, ProxyTransfer.Counters, Task> copy, CancellationToken token)
+    {
+        var id = Guid.NewGuid().ToString("N")[..12];
+        var counters = new ProxyTransfer.Counters();
+        var entry = new ProxyEvent(DateTimeOffset.UtcNow, id, "открытие", protocol, match.Host, port, match.Rule.Exit);
+        service.StartFlow(entry, counters);
+        string? error = null;
+        try
+        {
+            using var peer = await service.Connect(match.Rule, match.Host, port, protocol, token);
+            await copy(peer.Stream, counters);
+        }
+        catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or TimeoutException)
+        {
+            if (!token.IsCancellationRequested) error = e.GetBaseException().Message;
+        }
+        finally
+        {
+            service.EndFlow(entry, error);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        stop.Cancel();
+        socks.Stop();
+        try
+        {
+            if (capture is not null) await capture.DisposeAsync();
+            await accept;
+            await Task.WhenAll(pending.Values.ToArray());
+        }
+        finally { stop.Dispose(); }
+    }
+}
+
+readonly record struct SocksRequest(byte Command, IPEndPoint Endpoint)
+{
+    internal static async Task<SocksRequest> Read(Stream stream, string password, CancellationToken token)
+    {
+        async Task<byte[]> Bytes(int length)
+        {
+            var buffer = new byte[length];
+            await stream.ReadExactlyAsync(buffer, token);
+            return buffer;
+        }
+        var greeting = await Bytes(2);
+        if (greeting[0] != 5 || !(await Bytes(greeting[1])).Contains((byte)2)) throw new IOException("Требуется SOCKS5 с паролем.");
+        await stream.WriteAsync(new byte[] { 5, 2 }, token);
+        var auth = await Bytes(2);
+        var user = await Bytes(auth[1]);
+        var pass = await Bytes((await Bytes(1))[0]);
+        var authorized = auth[0] == 1 && user.SequenceEqual("pnt"u8.ToArray()) &&
+            CryptographicOperations.FixedTimeEquals(pass, Encoding.ASCII.GetBytes(password));
+        await stream.WriteAsync(new byte[] { 1, authorized ? (byte)0 : (byte)1 }, token);
+        if (!authorized) throw new IOException("Недействительный пароль SOCKS5.");
+        var request = await Bytes(4);
+        if (request[0] != 5 || request[2] != 0) throw new IOException("Некорректный заголовок SOCKS5.");
+        var addressLength = request[3] switch { 1 => 4, 4 => 16, _ => throw new IOException("Ожидается IP-адрес SOCKS5.") };
+        var address = new IPAddress(await Bytes(addressLength));
+        var port = BinaryPrimitives.ReadUInt16BigEndian(await Bytes(2));
+        return new SocksRequest(request[1], new IPEndPoint(address, port));
+    }
+
+    internal static ValueTask Reply(Stream stream, byte code, IPEndPoint? address, CancellationToken token)
+    {
+        address ??= new IPEndPoint(IPAddress.Loopback, 0);
+        var reply = Datagram(address, []);
+        reply[0] = 5;
+        reply[1] = code;
+        return stream.WriteAsync(reply, token);
+    }
+
+    internal static bool ParseDatagram(byte[] datagram, out IPEndPoint destination, out int offset)
+    {
+        destination = new IPEndPoint(IPAddress.None, 0);
+        offset = 0;
+        if (datagram.Length < 4 || datagram[0] != 0 || datagram[1] != 0 || datagram[2] != 0) return false;
+        var count = datagram[3] switch { 1 => 4, 4 => 16, _ => 0 };
+        if (count == 0 || datagram.Length < 6 + count) return false;
+        destination = new IPEndPoint(new IPAddress(datagram.AsSpan(4, count)), BinaryPrimitives.ReadUInt16BigEndian(datagram.AsSpan(4 + count)));
+        offset = 6 + count;
+        return destination.Port > 0;
+    }
+
+    internal static byte[] Datagram(IPEndPoint destination, byte[] payload)
+    {
+        var address = destination.Address.GetAddressBytes();
+        var packet = new byte[6 + address.Length + payload.Length];
+        packet[3] = address.Length == 4 ? (byte)1 : (byte)4;
+        address.CopyTo(packet, 4);
+        BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(4 + address.Length), (ushort)destination.Port);
+        payload.CopyTo(packet, 6 + address.Length);
+        return packet;
+    }
+}
+
+static class ProxyTransfer
+{
+    internal sealed class Counters { internal long Sent, Received; }
+
+    static async Task<int> Read(Stream stream, Memory<byte> data, CancellationToken token)
+    {
+        var header = new byte[2];
+        await stream.ReadExactlyAsync(header, token);
+        var size = BinaryPrimitives.ReadUInt16BigEndian(header);
+        await stream.ReadExactlyAsync(data[..size], token);
+        return size;
+    }
+
+    static async Task Write(Stream stream, ReadOnlyMemory<byte> data, CancellationToken token)
+    {
+        var header = new byte[2];
+        BinaryPrimitives.WriteUInt16BigEndian(header, (ushort)data.Length);
+        await stream.WriteAsync(header, token);
+        await stream.WriteAsync(data, token);
+    }
+
+    internal static async Task Tcp(TcpClient tcp, Stream peer, Counters counters, CancellationToken token)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var t = stop.Token;
+        var socket = tcp.GetStream();
+        async Task Send()
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(16_384);
+            try
+            {
+                while (true)
+                {
+                    var size = await socket.ReadAsync(buffer.AsMemory(0, 16_384), t);
+                    await Write(peer, buffer.AsMemory(0, size), t);
+                    if (size == 0) return;
+                    Interlocked.Add(ref counters.Sent, size);
+                }
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+        }
+        async Task Receive()
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(65_536);
+            try
+            {
+                while (true)
+                {
+                    var size = await Read(peer, buffer, t);
+                    if (size == 0)
+                    {
+                        tcp.Client.Shutdown(SocketShutdown.Send);
+                        return;
+                    }
+                    await socket.WriteAsync(buffer.AsMemory(0, size), t);
+                    Interlocked.Add(ref counters.Received, size);
+                }
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+        }
+        await Run(Send(), Receive(), stop, halfClose: true);
+    }
+
+    internal static async Task Udp(Func<CancellationToken, ValueTask<byte[]>> receive,
+        Func<byte[], CancellationToken, Task<int>> send, Stream peer, Counters counters, CancellationToken token, Action? activity = null)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var t = stop.Token;
+        async Task Send()
+        {
+            while (true)
+            {
+                var packet = await receive(t);
+                if (packet.Length > 65_507) throw new IOException("Слишком большая UDP-датаграмма.");
+                await Write(peer, packet, t);
+                Interlocked.Add(ref counters.Sent, packet.Length);
+                activity?.Invoke();
+            }
+        }
+        async Task Receive()
+        {
+            var buffer = ArrayPool<byte>.Shared.Rent(65_536);
+            try
+            {
+                while (true)
+                {
+                    var size = await Read(peer, buffer, t);
+                    if (size > 65_507) throw new IOException("Слишком большая UDP-датаграмма.");
+                    Interlocked.Add(ref counters.Received, await send(buffer[..size], t));
+                    activity?.Invoke();
+                }
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
+        }
+        await Run(Send(), Receive(), stop, halfClose: false);
+    }
+
+    static async Task Run(Task send, Task receive, CancellationTokenSource stop, bool halfClose)
+    {
+        try
+        {
+            await await Task.WhenAny(send, receive);
+            if (halfClose) await Task.WhenAll(send, receive);
+        }
+        finally
+        {
+            stop.Cancel();
+            try { await Task.WhenAll(send, receive); } catch { }
+        }
+    }
+}

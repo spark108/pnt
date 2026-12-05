@@ -23,6 +23,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
     Task vpnUsageWork = Task.CompletedTask;
     readonly WebPanel web = new(db, cert);
     readonly TapService tap = new(db, cert);
+    readonly ProxyService proxy = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert);
 
@@ -49,6 +50,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
         _ = Task.Run(Maintain);
         var tapWork = tap.Run(stop.Token);
+        var proxyWork = proxy.Run(stop.Token);
         try
         {
             while (!stop.IsCancellationRequested)
@@ -64,6 +66,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
             await tapWork;
+            await proxyWork;
             await ftp.Stop();
             await web.Stop();
             control.Stop();
@@ -88,13 +91,15 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest)
+        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == ProxyControl.Local)
+                await proxy.Control(peer.Stream, request, stop.Token);
             else
                 await RestartTap(peer.Stream);
             return;
@@ -219,6 +224,16 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
+            case ProxyControl.Remote or ProxyControl.Open when routed:
+                if (!ProxyControl.Authorized(db, request) ||
+                    request.Type == ProxyControl.Remote && request.Command is not ("add" or "remove" or "list"))
+                {
+                    await Peer.Send(stream, new Message("error", Error: "Запрос прокси не авторизован.", RequestId: request.RequestId));
+                    break;
+                }
+                if (request.Type == ProxyControl.Open) await proxy.Exit(stream, request, stop.Token);
+                else await proxy.Control(stream, request, stop.Token);
+                break;
             default: await Peer.Send(stream, new Message("error", Error: "Неизвестный запрос.")); break;
         }
     }
@@ -251,7 +266,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn"))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }

@@ -1,0 +1,204 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+
+namespace Pnt;
+
+static class ProxyChecks
+{
+    static void Check(bool success, string message)
+    {
+        if (!success) throw new Exception(message);
+    }
+
+    public static async Task Main()
+    {
+        var directory = Directory.CreateTempSubdirectory("pnt-proxy-check-");
+        Environment.SetEnvironmentVariable("PNT_DATA_DIR", directory.FullName);
+        Environment.SetEnvironmentVariable("PNT_CONFIG_DIR", directory.FullName);
+        Environment.SetEnvironmentVariable("PNT_DISABLE_QUIC", "1");
+        Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL", "0");
+        try
+        {
+            Check(ProxyControl.Normalize("WWW.Spark108.RU.") == "www.spark108.ru", "Domain normalization");
+            Check(ProxyControl.Normalize("10.20.30.42/24") == "10.20.30.0/24", "IPv4 mask normalization");
+            Check(ProxyControl.Normalize("2001:db8:1::1/48") == "2001:db8:1::/48", "IPv6 mask normalization");
+            var rules = new ProxyRule[] { new("10.20.0.0/16", "wide"), new("10.20.30.0/24", "specific"),
+                new("www.spark108.ru", "web"), new("2001:db8::/32", "ipv6") };
+            var plan = new ProxyPlan(rules, []);
+            Check(plan.Match(IPAddress.Parse("10.20.30.40"))?.Rule.Exit == "specific", "Longest prefix selection");
+            Check(plan.Match(IPAddress.Parse("2001:db8::1"))?.Rule.Exit == "ipv6", "IPv6 matching");
+            Check(plan.Match(IPAddress.Parse("10.21.30.40")) is null, "Unmatched address");
+            Check(plan.Hosts.Count() == 2 && plan.Hosts.All(host => plan.Match(host.Address)?.Host == "www.spark108.ru"),
+                "Domain mapping for both address families");
+            var original = "127.0.0.1 localhost\r\n# untouched\r\n";
+            var updated = ProxyHosts.Update(original, plan.Hosts.ToArray());
+            Check(ProxyHosts.Update(updated, []) == original, "Restoring the original hosts entries");
+            try
+            {
+                _ = new ProxyPlan(rules, [IPAddress.Parse("10.20.30.40")]);
+                throw new InvalidOperationException("Proxy captured a PNT endpoint");
+            }
+            catch (ArgumentException) { }
+            var commands = new[] { "add", "remove", "list", "enable", "disable", "status", "trace" };
+            foreach (var action in commands)
+            {
+                var args = action is "add" or "remove" ? new[] { "proxy", action, "example.net", "exit", "target" }
+                    : action == "list" ? new[] { "proxy", "list", "target" } : new[] { "proxy", action };
+                var code = await CommandLine.Run(args, parsed => Task.FromResult(parsed.SequenceEqual(args) ? 0 : 1), true);
+                Check(code == 0, "CLI parsing for " + action);
+            }
+            await CheckTransport(directory.FullName);
+            Console.WriteLine("PASS: proxy CLI, domains, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP half-close and UDP");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    static async Task CheckTransport(string root)
+    {
+        using var a = Certificate.Load(Path.Combine(root, "a.pfx"));
+        using var b = Certificate.Load(Path.Combine(root, "b.pfx"));
+        var original = new Node(Certificate.Id(a), "source", "192.0.2.25", Certificate.Fingerprint(a), App.Now);
+        var exit = new Node(Certificate.Id(b), "exit", "192.0.2.26", Certificate.Fingerprint(b), App.Now);
+        using var sourceDb = new Store(Path.Combine(root, "a.db"));
+        using var exitDb = new Store(Path.Combine(root, "b.db"));
+        foreach (var (db, identity) in new[] { (sourceDb, original.Id), (exitDb, exit.Id) })
+        {
+            db.Put(original);
+            db.Put(exit);
+            db.Set("self", identity);
+            db.Set("cluster", "proxy-check");
+        }
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = stop.Token;
+        var service = new Service(exitDb, b, 0);
+        var serviceWork = service.Run();
+        var port = service.ControlPort;
+        MultiplexPool.Register(original.Id, (_, _, _) => Task.CompletedTask);
+        using var raw = await Peer.ConnectRaw("127.0.0.1", exit.Cert, a, token, port);
+        await Peer.Send(raw.Stream, new Message("mux", original.Id, Name: "service"), token);
+        Check((await Peer.Read(raw.Stream, token))?.Type == "mux-ready", "Multiplex handshake");
+        var adopted = MultiplexPool.Adopt(raw, original.Id);
+        var route = new RouteTransport(sourceDb, a);
+        var source = new ProxyService(sourceDb, a);
+        try
+        {
+            sourceDb.ChangeRoutes(exit.Id, _ => [new CachedRoute(exit.Id, [original.Id, exit.Id], 1, App.Now, 1, 0, 1, true)]);
+            var request = new Message(ProxyControl.Remote, original.Id, Name: "example.net", Target: exit.Id,
+                Via: original.Id, Command: "add");
+            using (var unsigned = await route.Connect(exit.Id, cancellation: token))
+            {
+                await RouteTransport.SendTask(unsigned, request);
+                var rejected = await Peer.Read(unsigned.Stream, token);
+                Check(rejected?.Type == "error", "Unsigned proxy command accepted");
+            }
+            async Task<ProxyStatus> Remote(Message message)
+            {
+                using var peer = await route.Connect(exit.Id, cancellation: token);
+                var sent = await ProxyControl.Send(peer, message, a, token);
+                var result = await RouteTransport.ReadResult(peer, sent.RequestId, TimeSpan.FromSeconds(3), token);
+                Check(result.Type == "proxy-result" && result.Error is null, result.Error ?? "Remote proxy operation failed");
+                return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
+            }
+            var added = await Remote(request);
+            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "example.net" }], "Remote rule not stored");
+            var listed = await Remote(request with { Command = "list" });
+            Check(listed.Rules.SequenceEqual(added.Rules), "Remote list diverges from stored rules");
+            using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
+            {
+                await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "disable"), token);
+                var disabled = (await Peer.Read(local.Stream, token))!.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
+                Check(!disabled.Enabled && disabled.Rules.SequenceEqual(added.Rules), "Disable did not preserve rules");
+            }
+            Check((await Remote(request with { Command = "remove" })).Rules.Length == 0, "Remote rule not removed");
+            using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
+            {
+                await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "enable"), token);
+                var enabled = (await Peer.Read(local.Stream, token))!.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
+                Check(enabled is { Enabled: true, Active: 0 }, "Empty proxy settings did not enable");
+            }
+            await CheckTrace(service, exit, b, port, token);
+            await CheckTcp(source, exit.Id, token);
+            await CheckUdp(source, exit.Id, token);
+        }
+        finally
+        {
+            service.Stop();
+            MultiplexPool.CloseLocal(original.Id);
+            await Task.WhenAll(serviceWork, adopted).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    static async Task CheckTrace(Service service, Node exit, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate,
+        int port, CancellationToken token)
+    {
+        using var trace = await Peer.ConnectRaw("127.0.0.1", exit.Cert, certificate, token, port);
+        await Peer.Send(trace.Stream, new Message(ProxyControl.Local, Command: "trace"), token);
+        Check((await Peer.Read(trace.Stream, token))?.Type == "proxy-result", "Trace did not subscribe");
+        var proxy = (ProxyService)typeof(Service).GetField("proxy", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(service)!;
+        var start = new ProxyEvent(DateTimeOffset.UtcNow, "test-flow", "открытие", "tcp", "example.net", 443, exit.Id);
+        proxy.StartFlow(start, new ProxyTransfer.Counters { Sent = 500, Received = 120 });
+        proxy.EndFlow(start, null);
+        Check((await Peer.Read(trace.Stream, token))?.StoreData?.Deserialize<ProxyEvent>(App.Json) == start, "Open event missing from trace");
+        ProxyEvent? completed;
+        do { completed = (await Peer.Read(trace.Stream, token))?.StoreData?.Deserialize<ProxyEvent>(App.Json); }
+        while (completed is { State: "передача" });
+        Check(completed is { State: "закрытие", Sent: 500, Received: 120 }, "Trace byte counters missing");
+    }
+
+    static async Task CheckTcp(ProxyService source, string exit, CancellationToken token)
+    {
+        using var resource = new TcpListener(IPAddress.Loopback, 0);
+        using var incoming = new TcpListener(IPAddress.Loopback, 0);
+        resource.Start();
+        incoming.Start();
+        using var app = new TcpClient();
+        await app.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)incoming.LocalEndpoint).Port, token);
+        using var appStream = app.GetStream();
+        using var accepted = await incoming.AcceptTcpClientAsync(token);
+        var rule = new ProxyRule("localhost", exit);
+        using var peer = await source.Connect(rule, rule.Destination, ((IPEndPoint)resource.LocalEndpoint).Port, "tcp", token);
+        using var server = await resource.AcceptTcpClientAsync(token);
+        using var serverStream = server.GetStream();
+        var counters = new ProxyTransfer.Counters();
+        var transfer = ProxyTransfer.Tcp(accepted, peer.Stream, counters, token);
+        await appStream.WriteAsync("pnt request"u8.ToArray(), token);
+        app.Client.Shutdown(SocketShutdown.Send);
+        using var request = new MemoryStream();
+        await serverStream.CopyToAsync(request, token);
+        Check(Encoding.UTF8.GetString(request.ToArray()) == "pnt request", "TCP data or half-close lost in transit");
+        await serverStream.WriteAsync("pnt reply"u8.ToArray(), token);
+        server.Client.Shutdown(SocketShutdown.Send);
+        using var reply = new MemoryStream();
+        await appStream.CopyToAsync(reply, token);
+        await transfer;
+        Check(Encoding.UTF8.GetString(reply.ToArray()) == "pnt reply" && counters is { Sent: 11, Received: 9 }, "TCP reply or counters lost");
+    }
+
+    static async Task CheckUdp(ProxyService source, string exit, CancellationToken token)
+    {
+        var address = Socket.OSSupportsIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
+        using var resource = new UdpClient(new IPEndPoint(address, 0));
+        var rule = new ProxyRule(address.ToString(), exit);
+        using var peer = await source.Connect(rule, rule.Destination, ((IPEndPoint)resource.Client.LocalEndPoint!).Port, "udp", token);
+        byte[] content = [3, 0, 254, 15];
+        using var proxySocket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var app = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        proxySocket.Connect((IPEndPoint)app.Client.LocalEndPoint!);
+        app.Connect((IPEndPoint)proxySocket.Client.LocalEndPoint!);
+        using var end = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var counters = new ProxyTransfer.Counters();
+        var transfer = ProxyTransfer.Udp(async t => (await proxySocket.ReceiveAsync(t)).Buffer,
+            (packet, t) => proxySocket.SendAsync(packet, t).AsTask(), peer.Stream, counters, end.Token);
+        await app.SendAsync(content, token);
+        var datagram = await resource.ReceiveAsync(token);
+        Check(datagram.Buffer.SequenceEqual(content), "UDP datagram lost or corrupted");
+        await resource.SendAsync(datagram.Buffer, datagram.RemoteEndPoint, token);
+        Check((await app.ReceiveAsync(token)).Buffer.SequenceEqual(content), "UDP reply lost or corrupted");
+        end.Cancel();
+        try { await transfer; } catch (OperationCanceledException) { }
+        Check(counters is { Sent: 4, Received: 4 }, "UDP byte counters lost");
+    }
+}
