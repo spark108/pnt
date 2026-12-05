@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Buffers.Binary;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -26,6 +27,8 @@ static class ProxyChecks
         try
         {
             Check(ProxyControl.Normalize("WWW.Spark108.RU.") == "www.spark108.ru", "Domain normalization");
+            Check(ProxyControl.Normalize("*.SPARK108.RU.") == "*.spark108.ru", "Wildcard normalization");
+            Check(ProxyControl.Normalize("*.пример.рф") == "*.xn--e1afmkfd.xn--p1ai", "IDN wildcard normalization");
             Check(ProxyControl.Normalize("10.20.30.42/24") == "10.20.30.0/24", "IPv4 mask normalization");
             Check(ProxyControl.Normalize("2001:db8:1::1/48") == "2001:db8:1::/48", "IPv6 mask normalization");
             var rules = new ProxyRule[] { new("10.20.0.0/16", "wide"), new("10.20.30.0/24", "specific"),
@@ -45,6 +48,7 @@ static class ProxyChecks
                 throw new InvalidOperationException("Proxy captured a PNT endpoint");
             }
             catch (ArgumentException) { }
+            await CheckWildcardDns();
             var commands = new[] { "add", "remove", "list", "enable", "disable", "status", "trace" };
             foreach (var action in commands)
             {
@@ -55,9 +59,103 @@ static class ProxyChecks
             }
             CheckReleaseKits(directory.FullName);
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: proxy CLI, domains, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP/UDP and cluster component cache");
+            Console.WriteLine("PASS: proxy CLI, wildcard DNS over UDP/TCP, CIDR precedence, hosts and resolver restoration, signed remote rules, trace, routed TCP/UDP and cluster component cache");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    static async Task CheckWildcardDns()
+    {
+        const string mask = "*.spark108.ru";
+        Check(ProxyControl.Matches(mask, "a.b.spark108.ru"), "Nested subdomain did not match");
+        foreach (var name in new[] { "spark108.ru", "notspark108.ru", "a.spark108.ru.example", "a..spark108.ru", mask })
+            Check(!ProxyControl.Matches(mask, name), "Unexpected wildcard match for " + name);
+        foreach (var invalid in new[] { "www.*.spark108.ru", "**.spark108.ru", "*.127.0.0.1", "*.spark108..ru", "*." })
+        {
+            try
+            {
+                _ = ProxyControl.Normalize(invalid);
+                throw new InvalidOperationException("Accepted invalid wildcard " + invalid);
+            }
+            catch (ArgumentException) { }
+        }
+
+        var addresses = new ProxyPlan.DomainAddresses();
+        var plan = new ProxyPlan([new(mask, "wildcard"), new("*.internal.spark108.ru", "specific"),
+            new("www.internal.spark108.ru", "exact")], [], domains: addresses);
+        Check(plan.Hosts.Length == 2, "Wildcard added a static hosts entry");
+        Check(plan.DnsSuffixes.SequenceEqual(["internal.spark108.ru", "spark108.ru"]), "DNS suffix order");
+        using var upstream = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        await using var dns = new ProxyDns(plan, new IPEndPoint(IPAddress.Loopback, 0),
+            [(IPEndPoint)upstream.Client.LocalEndPoint!], new HashSet<IPAddress> { IPAddress.Loopback });
+        using var client = new UdpClient(AddressFamily.InterNetwork);
+        client.Connect(dns.Endpoint);
+        async Task<byte[]> Query(string name, ushort type)
+        {
+            await client.SendAsync(DnsQuery(name, type).AsMemory(), token);
+            return (await client.ReceiveAsync(token)).Buffer;
+        }
+        static IPAddress Answer(byte[] response, int addressLength)
+        {
+            Check(response[7] == 1, "Expected one DNS address");
+            return new IPAddress(response.AsSpan(response.Length - addressLength));
+        }
+        foreach (var (name, exit) in new[] { ("a.b.spark108.ru", "wildcard"), ("www.internal.spark108.ru", "exact"),
+            ("used.internal.spark108.ru", "specific"), ("internal.spark108.ru", "wildcard") })
+        {
+            var address = Answer(await Query(name.ToUpperInvariant(), 1), 4);
+            Check(plan.Routes.Any(route => route.BaseAddress.AddressFamily == address.AddressFamily && route.Contains(address)), "DNS address is not routed");
+            Check(plan.Match(address) is { } mapped && mapped.Host == name && mapped.Rule.Exit == exit, "Wrong exit for " + name);
+            Check(Answer(await Query(name, 1), 4).Equals(address), "Unstable address for " + name);
+        }
+        Check((await Query("a.spark108.ru", 65))[7] == 0, "HTTPS records must not leak real address hints");
+        using (var tcp = new TcpClient())
+        {
+            await tcp.ConnectAsync(dns.Endpoint, token);
+            var stream = tcp.GetStream();
+            var request = DnsQuery("ipv6.spark108.ru", 28);
+            var length = new byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(length, (ushort)request.Length);
+            await stream.WriteAsync(length, token);
+            await stream.WriteAsync(request, token);
+            await stream.ReadExactlyAsync(length, token);
+            var response = new byte[BinaryPrimitives.ReadUInt16BigEndian(length)];
+            await stream.ReadExactlyAsync(response, token);
+            Check(plan.Match(Answer(response, 16))?.Host == "ipv6.spark108.ru", "TCP AAAA did not map to the real hostname");
+        }
+        foreach (var name in new[] { "spark108.ru", "other.example" })
+        {
+            var result = Query(name, 1);
+            var forwarded = await upstream.ReceiveAsync(token);
+            Check(forwarded.Buffer.SequenceEqual(DnsQuery(name, 1)), "Unmatched DNS query was not relayed");
+            forwarded.Buffer[2] |= 0x80;
+            await upstream.SendAsync(forwarded.Buffer, forwarded.RemoteEndPoint, token);
+            Check((await result).SequenceEqual(forwarded.Buffer), "Upstream DNS response was changed");
+        }
+        var cached = Answer(await Query("a.b.spark108.ru", 1), 4);
+        var updated = new ProxyPlan([new(mask, "new-exit")], [], domains: addresses);
+        Check(updated.Match(cached) is { Host: "a.b.spark108.ru", Rule.Exit: "new-exit" }, "Cached address lost on rule change");
+        var removed = new ProxyPlan([], [], domains: addresses);
+        Check(removed.Match(cached) is null, "Removed wildcard still matches cached address");
+        const string resolver = "# comment\r\n search example.net\r\n\tnameserver 192.0.2.1\r\n" +
+            "nameserver 2001:db8::53 # comment\r\noptions edns0";
+        var configured = ProxyDnsPolicy.UpdateResolvConf(resolver, install: true);
+        Check(ProxyDnsPolicy.UpdateResolvConf(configured, install: true) == configured, "Resolver configuration is not idempotent");
+        Check(ProxyDnsPolicy.UpdateResolvConf(configured, install: false) == resolver, "Original resolver was not restored");
+    }
+
+    static byte[] DnsQuery(string name, ushort type)
+    {
+        var packet = new List<byte> { 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        foreach (var label in name.Split('.'))
+        {
+            packet.Add((byte)label.Length);
+            packet.AddRange(Encoding.ASCII.GetBytes(label));
+        }
+        packet.AddRange([0, (byte)(type >> 8), (byte)type, 0, 1]);
+        return packet.ToArray();
     }
 
     static void CheckReleaseKits(string root)
@@ -119,7 +217,7 @@ static class ProxyChecks
         try
         {
             sourceDb.ChangeRoutes(exit.Id, _ => [new CachedRoute(exit.Id, [original.Id, exit.Id], 1, App.Now, 1, 0, 1, true)]);
-            var request = new Message(ProxyControl.Remote, original.Id, Name: "example.net", Target: exit.Id,
+            var request = new Message(ProxyControl.Remote, original.Id, Name: "*.example.net", Target: exit.Id,
                 Via: original.Id, Command: "add");
             using (var unsigned = await route.Connect(exit.Id, cancellation: token))
             {
@@ -136,7 +234,7 @@ static class ProxyChecks
                 return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
             }
             var added = await Remote(request);
-            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "example.net" }], "Remote rule not stored");
+            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net" }], "Remote rule not stored");
             var listed = await Remote(request with { Command = "list" });
             Check(listed.Rules.SequenceEqual(added.Rules), "Remote list diverges from stored rules");
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
