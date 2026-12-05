@@ -131,6 +131,7 @@ static class App
             case ["vpn", .. var vpnArgs]: await VpnControl.Command(db,cert,vpnArgs);break;
             case ["tap", .. var tapArgs]: await TapControl.Command(db,cert,tapArgs);break;
             case ["proxy", .. var proxyArgs]: await ProxyControl.Command(db,cert,proxyArgs);break;
+            case ["cache", .. var cacheArgs]: return await ComponentRelease.Command(db,cert,cacheArgs);
             case ["ftp", .. var ftpArgs]:await FtpControl.Command(db,cert,ftpArgs);break;
             case ["node","relay",var action,..var relayArgs]:await NodeManagement.Relay(db,cert,action,relayArgs);break;
             case ["cesium", .. var cesiumArgs]:await CesiumControl.Command(db,cesiumArgs);break;

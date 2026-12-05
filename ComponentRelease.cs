@@ -1,0 +1,150 @@
+using System.Formats.Tar;
+using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Pnt;
+
+static class ComponentRelease
+{
+    static readonly HashSet<string> Targets =
+    [
+        "win-x64", "win-arm64", "linux-x64-debian12", "linux-arm64-debian12",
+        "linux-x64-debian13", "linux-arm64-debian13"
+    ];
+
+    internal static string? Installed
+    {
+        get
+        {
+            var value = typeof(ComponentRelease).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                .InformationalVersion.Split('+').Last();
+            return IsRevision(value) ? value!.ToLowerInvariant() : null;
+        }
+    }
+
+    static bool IsRevision(string? value) => value is { Length: 40 } && value.All(Uri.IsHexDigit);
+
+    static string Key(string revision, string target)
+    {
+        if (!IsRevision(revision) || !Targets.Contains(target)) throw new ArgumentException("Укажите SHA Git и поддерживаемую платформу релиза PNT.");
+        return "pnt-release-" + revision.ToLowerInvariant() + "-" + target;
+    }
+
+    internal static async Task<int> Command(Store db, X509Certificate2 certificate, string[] args)
+    {
+        LocalAccess.DemandAdministrator();
+        var cache = new ComponentCache(db, certificate);
+        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(8));
+        if (args is ["fetch", var name, var destination])
+        {
+            var file = await cache.GetNamed(name, limit.Token);
+            if (file is null) return 2;
+            Export(file, destination);
+            return 0;
+        }
+        if (args is ["publish", var component, var sourceFile])
+        {
+            var published = await cache.Publish(component, sourceFile, limit.Token);
+            Console.WriteLine(published.Sha256);
+            return 0;
+        }
+        if (args is ["warm", var target])
+        {
+            if (!Targets.Contains(target)) throw new ArgumentException("Укажите поддерживаемую платформу релиза PNT.");
+            await ProxyDependency.Warm(cache, target, limit.Token);
+            return 0;
+        }
+        if (args is ["release-version", var eventId])
+        {
+            if (db.Update() is not { } announcement || announcement.Id != eventId) return 2;
+            Console.WriteLine(announcement.Commit);
+            return 0;
+        }
+        if (args.Length is 4 or 5 && args[0] == "release-get")
+        {
+            var notice = db.Update();
+            var version = args[1] switch
+            {
+                "installed" => Installed,
+                "announced" when args.Length == 5 => notice?.Id == args[4] ? notice.Commit : null,
+                "announced" => notice?.Commit != Installed ? notice?.Commit : null,
+                _ => args[1]
+            };
+            if (version is null) return 2;
+            var file = await cache.GetNamed(Key(version, args[2]), limit.Token);
+            if (file is null) return 2;
+            Export(file, args[3]);
+            Console.WriteLine(version);
+            return 0;
+        }
+        if (args.Length is 5 or 6 && args[0] == "release-publish")
+        {
+            var key = Key(args[1], args[2]);
+            var path = Path.Combine(Path.GetTempPath(), "pnt-kit-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Pack(path, args[1], args[2], args[3], args[4], args.ElementAtOrDefault(5));
+                var published = await cache.Publish(key, path, limit.Token);
+                Console.WriteLine(published.Name + " " + published.Sha256);
+                if (db.Get("cluster") is not null && db.Self()?.Removed == false && db.Get("left") != "1")
+                {
+                    try { await ProxyDependency.Warm(cache, args[2], limit.Token); }
+                    catch (Exception e) when (e is IOException or HttpRequestException or OperationCanceledException)
+                    { Console.Error.WriteLine("pnt: cache: " + e.Message); }
+                }
+            }
+            finally { File.Delete(path); }
+            return 0;
+        }
+        throw new ArgumentException("Неизвестная операция кэша компонентов PNT.");
+    }
+
+    static void Export(string file, string destination)
+    {
+        var path = Path.GetFullPath(destination);
+        var partial = path + "." + Guid.NewGuid().ToString("N") + ".part";
+        try { File.Copy(file, partial); File.Move(partial, path, overwrite: true); }
+        finally { File.Delete(partial); }
+    }
+
+    internal static void Pack(string path, string revision, string target, string binary, string source, string? apt)
+    {
+        _ = Key(revision, target);
+        var windows = target.StartsWith("win-", StringComparison.Ordinal);
+        var files = new List<(string Source, string Name)> { (binary, windows ? "pnt.exe" : "pnt") };
+        var scripts = windows ? new[] { "pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1" } :
+            new[] { "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh" };
+        files.AddRange(scripts.Select(name => (Path.Combine(source, name), name)));
+        if (!windows && apt is not null && Directory.Exists(apt))
+        {
+            string[] buildPackages = ["dotnet-", "aspnetcore-", "netstandard-"];
+            files.AddRange(Directory.EnumerateFiles(apt, "*.deb")
+                .Where(package => !buildPackages.Any(prefix => Path.GetFileName(package).StartsWith(prefix, StringComparison.Ordinal)))
+                .Select(package => (package, "apt/" + Path.GetFileName(package))));
+            var complete = Path.Combine(apt, "complete");
+            if (File.Exists(complete)) files.Add((complete, "apt/complete"));
+        }
+
+        using var output = new FileStream(path, FileMode.CreateNew);
+        if (windows)
+        {
+            using var zip = new ZipArchive(output, ZipArchiveMode.Create);
+            foreach (var (file, name) in files) zip.CreateEntryFromFile(file, name, CompressionLevel.Fastest);
+            using var version = new StreamWriter(zip.CreateEntry("revision").Open());
+            version.WriteLine(revision);
+        }
+        else
+        {
+            using var gzip = new GZipStream(output, CompressionLevel.Fastest);
+            using var tar = new TarWriter(gzip, TarEntryFormat.Pax);
+            foreach (var (file, name) in files)
+            {
+                using var input = File.OpenRead(file);
+                tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, name) { DataStream = input });
+            }
+            using var version = new MemoryStream(System.Text.Encoding.ASCII.GetBytes(revision + "\n"));
+            tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, "revision") { DataStream = version });
+        }
+    }
+}

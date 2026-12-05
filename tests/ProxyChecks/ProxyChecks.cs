@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Formats.Tar;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Reflection;
 using System.Text;
@@ -51,10 +53,40 @@ static class ProxyChecks
                 var code = await CommandLine.Run(args, parsed => Task.FromResult(parsed.SequenceEqual(args) ? 0 : 1), true);
                 Check(code == 0, "CLI parsing for " + action);
             }
+            CheckReleaseKits(directory.FullName);
             await CheckTransport(directory.FullName);
             Console.WriteLine("PASS: proxy CLI, domains, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP/UDP and cluster component cache");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    static void CheckReleaseKits(string root)
+    {
+        var source = Path.Combine(root, "pack-source");
+        var apt = Path.Combine(source, "apt");
+        Directory.CreateDirectory(apt);
+        Directory.CreateDirectory(Path.Combine(source, "deploy"));
+        foreach (var script in new[] { "pnt.sh", "pnt.bat", "deploy/pnt.service", "deploy/operation-ui.sh",
+            "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1" })
+            File.WriteAllText(Path.Combine(source, script), script);
+        File.WriteAllText(Path.Combine(apt, "libmsquic_fixture_amd64.deb"), "fixture");
+        File.WriteAllText(Path.Combine(apt, "dotnet-sdk-fixture_amd64.deb"), "build dependency");
+        var revision = new string('a', 40);
+        var binary = Path.Combine(source, "pnt-build");
+        File.WriteAllText(binary, "fixture binary");
+        var windows = Path.Combine(root, "win.zip");
+        ComponentRelease.Pack(windows, revision, "win-x64", binary, source, null);
+        using (var zip = ZipFile.OpenRead(windows))
+            Check(zip.GetEntry("pnt.exe") is not null && zip.GetEntry("deploy/pnt.ps1") is not null && zip.GetEntry("revision") is not null,
+                "Windows package is missing normal installation files");
+        var linux = Path.Combine(root, "linux.tar.gz");
+        ComponentRelease.Pack(linux, revision, "linux-x64-debian13", binary, source, apt);
+        using var gzip = new GZipStream(File.OpenRead(linux), CompressionMode.Decompress);
+        using var tar = new TarReader(gzip);
+        var entries = new HashSet<string>();
+        while (tar.GetNextEntry() is { } entry) entries.Add(entry.Name);
+        Check(entries.SetEquals(["pnt", "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh", "apt/libmsquic_fixture_amd64.deb", "revision"]),
+            "Debian package is missing dependencies or carries the build SDK");
     }
 
     static async Task CheckTransport(string root)

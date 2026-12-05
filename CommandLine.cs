@@ -121,6 +121,16 @@ static class CommandLine
         Group("forward", "Проброс TCP-портов через сеть PNT.");
         Group("ftp", "Файловый FTPS-шлюз к узлам кластера.");
         Group("tap", "Внутренняя Ethernet-сеть узлов PNT.");
+        Group("cache", "Кэш компонентов PNT на узлах кластера.");
+        Leaf("cache publish", "Подписать и опубликовать файл компонента.", [("name", "Имя и версия компонента."), ("file", "Файл компонента.")]);
+        Leaf("cache fetch", "Получить компонент из сети PNT.", [("name", "Имя и версия компонента."), ("destination", "Путь назначения.")]);
+        Leaf("cache warm", "Подготовить зависимости TAP и прокси в кэше.", [("target", "Платформа комплекта.")]);
+        Leaf("cache release-get", "Получить комплект релиза через PNT.", [("revision", "SHA Git, announced или installed."),
+            ("target", "Платформа комплекта."), ("destination", "Путь для сохранения архива."), ("event?", "ID события автообновления.")]);
+        Leaf("cache release-version", "Показать SHA для события обновления.", [("event", "ID события автообновления.")], hidden:true);
+        Leaf("cache release-publish", "Упаковать и опубликовать готовую сборку PNT.", [("revision", "SHA Git."),
+            ("target", "Платформа комплекта."), ("binary", "Готовый бинарник PNT."), ("source", "Каталог исходников PNT."),
+            ("apt?", "Каталог пакетов Debian для офлайн-установки.")]);
         Group("proxy", "Маршрутизация отдельных ресурсов через узлы PNT.");
         foreach (var action in new[] { "add", "remove" })
             Leaf("proxy " + action, action == "add" ? "Добавить правило проксирования." : "Удалить правило проксирования.",

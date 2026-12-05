@@ -344,6 +344,20 @@ static class ProxyDependency
 
     static string TunUrl(string asset) => $"https://github.com/xjasonlyu/tun2socks/releases/download/v{Version}/{asset}.zip";
 
+    internal static async Task Warm(ComponentCache cache, string target, CancellationToken token)
+    {
+        var windows = target.StartsWith("win-", StringComparison.Ordinal);
+        var platform = windows ? "windows" : "linux";
+        var arch = target.Contains("arm64", StringComparison.Ordinal) ? "arm64" : "amd64";
+        var packages = new List<(string Url, string Hash)> { (TunUrl($"tun2socks-{platform}-{arch}"), Hashes(platform, arch).Archive) };
+        if (windows) packages.AddRange([(WintunUrl, WintunHash), (TapUrl, TapHash)]);
+        foreach (var (url, hash) in packages)
+        {
+            using var archive = await GetArchive(cache, url, hash, token);
+            Console.WriteLine($"Компонент доступен в кэше: {Path.GetFileName(new Uri(url).AbsolutePath)}");
+        }
+    }
+
     internal static async Task<string> Ensure(ComponentCache cache, CancellationToken token)
     {
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsLinux() ? "linux" :

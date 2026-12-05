@@ -44,7 +44,11 @@ static class Provisioning
         if(bundle.State.Web is not null)db.PutWeb(bundle.State.Web);
         if(bundle.State.Ftp is not null)db.PutFtp(bundle.State.Ftp);
         if(bundle.State.Cesium is not null)db.PutCesium(bundle.State.Cesium);
-        if(bundle.State.Update is not null){db.PutUpdate(bundle.State.Update);db.Set("update_applied",bundle.State.Update.Id);}
+        if (bundle.State.Update is { } update)
+        {
+            db.PutUpdate(update);
+            if (ComponentRelease.Installed == update.Commit) db.Set("update_applied", update.Id);
+        }
         db.Set("self",bundle.Target.Id);db.Set("key_hash",bundle.KeyHash);
         db.Set("bootstrap_host",bundle.Entry);db.Set("bootstrap_peer_cert",bundle.Source.Cert);
         db.Set("bootstrap_pin:"+bundle.Entry,bundle.Source.Cert);db.Set("left","0");
