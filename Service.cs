@@ -24,6 +24,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
     readonly WebPanel web = new(db, cert);
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = new(db, cert);
+    readonly ComponentCache components = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert);
 
@@ -224,6 +225,9 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
+            case ComponentCache.Info or ComponentCache.Download when routed:
+                await components.Serve(stream, request, stop.Token);
+                break;
             case ProxyControl.Remote or ProxyControl.Open when routed:
                 if (!ProxyControl.Authorized(db, request) ||
                     request.Type == ProxyControl.Remote && request.Command is not ("add" or "remove" or "list"))
@@ -266,7 +270,7 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }

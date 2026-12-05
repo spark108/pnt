@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -51,7 +52,7 @@ static class ProxyChecks
                 Check(code == 0, "CLI parsing for " + action);
             }
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: proxy CLI, domains, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP half-close and UDP");
+            Console.WriteLine("PASS: proxy CLI, domains, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP/UDP and cluster component cache");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -122,6 +123,7 @@ static class ProxyChecks
             await CheckTrace(service, exit, b, port, token);
             await CheckTcp(source, exit.Id, token);
             await CheckUdp(source, exit.Id, token);
+            await CheckComponentCache(sourceDb, exitDb, a, b, root, token);
             await CheckActivationTimeout(sourceDb, a, exit.Id, root, token);
         }
         finally
@@ -130,6 +132,50 @@ static class ProxyChecks
             MultiplexPool.CloseLocal(original.Id);
             await Task.WhenAll(serviceWork, adopted).WaitAsync(TimeSpan.FromSeconds(10));
         }
+    }
+
+    static async Task CheckComponentCache(Store source, Store exit,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 a, System.Security.Cryptography.X509Certificates.X509Certificate2 b,
+        string root, CancellationToken token)
+    {
+        var fixture = Path.Combine(root, "fixture-component");
+        var data = RandomNumberGenerator.GetBytes(386_417);
+        await File.WriteAllBytesAsync(fixture, data, token);
+        var origin = new ComponentCache(exit, b, Path.Combine(root, "components"));
+        var recipient = new ComponentCache(source, a, Path.Combine(root, "received-components"));
+        var signed = await origin.Publish("fixture-release-1", fixture, token);
+        var received = await recipient.GetNamed("fixture-release-1", token);
+        Check(received is not null && (await File.ReadAllBytesAsync(received, token)).SequenceEqual(data),
+            "The verified component did not arrive via PNT");
+        Check(await recipient.GetNamed("fixture-release-2", token) is null, "A different version was substituted for the requested version");
+
+        var pinned = new ComponentCache(source, a, Path.Combine(root, "received-pinned"));
+        int originCalls = 0;
+        var hit = await pinned.GetPinned(signed.Sha256, data.Length, _ =>
+        {
+            originCalls++;
+            throw new InvalidOperationException("Origin must not be used on a PNT cache hit");
+        }, token);
+        Check(originCalls == 0 && (await File.ReadAllBytesAsync(hit, token)).SequenceEqual(data), "Pinned component missed the PNT cache");
+        File.Delete(Path.Combine(root, "components", signed.Sha256 + ".blob"));
+        Check(await recipient.GetNamed("fixture-release-1", token) == received, "Verified local cache stopped working when the publisher lost its file");
+
+        var fresh = new byte[] { 81, 32, 7 };
+        var sha = Convert.ToHexString(SHA256.HashData(fresh)).ToLowerInvariant();
+        Task<Stream> FetchOrigin(CancellationToken _)
+        {
+            originCalls++;
+            return Task.FromResult<Stream>(new MemoryStream(fresh));
+        }
+        var first = await pinned.GetPinned(sha, 1024, FetchOrigin, token);
+        Check(await pinned.GetPinned(sha, 1024, FetchOrigin, token) == first && originCalls == 1, "Origin fallback was not cached");
+        try
+        {
+            await pinned.GetPinned(new string('f', 64), 1024, FetchOrigin, token);
+            throw new InvalidOperationException("A component with a wrong hash was accepted");
+        }
+        catch (IOException e) when (e.Message.Contains("Контрольная сумма")) { }
+        Check(!Directory.EnumerateFiles(Path.Combine(root, "received-pinned"), "*.part").Any(), "A failed transfer left a partial cache entry");
     }
 
     static async Task CheckActivationTimeout(Store db, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate,
