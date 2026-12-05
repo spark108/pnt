@@ -16,6 +16,7 @@ usage() {
 Usage: sudo ./pnt.sh <command>
 
   install                 Install PNT on this Debian server
+  install --package FILE  Install from a verified PNT release kit
   install -r root@ip      Install on another server and join it to this cluster
   update                  Update this server and announce it to the cluster
   update --check          Check GitHub without installing or stopping the service
@@ -62,7 +63,13 @@ step() {
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
 }
 
-install_dependencies() {
+debian_target() {
+    . /etc/os-release
+    case "$ID:$VERSION_ID" in debian:12|debian:13) ;; *) return 1 ;; esac
+    printf '%s-debian%s\n' "$(runtime_id)" "$VERSION_ID"
+}
+
+runtime_packages() {
     require_command apt-get
     [ -r /etc/os-release ] || die 'Cannot read /etc/os-release.'
     . /etc/os-release
@@ -72,21 +79,103 @@ install_dependencies() {
         13) icu_package=libicu76; ssl_package=libssl3t64 ;;
         *) die 'Debian 12 or 13 is required.' ;;
     esac
+    RUNTIME_PACKAGES="ca-certificates curl openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g $icu_package $ssl_package libmsquic"
+}
+
+apt_install() { apt-get -o "Dir::Cache::archives=$TEMP_DIR/apt/" "$@"; }
+
+install_dependencies() {
+    runtime_packages
+    if runtime_installed; then
+        [ "${1:-}" != runtime ] || return 0
+        if command -v git >/dev/null 2>&1 && command -v dotnet >/dev/null 2>&1 &&
+            dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then return 0; fi
+    fi
     export DEBIAN_FRONTEND=noninteractive
+    install -d -m 755 "$TEMP_DIR/apt" "$TEMP_DIR/apt/partial"
     apt-get update
-    apt-get install -y ca-certificates curl git openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 \
-        libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g "$icu_package" "$ssl_package"
+    apt_install install -y ${RUNTIME_PACKAGES% libmsquic}
     if ! dpkg-query -W -f='${Status}' packages-microsoft-prod 2>/dev/null | grep -q 'install ok installed'; then
         curl -fsSL "https://packages.microsoft.com/config/debian/$VERSION_ID/packages-microsoft-prod.deb" \
             -o "$TEMP_DIR/packages-microsoft-prod.deb"
         dpkg -i "$TEMP_DIR/packages-microsoft-prod.deb"
         apt-get update
     fi
-    apt-get install -y libmsquic
+    apt_install install -y libmsquic
+    [ "${1:-}" != runtime ] || return 0
+    apt_install install -y git
     if ! command -v dotnet >/dev/null 2>&1 || ! dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
-        apt-get install -y dotnet-sdk-10.0
+        apt_install install -y dotnet-sdk-10.0
     fi
     dotnet --list-sdks | grep -q '^10\.' || die '.NET 10 SDK installation failed.'
+}
+
+runtime_installed() {
+    for package in $RUNTIME_PACKAGES; do
+        [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" = 'install ok installed' ] || return 1
+    done
+}
+
+prepare_cached_runtime() {
+    runtime_packages
+    runtime_installed && return 0
+    if [ -d "$KIT_DIR/apt" ]; then
+        set --
+        for archive in "$KIT_DIR"/apt/*.deb; do
+            [ -f "$archive" ] || continue
+            package=$(dpkg-deb -f "$archive" Package)
+            version=$(dpkg-deb -f "$archive" Version)
+            installed=$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null || true)
+            if [ -z "$installed" ] || dpkg --compare-versions "$installed" lt "$version"; then set -- "$@" "$archive"; fi
+        done
+        if [ "$#" -gt 0 ] && DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y "$@" &&
+            runtime_installed; then return 0; fi
+    fi
+    install_dependencies runtime
+}
+
+stage_kit() {
+    KIT_DIR=$TEMP_DIR/kit
+    install -d -m 700 "$KIT_DIR" "$TEMP_DIR/build"
+    tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR"
+    [ -s "$KIT_DIR/pnt" ] && [ -f "$KIT_DIR/deploy/pnt.service" ] && [ -f "$KIT_DIR/pnt.sh" ] &&
+        [ -f "$KIT_DIR/deploy/operation-ui.sh" ] || die 'Incomplete Linux release kit.'
+    RELEASE_COMMIT=$(cat "$KIT_DIR/revision")
+    printf '%s\n' "$RELEASE_COMMIT" | grep -Eq '^[a-fA-F0-9]{40}$' || die 'Invalid release revision.'
+    install -m 755 "$KIT_DIR/pnt" "$TEMP_DIR/build/pnt"
+    BUILD_UNIT=$KIT_DIR/deploy/pnt.service
+}
+
+publish_release() {
+    if [ -z "$RELEASE_COMMIT" ]; then
+        RELEASE_COMMIT=$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null) || return 0
+    fi
+    apt_packages=$TEMP_DIR/apt
+    if [ -n "$KIT_DIR" ]; then
+        if [ -d "$KIT_DIR/apt" ]; then apt_packages=$KIT_DIR/apt; fi
+    else
+        runtime_packages
+        if [ -f "$TEMP_DIR/previous.tar.gz" ]; then
+            # The signed previous kit has already been checked before sharing its Debian archives.
+            if tar -tzf "$TEMP_DIR/previous.tar.gz" | grep -qx 'apt/complete'; then
+                install -d -m 755 "$TEMP_DIR/previous"
+                tar -xzf "$TEMP_DIR/previous.tar.gz" -C "$TEMP_DIR/previous"
+                apt_packages=$TEMP_DIR/previous/apt
+            fi
+        fi
+        if [ "$apt_packages" = "$TEMP_DIR/apt" ]; then
+            install -d -m 755 "$apt_packages" "$apt_packages/partial"
+            : > "$TEMP_DIR/empty-status"
+            if DEBIAN_FRONTEND=noninteractive timeout 120 apt-get -o "Dir::State::status=$TEMP_DIR/empty-status" \
+                -o "Dir::Cache::archives=$apt_packages/" --download-only --no-install-recommends install -y $RUNTIME_PACKAGES; then
+                : > "$apt_packages/complete"
+            else
+                printf '%s\n' 'PNT: комплект Debian содержит только пакеты, доступные в локальном кэше.'
+            fi
+        fi
+    fi
+    "$BIN" cache release-publish "$RELEASE_COMMIT" "$(debian_target)" "$BIN" "$SCRIPT_DIR" "$apt_packages" ||
+        printf '%s\n' 'PNT: не удалось разместить комплект релиза в кэше.'
 }
 
 publish_source() {
@@ -111,37 +200,76 @@ configure_access() {
 
 install_local() {
     [ ! -e "$BIN" ] || die 'PNT is already installed; use update.'
-    step 'Зависимости Debian и .NET установлены' install_dependencies
-    if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
-    step 'Бинарник собран' publish_source
+    if [ -n "$PACKAGE_FILE" ]; then
+        step 'Комплект PNT распакован' stage_kit "$PACKAGE_FILE"
+        step 'Зависимости Debian подготовлены' prepare_cached_runtime
+    else
+        step 'Зависимости Debian и .NET установлены' install_dependencies
+        if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
+        step 'Бинарник собран' publish_source
+    fi
     install -d -m 755 "$INSTALL_DIR"
     install -d -m 700 /var/lib/pnt
     begin_stage 'Установка бинарника и службы'
     INSTALLED=1
     install -m 755 "$TEMP_DIR/build/pnt" "$BIN"
     ln -sfn "$BIN" "$LINK"
-    install -m 644 "$SCRIPT_DIR/deploy/pnt.service" "$UNIT"
+    install -m 644 "$BUILD_UNIT" "$UNIT"
+    if [ -n "$KIT_DIR" ]; then
+        SCRIPT_DIR=$INSTALL_DIR/deployment
+        install -d -m 755 "$SCRIPT_DIR/deploy"
+        install -m 755 "$KIT_DIR/pnt.sh" "$SCRIPT_DIR/pnt.sh"
+        install -m 644 "$KIT_DIR/deploy/pnt.service" "$KIT_DIR/deploy/operation-ui.sh" "$SCRIPT_DIR/deploy/"
+    fi
     save_source_dir
     step 'Группа pnt и права доступа настроены' configure_access
     systemctl daemon-reload
     systemctl enable --now pnt.service
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Service did not start.'
+    publish_release
     printf '✓ Служба установлена и запущена\n' >> "$PROGRESS"
 }
 
 refresh_update_sources() {
-    require_command git
     [ -f "$BIN" ] || die 'PNT is not installed.'
     [ -f "$UNIT" ] || die 'pnt.service is missing.'
+    if ! command -v git >/dev/null 2>&1; then
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y git ca-certificates
+    fi
+    if [ ! -e "$SCRIPT_DIR/.git" ]; then
+        SCRIPT_DIR=$INSTALL_DIR/source
+        if [ ! -e "$SCRIPT_DIR/.git" ]; then
+            install -d -m 755 -o "$(invoker)" "$SCRIPT_DIR"
+            as_invoker git clone "$REPOSITORY" "$SCRIPT_DIR"
+        fi
+    fi
     checkout=$(as_invoker git -C "$SCRIPT_DIR" rev-parse --show-toplevel) || die 'Git checkout is required.'
     [ "$checkout" = "$SCRIPT_DIR" ] || die 'Run pnt.sh from the checkout root.'
     branch=$(as_invoker git -C "$SCRIPT_DIR" symbolic-ref --quiet --short HEAD) || die 'A Git branch is required.'
     as_invoker git -C "$SCRIPT_DIR" remote set-url origin "$REPOSITORY"
-    as_invoker git -C "$SCRIPT_DIR" pull --ff-only origin "$branch"
+    expected=''
+    if [ -n "$EVENT_ID" ]; then expected=$("$BIN" cache release-version "$EVENT_ID" 2>/dev/null || true); fi
+    if printf '%s\n' "$expected" | grep -Eq '^[a-fA-F0-9]{40}$'; then
+        as_invoker git -C "$SCRIPT_DIR" cat-file -e "$expected^{commit}" 2>/dev/null ||
+            as_invoker git -C "$SCRIPT_DIR" fetch origin "$expected"
+        as_invoker git -C "$SCRIPT_DIR" merge --ff-only "$expected"
+        [ "$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD)" = "$expected" ] || die 'Source revision differs from the update announcement.'
+    else
+        as_invoker git -C "$SCRIPT_DIR" pull --ff-only origin "$branch"
+    fi
 }
 
 update_local() {
+    if [ -n "$KIT_DIR" ]; then
+        step 'Зависимости Debian подготовлены' prepare_cached_runtime
+    else
+        "$BIN" cache release-get installed "$(debian_target)" "$TEMP_DIR/previous.tar.gz" >/dev/null 2>&1 || true
+        step 'Зависимости Debian и QUIC установлены' install_dependencies
+        if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
+        step 'Бинарник собран' publish_source
+    fi
     BACKUP_BIN=$(mktemp "$INSTALL_DIR/.pnt-old.XXXXXX")
     cp -p "$BIN" "$BACKUP_BIN"
     cp -p "$UNIT" "$TEMP_DIR/pnt.service.old"
@@ -160,17 +288,13 @@ update_local() {
     systemctl stop pnt.service
     STOPPED=1
     printf '✓ Служба остановлена\n' >> "$PROGRESS"
-    step 'Зависимости Debian и QUIC установлены' install_dependencies
-    if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
-    step 'Бинарник собран' as_invoker dotnet publish "$SCRIPT_DIR/pnt.csproj" -c Release \
-        -r "$(runtime_id)" --self-contained true -p:PublishSingleFile=true -o "$TEMP_DIR/build"
     [ -s "$TEMP_DIR/build/pnt" ] || die 'Build did not produce pnt.'
     STAGED_BIN=$(mktemp "$INSTALL_DIR/.pnt-new.XXXXXX")
     install -m 755 "$TEMP_DIR/build/pnt" "$STAGED_BIN"
     mv -f "$STAGED_BIN" "$BIN"
     STAGED_BIN=''
     SWAPPED=1
-    install -m 644 "$SCRIPT_DIR/deploy/pnt.service" "$UNIT"
+    install -m 644 "$BUILD_UNIT" "$UNIT"
     save_source_dir
     step 'Группа pnt и права доступа настроены' configure_access
     begin_stage 'Запуск обновлённой службы'
@@ -179,6 +303,7 @@ update_local() {
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Updated service did not start.'
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
+    [ -n "$KIT_DIR" ] || publish_release
     if [ "$MAINT_STARTED" -eq 1 ]; then
         step 'Статус update снят' "$BIN" node maintenance done
         MAINT_STARTED=0
@@ -186,13 +311,31 @@ update_local() {
     if [ -n "$EVENT_ID" ]; then
         step 'Обновление узла подтверждено' "$BIN" node update applied "$EVENT_ID"
     elif "$BIN" node status --require-cluster >/dev/null 2>&1; then
-        commit=$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD)
-        step 'Обновление объявлено кластеру' "$BIN" node update announce "$commit"
+        if [ -z "$RELEASE_COMMIT" ]; then RELEASE_COMMIT=$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD); fi
+        step 'Обновление объявлено кластеру' "$BIN" node update announce "$RELEASE_COMMIT"
     fi
     UPDATE_OK=1
 }
 
 remote_ssh() { ssh -S "$SSH_SOCKET" -o BatchMode=yes "$REMOTE_HOST" "$@"; }
+
+install_remote_from_cache() {
+    if remote_ssh 'test -x /usr/local/bin/pnt'; then return 2; fi
+    identity=$(remote_ssh '. /etc/os-release; printf "%s:%s:%s\n" "$ID" "$VERSION_ID" "$(uname -m)"') || return 2
+    case "$identity" in
+        debian:12:x86_64) target=linux-x64-debian12 ;;
+        debian:13:x86_64) target=linux-x64-debian13 ;;
+        debian:12:aarch64) target=linux-arm64-debian12 ;;
+        debian:13:aarch64) target=linux-arm64-debian13 ;;
+        *) return 2 ;;
+    esac
+    "$BIN" cache release-get announced "$target" "$TEMP_DIR/remote.tar.gz" ||
+        "$BIN" cache release-get installed "$target" "$TEMP_DIR/remote.tar.gz" || return 2
+    staging=$(remote_ssh 'umask 077; mktemp -d /tmp/pnt-package.XXXXXXXX') || return 1
+    printf '%s\n' "$staging" | grep -Eq '^/tmp/pnt-package\.[a-zA-Z0-9]+$' || return 1
+    remote_ssh "cat > '$staging/release.tar.gz'" < "$TEMP_DIR/remote.tar.gz" || return 1
+    remote_ssh "set -e; trap 'rm -rf -- \"$staging\"' EXIT; cd '$staging'; tar -xzf release.tar.gz pnt.sh deploy/operation-ui.sh; touch /etc/default/pnt; sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt; printf '%s\\n' 'PNT_ADVERTISE_IP=$remote_ip' >> /etc/default/pnt; sh ./pnt.sh install --package '$staging/release.tar.gz'" || return 1
+}
 
 install_remote() {
     REMOTE_HOST=$1
@@ -203,7 +346,12 @@ install_remote() {
         die 'The remote server already belongs to a cluster.'
     fi
     begin_stage 'PNT установлен на удалённом сервере'
-    remote_ssh "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y git ca-certificates; touch /etc/default/pnt; sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt; printf 'PNT_ADVERTISE_IP=%s\\n' '$remote_ip' >> /etc/default/pnt; if [ -d /root/pnt/.git ]; then git -C /root/pnt remote set-url origin $REPOSITORY; git -C /root/pnt pull --ff-only origin master; else git clone $REPOSITORY /root/pnt; fi; if [ -x /usr/local/bin/pnt ]; then /root/pnt/pnt.sh update; else /root/pnt/pnt.sh install; fi"
+    if install_remote_from_cache; then
+        printf '%s\n' 'Комплект установки получен из PNT.'
+    else
+        [ "$?" -eq 2 ] || die 'Cached remote installation failed.'
+        remote_ssh "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y git ca-certificates; touch /etc/default/pnt; sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt; printf 'PNT_ADVERTISE_IP=%s\\n' '$remote_ip' >> /etc/default/pnt; if [ -d /root/pnt/.git ]; then git -C /root/pnt remote set-url origin $REPOSITORY; git -C /root/pnt pull --ff-only origin master; else git clone $REPOSITORY /root/pnt; fi; if [ -x /usr/local/bin/pnt ]; then /root/pnt/pnt.sh update; else /root/pnt/pnt.sh install; fi"
+    fi
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
     begin_stage 'Параметры подключения переданы через SSH'
     # Keep the cluster credential off command lines, disk and operation logs.
@@ -255,6 +403,8 @@ worker() {
     ACTION=$1
     OP_ID=$2
     EVENT_ID=${3:-}
+    PACKAGE_FILE=''
+    if [ "$ACTION" = install ]; then PACKAGE_FILE=$EVENT_ID; EVENT_ID=''; fi
     CURRENT_WORKER=${4:-}
     SSH_SOCKET=''
     REMOTE_HOST=''
@@ -276,6 +426,9 @@ worker() {
     UPDATE_OK=0
     MAINT_STARTED=0
     INSTALLED=0
+    KIT_DIR=''
+    RELEASE_COMMIT=''
+    BUILD_UNIT=$SCRIPT_DIR/deploy/pnt.service
     begin_stage 'Подготовка'
     trap finish_worker EXIT
     trap 'exit 1' HUP INT TERM
@@ -287,12 +440,21 @@ worker() {
         exec 9>/run/pnt-maintenance.lock
     fi
     flock -n 9 || die 'Another PNT installation or update is already running.'
+    TEMP_DIR=$(mktemp -d)
     if [ "$ACTION" = update ] && [ "$CURRENT_WORKER" != current ]; then
+        set -- announced "$(debian_target)" "$TEMP_DIR/release.tar.gz"
+        if [ -n "$EVENT_ID" ]; then set -- "$@" "$EVENT_ID"; fi
+        if "$BIN" cache release-get "$@"; then
+            step 'Комплект обновления получен из PNT' stage_kit "$TEMP_DIR/release.tar.gz"
+            update_local
+            return
+        fi
         step 'Исходники обновлены из GitHub' refresh_update_sources
+        rmdir "$TEMP_DIR"
+        TEMP_DIR=''
         export PNT_UPDATE_HANDOFF="$OP_ID"
         exec /bin/sh "$SCRIPT_DIR/pnt.sh" _worker-current "$OP_ID" "$EVENT_ID"
     fi
-    TEMP_DIR=$(mktemp -d)
     case "$ACTION" in
         install) install_local ;;
         update) update_local ;;
@@ -384,8 +546,12 @@ case "$command_name" in
     install)
         case "$#" in
             0) launch_operation install ;;
-            2) [ "$1" = -r ] || die 'Use install -r root@ip.'; start_remote_install "$2" ;;
-            *) die 'Use install or install -r root@ip.' ;;
+            2) case "$1" in
+                -r) start_remote_install "$2" ;;
+                --package) launch_operation install "$(realpath -e -- "$2")" ;;
+                *) die 'Use install -r root@ip or install --package FILE.' ;;
+               esac ;;
+            *) die 'Use install, install -r root@ip or install --package FILE.' ;;
         esac ;;
     update)
         if [ "$#" -eq 1 ] && [ "$1" = --check ]; then exec "$BIN" update --check; fi
