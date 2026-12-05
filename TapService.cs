@@ -13,6 +13,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
     internal sealed record Runtime(int? Port, Func<IPAddress, byte[], TapAdapter> Adapter,
         Func<Node, CancellationToken, Task<Peer>> Connect, Action<int, bool>? ManageFirewall = null);
     readonly string self = Certificate.Id(cert);
+    readonly ComponentCache components = new(db, cert);
     readonly ConcurrentDictionary<string, (string Node, TapVpnSession Session)> vpnSessions = new();
     readonly ConcurrentDictionary<string, IPAddress> observed = new();
     readonly object restartGate = new();
@@ -178,7 +179,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
                 .Select(s => IPAddress.TryParse(s, out var parsed) ? parsed : IPAddress.None);
             token.ThrowIfCancellationRequested();
             if (restart is not null && runtime is null) await TapAdapter.Restart(token);
-            await using var adapter = runtime?.Adapter(ip, mac) ?? await TapAdapter.Open(config.Subnet, ip, mac, serviceIps, token);
+            await using var adapter = runtime?.Adapter(ip, mac) ?? await TapAdapter.Open(config.Subnet, ip, mac, serviceIps, components, token);
             using var network = new Network(db, cert, self, epoch, ip, (byte)octet, adapter, observed, runtime);
             network.OpenFirewall();
             token.ThrowIfCancellationRequested();

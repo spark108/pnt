@@ -16,6 +16,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval);
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
+    internal ComponentCache Components { get; } = new(db, certificate);
     readonly SemaphoreSlim mutations = new(1, 1);
     readonly SemaphoreSlim sessions = new(256, 256);
     readonly ConcurrentDictionary<Channel<ProxyEvent>, byte> traces = new();
@@ -296,7 +297,7 @@ sealed class ProxyRuntime : IAsyncDisposable
         {
             runtime.socks.Start(64);
             runtime.accept = runtime.Accept();
-            runtime.capture = await ProxyCapture.Start(plan, ((IPEndPoint)runtime.socks.LocalEndpoint).Port, runtime.password, token);
+            runtime.capture = await ProxyCapture.Start(plan, ((IPEndPoint)runtime.socks.LocalEndpoint).Port, runtime.password, service.Components, token);
             return runtime;
         }
         catch

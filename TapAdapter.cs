@@ -19,7 +19,8 @@ internal abstract class TapAdapter : IAsyncDisposable
     internal static Task Restart(CancellationToken token) =>
         OperatingSystem.IsWindows() ? Windows.RestartDevice(token) : Task.CompletedTask;
 
-    internal static async Task<TapAdapter> Open(string subnet, IPAddress ip, byte[] mac, IEnumerable<IPAddress> serviceAddresses, CancellationToken token)
+    internal static async Task<TapAdapter> Open(string subnet, IPAddress ip, byte[] mac, IEnumerable<IPAddress> serviceAddresses,
+        ComponentCache components, CancellationToken token)
     {
         var prefix = ip.GetAddressBytes()[..3];
         if (serviceAddresses.Any(a => a.GetAddressBytes().AsSpan().StartsWith(prefix)))
@@ -31,7 +32,7 @@ internal abstract class TapAdapter : IAsyncDisposable
                 throw new IOException("Подсеть TAP пересекается с существующим IPv4-маршрутом.");
             return await Linux.Open(ip, mac, token);
         }
-        if (OperatingSystem.IsWindows()) return await Windows.Open(subnet, ip, prefix, token);
+        if (OperatingSystem.IsWindows()) return await Windows.Open(subnet, ip, prefix, components, token);
         throw new PlatformNotSupportedException("TAP поддерживается на Windows и Linux.");
     }
 
@@ -151,9 +152,9 @@ internal abstract class TapAdapter : IAsyncDisposable
             return false;
         }
 
-        internal static async Task<Windows> Open(string subnet, IPAddress ip, byte[] prefix, CancellationToken token)
+        internal static async Task<Windows> Open(string subnet, IPAddress ip, byte[] prefix, ComponentCache components, CancellationToken token)
         {
-            var id = await WindowsTapInstaller.Ensure(AdapterName, Driver, token);
+            var id = await WindowsTapInstaller.Ensure(AdapterName, Driver, components, token);
             var setup = Select(id);
             var result = await PowerShell(token, setup + "Get-NetRoute -AddressFamily IPv4 | Where-Object InterfaceIndex -ne $a.ifIndex | ForEach-Object DestinationPrefix");
             if (result.Split('\n').Any(p => Overlap(prefix, p))) throw new IOException("Подсеть TAP пересекается с существующим IPv4-маршрутом.");

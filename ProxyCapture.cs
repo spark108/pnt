@@ -91,11 +91,11 @@ sealed class ProxyCapture(Process process) : IAsyncDisposable
     SafeFileHandle? job;
     internal bool Running => !process.HasExited;
 
-    internal static async Task<ProxyCapture> Start(ProxyPlan plan, int port, string password, CancellationToken token)
+    internal static async Task<ProxyCapture> Start(ProxyPlan plan, int port, string password, ComponentCache cache, CancellationToken token)
     {
         if (OperatingSystem.IsWindows()) await CleanupWindows(token);
         await CheckRoutes(plan, token);
-        var executable = await ProxyDependency.Ensure(token);
+        var executable = await ProxyDependency.Ensure(cache, token);
         var info = new ProcessStartInfo(executable)
         {
             WorkingDirectory = Path.GetDirectoryName(executable)!,
@@ -326,9 +326,25 @@ static class ProxyHosts
 static class ProxyDependency
 {
     const string Version = "2.6.0";
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(45) };
+    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(45), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
+    const string WintunUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip";
+    const string WintunHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+    internal const string TapUrl = "https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip";
+    internal const string TapHash = "36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebeca8f62a5";
 
-    internal static async Task<string> Ensure(CancellationToken token)
+    static (string Archive, string Executable) Hashes(string platform, string arch) => (platform, arch) switch
+    {
+        ("linux", "amd64") => ("2c4d9891ca898ecb2b582d158612d44c66793008328852b3465b77828c867e77", "42ce074a9a225825ef5e3f21b3657af7ed25187f7cd4e6d11e0646d5d166eb04"),
+        ("linux", "arm64") => ("a5b326f79585851a7518b1072e1e2610d0a1ca6803b92f0630fcf97c035b5c81", "4e48c4edbe1201e1f534d0720a08eff3bc6948c8b7ba08440ab1c945ebe045db"),
+        ("linux", _) => ("d3f06b21fb06e8cf18cea0b7774c9aed5cc3baad602db9ada4ab1679edc37855", "c3968fcf3336e32e2aab4af139fbf915b19af1b892a2e14b1fe8d102a29dc3db"),
+        ("windows", "amd64") => ("1429e2e3b1ea09052da2c65e5005538b5730d63da37e304f4ad6fd2698a66695", "a1f8ac84852ed9a9c7a50949cd0290b6f1594e118bf053416b9b55b7cd7ae414"),
+        ("windows", "arm64") => ("e7c71f89991f9b850817e6b441e568c370292f8aea4fa9bdf70d099da7991eca", "1c04d2139d32c7a499c0f18e61efc5c6043991217faca13ff8b93c1222384263"),
+        _ => ("441dfc610d0beb53e83c19a8064c4cd38b9d9546e2da9b7b9cf97df4a2210462", "936c62f05bead5d18c72debc0cb2ef270b6b8b1bf381aeef7dfa1257463f6c7a")
+    };
+
+    static string TunUrl(string asset) => $"https://github.com/xjasonlyu/tun2socks/releases/download/v{Version}/{asset}.zip";
+
+    internal static async Task<string> Ensure(ComponentCache cache, CancellationToken token)
     {
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsLinux() ? "linux" :
             throw new PlatformNotSupportedException("Проксирование поддерживается на Linux и Windows.");
@@ -339,15 +355,7 @@ static class ProxyDependency
             Architecture.X86 => "386",
             _ => throw new PlatformNotSupportedException("Для этой архитектуры нет пакета tun2socks.")
         };
-        var (archiveHash, binaryHash) = (platform, arch) switch
-        {
-            ("linux", "amd64") => ("2c4d9891ca898ecb2b582d158612d44c66793008328852b3465b77828c867e77", "42ce074a9a225825ef5e3f21b3657af7ed25187f7cd4e6d11e0646d5d166eb04"),
-            ("linux", "arm64") => ("a5b326f79585851a7518b1072e1e2610d0a1ca6803b92f0630fcf97c035b5c81", "4e48c4edbe1201e1f534d0720a08eff3bc6948c8b7ba08440ab1c945ebe045db"),
-            ("linux", _) => ("d3f06b21fb06e8cf18cea0b7774c9aed5cc3baad602db9ada4ab1679edc37855", "c3968fcf3336e32e2aab4af139fbf915b19af1b892a2e14b1fe8d102a29dc3db"),
-            ("windows", "amd64") => ("1429e2e3b1ea09052da2c65e5005538b5730d63da37e304f4ad6fd2698a66695", "a1f8ac84852ed9a9c7a50949cd0290b6f1594e118bf053416b9b55b7cd7ae414"),
-            ("windows", "arm64") => ("e7c71f89991f9b850817e6b441e568c370292f8aea4fa9bdf70d099da7991eca", "1c04d2139d32c7a499c0f18e61efc5c6043991217faca13ff8b93c1222384263"),
-            _ => ("441dfc610d0beb53e83c19a8064c4cd38b9d9546e2da9b7b9cf97df4a2210462", "936c62f05bead5d18c72debc0cb2ef270b6b8b1bf381aeef7dfa1257463f6c7a")
-        };
+        var (archiveHash, binaryHash) = Hashes(platform, arch);
         var root = Path.Combine(App.ConfigDir, "proxy");
         var folder = Path.Combine(root, Version);
         if (OperatingSystem.IsWindows())
@@ -365,7 +373,7 @@ static class ProxyDependency
         var executable = Path.Combine(folder, asset + (OperatingSystem.IsWindows() ? ".exe" : ""));
         if (!ExpectedFile(executable, binaryHash))
         {
-            using var zip = await Download($"https://github.com/xjasonlyu/tun2socks/releases/download/v{Version}/{asset}.zip", archiveHash, token);
+            using var zip = await GetArchive(cache, TunUrl(asset), archiveHash, token);
             Extract(zip, Path.GetFileName(executable), executable, binaryHash);
         }
         if (!OperatingSystem.IsWindows())
@@ -381,8 +389,7 @@ static class ProxyDependency
             };
             if (!ExpectedFile(wintun, driverHash))
             {
-                using var zip = await Download("https://www.wintun.net/builds/wintun-0.14.1.zip",
-                    "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51", token);
+                using var zip = await GetArchive(cache, WintunUrl, WintunHash, token);
                 Extract(zip, $"wintun/bin/{(arch == "386" ? "x86" : arch)}/wintun.dll", wintun, driverHash);
             }
         }
@@ -416,7 +423,13 @@ static class ProxyDependency
         return Convert.ToHexString(SHA256.HashData(file)).Equals(hash, StringComparison.OrdinalIgnoreCase);
     }
 
-    static async Task<ZipArchive> Download(string url, string hash, CancellationToken token)
+    internal static async Task<ZipArchive> GetArchive(ComponentCache cache, string url, string hash, CancellationToken token)
+    {
+        var path = await cache.GetPinned(hash, 32 * 1024 * 1024, ct => Download(url, ct), token);
+        return ZipFile.OpenRead(path);
+    }
+
+    static async Task<Stream> Download(string url, CancellationToken token)
     {
         var artifact = new Uri(url);
         var package = Path.GetFileName(artifact.AbsolutePath);
@@ -435,9 +448,7 @@ static class ProxyDependency
         {
             throw new IOException($"Не удалось загрузить {package} с {artifact.Host}. {e.Message}", e);
         }
-        if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(hash, StringComparison.OrdinalIgnoreCase))
-            throw new IOException($"Контрольная сумма пакета {package} не совпала.");
-        return new ZipArchive(new MemoryStream(bytes, writable: false));
+        return new MemoryStream(bytes, writable: false);
     }
 
     static void Extract(ZipArchive zip, string entry, string destination, string hash)

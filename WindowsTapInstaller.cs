@@ -4,7 +4,6 @@ using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
-using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32;
@@ -15,14 +14,11 @@ namespace Pnt;
 [SupportedOSPlatform("windows")]
 static class WindowsTapInstaller
 {
-    const string PackageUrl = "https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip";
-    const string PackageSha256 = "36E2609B7CEEFEDCB978CE5C48CAF9E0E5AF83423717C4E2E3C1D7EBCA8F62A5";
     const string Instance = @"ROOT\PNTTAP\0000", HardwareId = @"root\tap0901";
     const uint RegisterDevice = 0x19, HardwareIdProperty = 1, GlobalScope = 1, DriverKey = 2, KeyRead = 0x20019;
     const uint NoFinishInstallUi = 2;
     const uint NoSuchDevice = 0xe000020b;
     static readonly Guid NetworkClass = new("4D36E972-E325-11CE-BFC1-08002BE10318");
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(35), MaxResponseContentBufferSize = 1024 * 1024 };
     static readonly SemaphoreSlim InstallGate = new(1);
     static long retryAt;
     static string? lastFailure;
@@ -71,7 +67,7 @@ static class WindowsTapInstaller
         return Instance;
     }
 
-    internal static async Task<Guid> Ensure(string name, Func<Guid, bool> isTap, CancellationToken token)
+    internal static async Task<Guid> Ensure(string name, Func<Guid, bool> isTap, ComponentCache cache, CancellationToken token)
     {
         if (FindNamed(name, isTap) is { } existing) return existing;
 
@@ -94,7 +90,7 @@ static class WindowsTapInstaller
                 {
                     // Do not take over a different device on access, class or other SetupAPI errors.
                     if ((uint)Marshal.GetLastPInvokeError() != NoSuchDevice) throw Error("SetupDiOpenDeviceInfo");
-                    await StageDriver(token);
+                    await StageDriver(cache, token);
                     token.ThrowIfCancellationRequested();
                     if (!SetupDiCreateDeviceInfo(devices, Instance, NetworkClass, "PNT TAP", IntPtr.Zero, 0, ref device))
                         throw Error("SetupDiCreateDeviceInfo");
@@ -161,7 +157,7 @@ static class WindowsTapInstaller
             throw new IOException("Идентификатор устройства PNT уже занят другим оборудованием.");
     }
 
-    static async Task StageDriver(CancellationToken token)
+    static async Task StageDriver(ComponentCache cache, CancellationToken token)
     {
         var architecture = RuntimeInformation.OSArchitecture switch
         {
@@ -170,13 +166,7 @@ static class WindowsTapInstaller
             Architecture.X86 => "i386",
             _ => throw new PlatformNotSupportedException("Для этой архитектуры нет пакета TAP-Windows6.")
         };
-        using var response = await Http.GetAsync(PackageUrl, token);
-        response.EnsureSuccessStatusCode();
-        var bytes = await response.Content.ReadAsByteArrayAsync(token);
-        if (!SHA256.HashData(bytes).AsSpan().SequenceEqual(Convert.FromHexString(PackageSha256)))
-            throw new IOException("Контрольная сумма пакета TAP-Windows6 не совпала.");
-
-        using var archive = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
+        using var archive = await ProxyDependency.GetArchive(cache, ProxyDependency.TapUrl, ProxyDependency.TapHash, token);
         var directory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), $"pnt-tap-{Guid.NewGuid():N}"));
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(true, false);
