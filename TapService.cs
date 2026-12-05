@@ -11,7 +11,7 @@ namespace Pnt;
 sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? runtime = null)
 {
     internal sealed record Runtime(int? Port, Func<IPAddress, byte[], TapAdapter> Adapter,
-        Func<Node, CancellationToken, Task<Peer>> Connect);
+        Func<Node, CancellationToken, Task<Peer>> Connect, Action<int, bool>? ManageFirewall = null);
     readonly string self = Certificate.Id(cert);
     readonly ConcurrentDictionary<string, (string Node, TapVpnSession Session)> vpnSessions = new();
     readonly ConcurrentDictionary<string, IPAddress> observed = new();
@@ -180,6 +180,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             if (restart is not null && runtime is null) await TapAdapter.Restart(token);
             await using var adapter = runtime?.Adapter(ip, mac) ?? await TapAdapter.Open(config.Subnet, ip, mac, serviceIps, token);
             using var network = new Network(db, cert, self, epoch, ip, (byte)octet, adapter, observed, runtime);
+            network.OpenFirewall();
             token.ThrowIfCancellationRequested();
             current = network;
             FinishRestart(restart);
@@ -249,6 +250,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
         readonly Runtime? runtime;
         readonly UdpClient udp;
         readonly int port;
+        bool firewallOpened;
         readonly ConcurrentDictionary<(string Node, bool Accepted), Link> links = new();
         readonly ConcurrentDictionary<string, Link> receivers = new(StringComparer.Ordinal);
         readonly ConcurrentDictionary<string, long> retry = new(StringComparer.Ordinal);
@@ -274,13 +276,19 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
 
         internal string Epoch => epoch;
 
+        internal void OpenFirewall()
+        {
+            firewallOpened = true;
+            if (runtime is null) Firewall.OpenTap(port);
+            else runtime.ManageFirewall?.Invoke(port, true);
+        }
+
         sealed record Snapshot(Dictionary<byte, string> Nodes, Dictionary<string, byte> Numbers,
             Dictionary<byte, byte[]> Macs, Dictionary<byte, byte[]> Routes);
 
         internal async Task Run(CancellationToken token)
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
-            if (runtime is null) Firewall.Open(port, "udp");
             var t = lifetime.Token;
             var jobs = new[] { Tick(t), ReadUdp(t), ReadTap(t), MeasurePings(t) };
             try { await await Task.WhenAny(jobs); }
@@ -288,7 +296,6 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             {
                 lifetime.Cancel();
                 try { await Task.WhenAll(jobs); } catch { }
-                if (runtime is null) Firewall.Close(port, "udp");
             }
         }
 
@@ -517,6 +524,17 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             catch (SocketException) { }
         }
 
-        public void Dispose() { snapshot = new([], [], [], []); links.Clear(); udp.Dispose(); }
+        public void Dispose()
+        {
+            snapshot = new([], [], [], []);
+            links.Clear();
+            try
+            {
+                if (!firewallOpened) return;
+                if (runtime is null) Firewall.CloseTap(port);
+                else runtime.ManageFirewall?.Invoke(port, false);
+            }
+            finally { udp.Dispose(); }
+        }
     }
 }
