@@ -3,6 +3,7 @@
     [switch]$Worker,
     [string]$Operation,
     [string]$EventId,
+    [string]$ComponentPackage,
     [switch]$SourcesReady,
     [IO.FileStream]$UpdateLock
 )
@@ -15,7 +16,7 @@ $app=Join-Path $root 'app'
 $config=Join-Path $root 'config'
 $sourceFile=Join-Path $config 'source-dir'
 $source=Split-Path $PSScriptRoot -Parent
-if(Test-Path $sourceFile){$source=[IO.File]::ReadAllText($sourceFile).Trim()}
+if(-not $SourcesReady -and (Test-Path $sourceFile)){$source=[IO.File]::ReadAllText($sourceFile).Trim()}
 $exe=Join-Path $app 'pnt.exe'
 $repository='https://github.com/spark108/pnt.git'
 function Native([string]$File,[string[]]$Arguments){
@@ -84,6 +85,11 @@ try {
         $Operation=[guid]::NewGuid().ToString('N')
         $arguments="-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action $Action -Worker -Operation $Operation"
         if($EventId){if($EventId -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid update event'};$arguments+=" -EventId $EventId"}
+        if($ComponentPackage){
+            if($Action -ne 'install'){throw 'A local component package is an install option.'}
+            $packagePath=(Resolve-Path -LiteralPath $ComponentPackage).Path
+            $arguments+=" -ComponentPackage `"$packagePath`""
+        }
         $child=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $operations "$Operation.log") -RedirectStandardError (Join-Path $operations "$Operation.err")
         Write-Output "Background operation: $Action"
         . (Join-Path $PSScriptRoot 'operation-ui.ps1')
@@ -106,13 +112,55 @@ try {
         $tools=Join-Path $root 'tools';New-Item -ItemType Directory -Force $tools | Out-Null
         $env:PATH=(Join-Path $tools 'git\cmd')+';'+(Join-Path $tools 'dotnet')+';'+$env:PATH
         $temp=Join-Path $root ('build-'+[guid]::NewGuid().ToString('N'));New-Item -ItemType Directory $temp | Out-Null
-        if(-not $SourcesReady){Begin-Stage 'Preparing Git' 0}
-        Ensure-Git $temp
+        $rid=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'win-arm64'}else{'win-x64'}
+        $build=Join-Path $temp 'publish'
+        $kit=$null;$releaseRevision=$null;$cachedArchive=$null
+        if($Action -eq 'install' -and $ComponentPackage){$cachedArchive=(Resolve-Path -LiteralPath $ComponentPackage).Path}
         if($Action -eq 'update' -and -not $SourcesReady){
+            Begin-Stage 'Looking up the release in PNT' 0
+            $archive=Join-Path $temp 'release.zip'
+            $fetch=@('cache','release-get','announced',$rid,$archive)
+            if($EventId){$fetch+=$EventId}
+            $previous=$ErrorActionPreference
+            try{$ErrorActionPreference='Continue';& $exe @fetch;$found=$LASTEXITCODE -eq 0}
+            finally{$ErrorActionPreference=$previous}
+            if($found){$cachedArchive=$archive}
+        }
+        if($cachedArchive){
+            Begin-Stage 'Staging the cached PNT release' 5
+            $kit=Join-Path $temp 'kit';Expand-Archive -LiteralPath $cachedArchive -DestinationPath $kit
+            $releaseRevision=[IO.File]::ReadAllText((Join-Path $kit 'revision')).Trim()
+            if($releaseRevision -notmatch '^[a-f0-9]{40}$' -or !(Test-Path -LiteralPath (Join-Path $kit 'pnt.exe') -PathType Leaf)){
+                throw 'Incomplete Windows PNT release kit.'
+            }
+            New-Item -ItemType Directory $build | Out-Null
+            Copy-Item -LiteralPath (Join-Path $kit 'pnt.exe') -Destination $build
+            Stage 'PNT release staged from the cache'
+        }else{
+            if(-not $SourcesReady){Begin-Stage 'Preparing Git' 5}
+            Ensure-Git $temp
+        }
+        if($Action -eq 'update' -and -not $SourcesReady -and -not $kit){
             Begin-Stage 'Updating sources from GitHub' 5
+            if(-not (Test-Path (Join-Path $source '.git'))){
+                $source=Join-Path $root 'source'
+                if(-not (Test-Path (Join-Path $source '.git'))){Native git -Arguments @('clone',$repository,$source)}
+            }
             Native git -Arguments @('-C',$source,'remote','set-url','origin',$repository)
             $branch=& git -C $source symbolic-ref --short HEAD;if($LASTEXITCODE -ne 0){throw 'A source branch is required.'}
-            $env:GIT_TERMINAL_PROMPT='0';Native git -Arguments @('-C',$source,'pull','--ff-only','origin',$branch);Stage 'Sources updated from GitHub'
+            $env:GIT_TERMINAL_PROMPT='0'
+            $expected=$null
+            if($EventId){
+                $previous=$ErrorActionPreference
+                try{$ErrorActionPreference='Continue';$expected=& $exe cache release-version $EventId 2>$null}
+                finally{$ErrorActionPreference=$previous}
+            }
+            if($expected -match '^[a-f0-9]{40}$'){
+                Native git -Arguments @('-C',$source,'fetch','origin',$expected)
+                Native git -Arguments @('-C',$source,'merge','--ff-only',$expected)
+                if((& git -C $source rev-parse HEAD) -ne $expected){throw 'Source revision differs from the update announcement.'}
+            }else{Native git -Arguments @('-C',$source,'pull','--ff-only','origin',$branch)}
+            Stage 'Sources updated from GitHub'
             & (Join-Path $source 'deploy\pnt.ps1') -Action update -Worker -Operation $Operation -EventId $EventId -SourcesReady -UpdateLock $lock
             if(-not (Test-Path $result)){throw 'Updated worker exited without a result.'}
             $code=[int]([IO.File]::ReadAllText($result));$success=($code -eq 0);exit $code
@@ -125,35 +173,46 @@ try {
                 try{Native $exe -Arguments @('node','maintenance','start');$maintenance=$true;Stage 'Update status announced';Start-Sleep 8}
                 catch{Write-Output ('Update announcement unavailable: '+$_.Exception.Message)}
             }
-            Begin-Stage 'Stopping Windows service' 25
+        }
+        if(-not $kit){
+            Begin-Stage 'Installing Git and .NET dependencies' 30
+            $sdks=if(Get-Command dotnet -ErrorAction SilentlyContinue){& dotnet --list-sdks}else{''}
+            if(-not ($sdks | Select-String '^10\.')){
+                $installer=Join-Path $temp 'dotnet-install.ps1';Invoke-WebRequest -UseBasicParsing 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
+                & $installer -Channel '10.0' -InstallDir (Join-Path $tools 'dotnet') -NoPath
+                if(-not ((& dotnet --list-sdks) | Select-String '^10\.')){throw '.NET 10 SDK installation failed.'}
+            }
+            Stage 'Git and .NET dependencies ready'
+            if($Action -eq 'install' -and -not (Test-Path (Join-Path $source '.git'))){
+                Begin-Stage 'Cloning sources from GitHub' 45
+                $source=Join-Path $root 'source'
+                if(-not (Test-Path $source)){Native git -Arguments @('clone',$repository,$source)}
+                elseif(-not (Test-Path (Join-Path $source '.git'))){throw 'The PNT source directory exists but is not a Git checkout.'}
+            }
+            if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
+            Begin-Stage 'Building PNT' 55
+            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-o',$build);Stage 'Binary built'
+            $releaseRevision=& git -C $source rev-parse HEAD
+        }
+        if($Action -eq 'update'){
+            Begin-Stage 'Stopping Windows service' 70
             $service=Get-Service PNT -ErrorAction SilentlyContinue
-            if($service -and $service.Status -ne 'Stopped'){Stop-Service PNT -ErrorAction Stop}
-            $stopped=[bool]$service;Stage 'Service stopped'
+            if($service -and $service.Status -ne 'Stopped'){Stop-Service PNT -ErrorAction Stop;$stopped=$true}
+            Stage 'Service stopped'
         }
-        Begin-Stage 'Installing Git and .NET dependencies' 30
-        $sdks=if(Get-Command dotnet -ErrorAction SilentlyContinue){& dotnet --list-sdks}else{''}
-        if(-not ($sdks | Select-String '^10\.')){
-            $installer=Join-Path $temp 'dotnet-install.ps1';Invoke-WebRequest -UseBasicParsing 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
-            & $installer -Channel '10.0' -InstallDir (Join-Path $tools 'dotnet') -NoPath
-            if(-not ((& dotnet --list-sdks) | Select-String '^10\.')){throw '.NET 10 SDK installation failed.'}
-        }
-        Stage 'Git and .NET dependencies ready'
-        if($Action -eq 'install' -and -not (Test-Path (Join-Path $source '.git'))){
-            Begin-Stage 'Cloning sources from GitHub' 45
-            $source=Join-Path $root 'source'
-            if(-not (Test-Path $source)){Native git -Arguments @('clone',$repository,$source)}
-            elseif(-not (Test-Path (Join-Path $source '.git'))){throw 'The PNT source directory exists but is not a Git checkout.'}
-        }
-        if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
-        $rid=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'win-arm64'}else{'win-x64'}
-        Begin-Stage 'Building PNT' 55
-        $build=Join-Path $temp 'publish';Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-o',$build);Stage 'Binary built'
         Begin-Stage 'Installing binary and configuring permissions' 80
         $data=Join-Path $root 'data';New-Item -ItemType Directory -Force $data,$config,(Join-Path $root 'bin') | Out-Null
         Repair-PntAccess -DataPath $data
         if(Test-Path $app){$backup=Join-Path $root ('app-backup-'+$Operation);Move-Managed $app $backup}
         Move-Managed $build $app;$installedApp=$true
         Native $exe -Arguments @('_prepare-access')
+        if($kit -and $Action -eq 'install'){
+            $source=Join-Path $root 'deployment'
+            New-Item -ItemType Directory -Force $source,(Join-Path $source 'deploy') | Out-Null
+            foreach($relative in @('pnt.bat','deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1')){
+                Copy-Item -LiteralPath (Join-Path $kit $relative) -Destination (Join-Path $source $relative) -Force
+            }
+        }
         [IO.File]::WriteAllText($sourceFile,$source)
         [IO.File]::WriteAllText((Join-Path $root 'bin\pnt.cmd'),"@echo off`r`n`"$exe`" %*`r`n",[Text.Encoding]::ASCII)
         $bin=Join-Path $root 'bin';$machinePath=[Environment]::GetEnvironmentVariable('PATH','Machine')
@@ -163,10 +222,14 @@ try {
         Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
         Begin-Stage 'Starting Windows service' 95
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
+        if((!$kit -or $Action -eq 'install') -and $releaseRevision -match '^[a-f0-9]{40}$'){
+            try{Native $exe -Arguments @('cache','release-publish',$releaseRevision,$rid,$exe,$source)}
+            catch{Write-Output ("PNT release could not be cached: " + $_.Exception.Message)}
+        }
         if($maintenance){Native $exe -Arguments @('node','maintenance','done');$maintenance=$false}
         if($Action -eq 'update'){
             if($EventId){Native $exe -Arguments @('node','update','applied',$EventId)}else{
-                if(Cluster-Available){$commit=& git -C $source rev-parse HEAD;Native $exe -Arguments @('node','update','announce',$commit)}
+                if((Cluster-Available) -and $releaseRevision -match '^[a-f0-9]{40}$'){Native $exe -Arguments @('node','update','announce',$releaseRevision)}
             }
         }
         $success=$true;Begin-Stage 'Operation completed' 100;Stage 'Operation completed'

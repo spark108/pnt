@@ -18,6 +18,10 @@ if not exist "%ProgramData%\PNT\app\pnt.exe" (
 "%ProgramData%\PNT\app\pnt.exe" %*
 exit /b
 :management
+if /I "%PNT_ACTION%"=="install" if /I "%~2"=="--package" (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0deploy\pnt.ps1" -Action install -ComponentPackage "%~3"
+  exit /b
+)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0deploy\pnt.ps1" -Action "%PNT_ACTION%"
 set "PNT_RESULT=%ERRORLEVEL%"
 set "PATH=%PATH%;%ProgramData%\PNT\bin"
