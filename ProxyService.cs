@@ -18,6 +18,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     readonly RouteTransport routing = new(db, certificate);
     internal ComponentCache Components { get; } = new(db, certificate);
     readonly SemaphoreSlim mutations = new(1, 1);
+    readonly ProxyPlan.DomainAddresses domainAddresses = new();
     readonly SemaphoreSlim sessions = new(256, 256);
     readonly ConcurrentDictionary<Channel<ProxyEvent>, byte> traces = new();
     readonly ConcurrentDictionary<string, (ProxyEvent Event, ProxyTransfer.Counters Counters)> active = new();
@@ -127,7 +128,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         {
             if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
                 throw new IOException("Для проксирования требуется активное участие в кластере.");
-            var plan = Plan(settings);
+            var plan = new ProxyPlan(settings.Rules, ProxyPlan.ProtectedAddresses(db), Socket.OSSupportsIPv6, domainAddresses);
             runtime = await (testRuntime?.Start(plan, token) ?? ProxyRuntime.Start(this, plan, token));
         }
         applied = settings;

@@ -17,19 +17,35 @@ namespace Pnt;
 
 sealed class ProxyPlan
 {
+    internal sealed class DomainAddresses
+    {
+        internal Dictionary<IPAddress, string> Names { get; } = new();
+        internal Dictionary<string, IPAddress[]> Bindings { get; } = new(StringComparer.Ordinal);
+    }
+
     readonly (IPNetwork Network, ProxyRule Rule)[] networks;
-    readonly Dictionary<IPAddress, ProxyRule> domains = new();
+    readonly Dictionary<string, ProxyRule> exactRules = new(StringComparer.Ordinal);
+    readonly ProxyRule[] wildcards;
+    readonly HashSet<IPAddress> protectedAddresses;
+    readonly DomainAddresses domains;
+    readonly bool ipv6;
     internal IPNetwork[] Routes { get; }
-    internal IEnumerable<(IPAddress Address, string Name)> Hosts => domains.Select(pair => (pair.Key, pair.Value.Destination));
+    internal (IPAddress Address, string Name)[] Hosts { get; }
+    internal string[] DnsSuffixes { get; }
     internal const string LocalV4 = "198.18.0.1";
     internal const string LocalV6 = "fd86:706e:7470::1";
     static readonly IPNetwork DomainV4 = IPNetwork.Parse("198.18.0.0/15");
     static readonly IPNetwork DomainV6 = IPNetwork.Parse("fd86:706e:7470::/48");
 
-    internal ProxyPlan(IEnumerable<ProxyRule> rules, IEnumerable<IPAddress> protectedAddresses, bool ipv6 = true)
+    internal ProxyPlan(IEnumerable<ProxyRule> rules, IEnumerable<IPAddress> protectedAddresses, bool ipv6 = true,
+        DomainAddresses? domains = null)
     {
-        var addresses = protectedAddresses.ToHashSet();
+        this.ipv6 = ipv6;
+        this.protectedAddresses = protectedAddresses.ToHashSet();
+        this.domains = domains ?? new DomainAddresses();
         var prefixes = new List<(IPNetwork Network, ProxyRule Rule)>();
+        var exact = new List<(IPAddress Address, string Name)>();
+        var masks = new List<ProxyRule>();
         foreach (var rule in rules)
         {
             if (ProxyControl.Network(rule.Destination) is { } network)
@@ -39,29 +55,83 @@ sealed class ProxyPlan
                 var reserved = network.BaseAddress.AddressFamily == AddressFamily.InterNetwork
                     ? new[] { DomainV4, IPNetwork.Parse("127.0.0.0/8"), IPNetwork.Parse("224.0.0.0/4") }
                     : new[] { DomainV6, IPNetwork.Parse("fe80::/10"), IPNetwork.Parse("ff00::/8") };
-                if (addresses.Any(network.Contains) ||
+                if (this.protectedAddresses.Any(network.Contains) ||
                     reserved.Any(prefix => prefix.Contains(network.BaseAddress) || network.Contains(prefix.BaseAddress)))
                     throw new ArgumentException($"Маршрут {network} пересекается с локальным, служебным или зарезервированным адресом.");
                 prefixes.Add((network, rule));
                 continue;
             }
-            var digest = SHA256.HashData(Encoding.ASCII.GetBytes(rule.Destination));
-            var span = BinaryPrimitives.ReadUInt32BigEndian(digest) % (131_072 - 256) + 256;
-            var ipv4 = new IPAddress([198, (byte)(18 + (span >> 16)), (byte)(span >> 8), (byte)span]);
-            var ipv6Bytes = IPAddress.Parse(LocalV6).GetAddressBytes();
-            digest.AsSpan(4, 10).CopyTo(ipv6Bytes.AsSpan(6));
-            foreach (var address in ipv6 ? new[] { ipv4, new IPAddress(ipv6Bytes) } : [ipv4])
-                if (addresses.Contains(address) || !domains.TryAdd(address, rule))
-                    throw new ArgumentException($"Совпали служебные адреса для {rule.Destination}.");
+            if (rule.Destination.StartsWith("*.", StringComparison.Ordinal)) masks.Add(rule);
+            else exactRules.Add(rule.Destination, rule);
         }
         networks = prefixes.OrderByDescending(pair => pair.Network.PrefixLength).ToArray();
-        Routes = [.. networks.Select(pair => pair.Network),
-            .. domains.Keys.Select(address => new IPNetwork(address, address.GetAddressBytes().Length * 8))];
+        wildcards = masks.OrderByDescending(rule => rule.Destination.Length).ToArray();
+        DnsSuffixes = wildcards.Select(rule => rule.Destination[2..]).ToArray();
+        if (wildcards.Length != 0 && this.protectedAddresses.Any(address => DomainV4.Contains(address) || ipv6 && DomainV6.Contains(address)))
+            throw new ArgumentException("Служебная подсеть для масок доменов пересекается с адресом узла PNT.");
+        lock (this.domains)
+        {
+            foreach (var name in exactRules.Keys)
+                exact.AddRange(Bind(name).Select(address => (address, name)));
+        }
+        Hosts = exact.ToArray();
+        var domainRoutes = wildcards.Length == 0
+            ? Hosts.Select(host => new IPNetwork(host.Address, host.Address.GetAddressBytes().Length * 8))
+            : ipv6 ? [DomainV4, DomainV6] : new[] { DomainV4 };
+        Routes = [.. networks.Select(pair => pair.Network), .. domainRoutes];
+    }
+
+    // Keep leased addresses tied to the same hostname across rule changes.
+    IPAddress[] Bind(string name)
+    {
+        if (domains.Bindings.TryGetValue(name, out var existing))
+        {
+            if (existing.Any(protectedAddresses.Contains))
+                throw new IOException($"Служебный адрес для {name} совпадает с адресом узла PNT.");
+            return existing;
+        }
+        const uint slots = 131_072 - 256;
+        if (domains.Bindings.Count >= slots) throw new IOException("Исчерпаны служебные адреса прокси PNT.");
+        var digest = SHA256.HashData(Encoding.ASCII.GetBytes(name));
+        var start = BinaryPrimitives.ReadUInt32BigEndian(digest) % slots;
+        for (uint offset = 0; offset < slots; offset++)
+        {
+            var slot = (start + offset) % slots + 256;
+            var v4 = new IPAddress([198, (byte)(18 + (slot >> 16)), (byte)(slot >> 8), (byte)slot]);
+            if (protectedAddresses.Contains(v4) || domains.Names.ContainsKey(v4)) continue;
+            IPAddress[] addresses = [v4];
+            if (ipv6)
+            {
+                var bytes = DomainV6.BaseAddress.GetAddressBytes();
+                digest.AsSpan(4, 10).CopyTo(bytes.AsSpan(6));
+                if (offset != 0) bytes[^1] ^= (byte)offset;
+                var v6 = new IPAddress(bytes);
+                if (protectedAddresses.Contains(v6) || domains.Names.ContainsKey(v6)) continue;
+                addresses = [v4, v6];
+            }
+            foreach (var address in addresses) domains.Names.Add(address, name);
+            domains.Bindings.Add(name, addresses);
+            return addresses;
+        }
+        throw new IOException("Исчерпаны служебные адреса прокси PNT.");
+    }
+
+    ProxyRule? DomainRule(string domain) => exactRules.GetValueOrDefault(domain) ??
+        wildcards.FirstOrDefault(rule => ProxyControl.MatchesWildcard(rule.Destination, domain));
+
+    internal bool TryResolve(string domain, bool assignAddress, out IPAddress[] addresses)
+    {
+        var rule = DomainRule(domain);
+        lock (domains)
+            addresses = rule is not null && assignAddress ? Bind(domain) : [];
+        return rule is not null;
     }
 
     internal (ProxyRule Rule, string Host)? Match(IPAddress address)
     {
-        if (domains.TryGetValue(address, out var domain)) return (domain, domain.Destination);
+        string? domain;
+        lock (domains) domains.Names.TryGetValue(address, out domain);
+        if (domain is not null && DomainRule(domain) is { } ruleForName) return (ruleForName, domain);
         foreach (var (network, rule) in networks)
             if (address.AddressFamily == network.BaseAddress.AddressFamily && network.Contains(address)) return (rule, address.ToString());
         return null;

@@ -44,11 +44,17 @@ static class ProxyControl
             if (!Usable(ip)) throw new ArgumentException("Укажите IPv4/IPv6-адрес ресурса.");
             return ip.ToString();
         }
-        var domain = new IdnMapping().GetAscii(value.TrimEnd('.')).ToLowerInvariant();
-        if (domain.Length > 253 || Uri.CheckHostName(domain) != UriHostNameType.Dns ||
+        if (value.StartsWith("*.", StringComparison.Ordinal)) return "*." + NormalizeDomain(value[2..]);
+        return NormalizeDomain(value);
+    }
+
+    internal static string NormalizeDomain(string value)
+    {
+        var domain = new IdnMapping().GetAscii(value.EndsWith('.') ? value[..^1] : value).ToLowerInvariant();
+        if (domain.Length > 253 || IPAddress.TryParse(domain, out _) || Uri.CheckHostName(domain) != UriHostNameType.Dns ||
             domain.Split('.').Any(label => label.Length is < 1 or > 63 || label[0] == '-' || label[^1] == '-' ||
                 label.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
-            throw new ArgumentException("Укажите точное имя домена, IP или подсеть.");
+            throw new ArgumentException("Укажите домен, маску вида *.example.com, IP или подсеть.");
         return domain;
     }
 
@@ -59,9 +65,17 @@ static class ProxyControl
         IPNetwork.TryParse(destination, out var network) ? network :
         IPAddress.TryParse(destination, out var address) ? new IPNetwork(address, address.GetAddressBytes().Length * 8) : null;
 
-    internal static bool Matches(string rule, string host) => Network(rule) is { } network
-        ? IPAddress.TryParse(host, out var address) && address.AddressFamily == network.BaseAddress.AddressFamily && network.Contains(address)
-        : rule == host;
+    internal static bool Matches(string rule, string host)
+    {
+        if (Network(rule) is { } network)
+            return IPAddress.TryParse(host, out var address) && address.AddressFamily == network.BaseAddress.AddressFamily && network.Contains(address);
+        if (!rule.StartsWith("*.", StringComparison.Ordinal)) return rule == host;
+        try { return host == NormalizeDomain(host) && MatchesWildcard(rule, host); }
+        catch (ArgumentException) { return false; }
+    }
+
+    internal static bool MatchesWildcard(string rule, string domain) =>
+        domain.Length >= rule.Length && domain.AsSpan().EndsWith(rule.AsSpan(1), StringComparison.Ordinal);
 
     internal static ProxySettings Read(Store db) =>
         db.Get(StateKey) is { } stored ? JsonSerializer.Deserialize<ProxySettings>(stored, App.Json)! : new(false, []);
