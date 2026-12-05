@@ -143,7 +143,11 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         finally
         {
             if (previous is not null) await previous.DisposeAsync();
-            else await ProxyCapture.CleanupWindows(CancellationToken.None);
+            else if (testRuntime is null)
+            {
+                try { await ProxyDnsPolicy.Cleanup(CancellationToken.None); }
+                finally { await ProxyCapture.CleanupWindows(CancellationToken.None); }
+            }
         }
     }
 

@@ -159,7 +159,8 @@ sealed class ProxyCapture(Process process) : IAsyncDisposable
     internal const string Device = "pnt-proxy";
     static string WindowsAdapterState => Path.Combine(App.ConfigDir, "proxy", "adapter-guid");
     SafeFileHandle? job;
-    internal bool Running => !process.HasExited;
+    ProxyDnsPolicy? dns;
+    internal bool Running => !process.HasExited && (dns?.Running ?? true);
 
     internal static async Task<ProxyCapture> Start(ProxyPlan plan, int port, string password, ComponentCache cache, CancellationToken token)
     {
@@ -197,6 +198,7 @@ sealed class ProxyCapture(Process process) : IAsyncDisposable
             if (OperatingSystem.IsWindows()) await ConfigureWindows(plan, token);
             else if (OperatingSystem.IsLinux()) await ConfigureLinux(plan, token);
             else throw new PlatformNotSupportedException("Проксирование поддерживается на Linux и Windows.");
+            if (plan.DnsSuffixes.Length != 0) capture.dns = await ProxyDnsPolicy.Start(plan, token);
             ProxyHosts.Apply(plan.Hosts);
             return capture;
         }
@@ -283,6 +285,12 @@ sealed class ProxyCapture(Process process) : IAsyncDisposable
     }
 
     public async ValueTask DisposeAsync()
+    {
+        try { if (dns is not null) await dns.DisposeAsync(); }
+        finally { await DisposeAdapter(); }
+    }
+
+    async Task DisposeAdapter()
     {
         try
         {
