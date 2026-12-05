@@ -418,11 +418,25 @@ static class ProxyDependency
 
     static async Task<ZipArchive> Download(string url, string hash, CancellationToken token)
     {
-        using var request = await Http.GetAsync(url, token);
-        request.EnsureSuccessStatusCode();
-        var bytes = await request.Content.ReadAsByteArrayAsync(token);
+        var artifact = new Uri(url);
+        var package = Path.GetFileName(artifact.AbsolutePath);
+        byte[] bytes;
+        try
+        {
+            using var request = await Http.GetAsync(artifact, token);
+            request.EnsureSuccessStatusCode();
+            bytes = await request.Content.ReadAsByteArrayAsync(token);
+        }
+        catch (OperationCanceledException e) when (!token.IsCancellationRequested)
+        {
+            throw new IOException($"Истекло время загрузки {package} с {artifact.Host}.", e);
+        }
+        catch (HttpRequestException e)
+        {
+            throw new IOException($"Не удалось загрузить {package} с {artifact.Host}. {e.Message}", e);
+        }
         if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(hash, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Контрольная сумма пакета прокси не совпала.");
+            throw new IOException($"Контрольная сумма пакета {package} не совпала.");
         return new ZipArchive(new MemoryStream(bytes, writable: false));
     }
 

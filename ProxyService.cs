@@ -11,8 +11,9 @@ using System.Threading.Channels;
 
 namespace Pnt;
 
-sealed class ProxyService(Store db, X509Certificate2 certificate)
+sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.Runtime? testRuntime = null)
 {
+    internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval);
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
     readonly SemaphoreSlim mutations = new(1, 1);
@@ -28,12 +29,12 @@ sealed class ProxyService(Store db, X509Certificate2 certificate)
     {
         try
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+            using var timer = new PeriodicTimer(testRuntime?.RetryInterval ?? TimeSpan.FromSeconds(15));
             do
             {
                 await mutations.WaitAsync(token);
                 try { await Apply(ProxyControl.Read(db), token); }
-                catch (Exception e) when (e is not OperationCanceledException) { RecordFailure(e); }
+                catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
                 finally { mutations.Release(); }
             } while (await timer.WaitForNextTickAsync(token));
         }
@@ -49,7 +50,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate)
 
     void RecordFailure(Exception error)
     {
-        var message = error.GetBaseException().Message;
+        var message = error.Message;
         if (failure != message) Console.Error.WriteLine("pnt: proxy: " + message);
         failure = message;
     }
@@ -71,15 +72,18 @@ sealed class ProxyService(Store db, X509Certificate2 certificate)
             {
                 if (next.Enabled) _ = Plan(next);
                 db.Set(ProxyControl.StateKey, JsonSerializer.Serialize(next, App.Json));
+            }
+            if (request.Command is "enable" or "disable" or "add" or "remove")
+            {
                 try { await Apply(next, token); }
-                catch (Exception e) when (e is not OperationCanceledException) { RecordFailure(e); }
+                catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
             }
             var status = new ProxyStatus(next.Enabled, runtime is { Running: true } ? applied!.Rules.Length : 0, next.Rules, failure);
             response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
         {
-            response = new Message("proxy-result", RequestId: request.RequestId, Error: e.GetBaseException().Message);
+            response = new Message("proxy-result", RequestId: request.RequestId, Error: e.Message);
         }
         finally { mutations.Release(); }
         await Peer.Send(stream, response, token);
@@ -115,13 +119,15 @@ sealed class ProxyService(Store db, X509Certificate2 certificate)
     {
         if (initialized && applied is not null && applied.Enabled == settings.Enabled && applied.Rules.SequenceEqual(settings.Rules) &&
             (runtime is { Running: true } || (!settings.Enabled || settings.Rules.Length == 0) && runtime is null)) return;
+        applied = null;
         await Stop();
         initialized = true;
         if (settings.Enabled && settings.Rules.Length > 0)
         {
             if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
                 throw new IOException("Для проксирования требуется активное участие в кластере.");
-            runtime = await ProxyRuntime.Start(this, Plan(settings), token);
+            var plan = Plan(settings);
+            runtime = await (testRuntime?.Start(plan, token) ?? ProxyRuntime.Start(this, plan, token));
         }
         applied = settings;
         failure = null;
@@ -131,7 +137,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate)
     {
         var previous = runtime;
         runtime = null;
-        try { if (previous is not null || db.Get(ProxyControl.StateKey) is not null) ProxyHosts.Apply([]); }
+        try { if (previous is not null || db.Get(ProxyControl.StateKey) is not null) ProxyHosts.Apply([], testRuntime?.HostsFile); }
         finally
         {
             if (previous is not null) await previous.DisposeAsync();

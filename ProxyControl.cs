@@ -89,8 +89,10 @@ static class ProxyControl
             if (recipient == self) await Peer.Send(peer.Stream, request, timeout.Token);
             else request = await Send(peer, request, certificate, timeout.Token);
             var reply = await Peer.Read(peer.Stream, timeout.Token);
-            if (reply?.Type != "proxy-result" || reply.RequestId != request.RequestId || reply.Error is not null)
-                throw new IOException(reply?.Error ?? "Узел PNT не подтвердил операцию прокси.");
+            if (reply is null) throw new IOException($"Служба PNT на узле {recipient} закрыла соединение до ответа. Проверьте журнал службы.");
+            if (reply.Error is not null) throw new IOException(reply.Error);
+            if (reply.Type != "proxy-result" || reply.RequestId != request.RequestId)
+                throw new IOException($"Узел PNT {recipient} вернул неожиданный ответ на команду прокси.");
 
             if (action == "trace")
             {
@@ -110,6 +112,7 @@ static class ProxyControl
             }
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        catch (OperationCanceledException) { throw new IOException($"Истекло время ожидания ответа прокси от узла {recipient}."); }
         finally { Console.CancelKeyPress -= handler; }
     }
 

@@ -122,12 +122,61 @@ static class ProxyChecks
             await CheckTrace(service, exit, b, port, token);
             await CheckTcp(source, exit.Id, token);
             await CheckUdp(source, exit.Id, token);
+            await CheckActivationTimeout(sourceDb, a, exit.Id, root, token);
         }
         finally
         {
             service.Stop();
             MultiplexPool.CloseLocal(original.Id);
             await Task.WhenAll(serviceWork, adopted).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    static async Task CheckActivationTimeout(Store db, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate,
+        string exit, string root, CancellationToken token)
+    {
+        const string failure = "Test timeout starting tun2socks";
+        var hosts = Path.Combine(root, "proxy-check.hosts");
+        File.WriteAllText(hosts, "127.0.0.1 localhost\n");
+        var attempts = 0;
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new ProxyService.Runtime((_, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) >= 3) retried.TrySetResult();
+            return Task.FromException<ProxyRuntime>(new TaskCanceledException(failure));
+        }, hosts, TimeSpan.FromMilliseconds(50));
+        var rules = new ProxyRule[] { new("example.net", exit) };
+        db.Set(ProxyControl.StateKey, JsonSerializer.Serialize(new ProxySettings(true, rules), App.Json));
+        var proxy = new ProxyService(db, certificate, runtime);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var running = proxy.Run(lifetime.Token);
+        try
+        {
+            async Task<ProxyStatus> StatusAfter(string command)
+            {
+                using var response = new MemoryStream();
+                await proxy.Control(response, new Message(ProxyControl.Local, Command: command), token);
+                response.Position = 0;
+                var reply = await Peer.Read(response, token);
+                Check(reply?.Type == "proxy-result" && reply.StoreData is not null, "Activation timeout lost the proxy reply");
+                return reply!.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
+            }
+
+            var status = await StatusAfter("status");
+            Check(status is { Enabled: true, Active: 0, Error: failure }, "Startup timeout missing from proxy status");
+            var before = Volatile.Read(ref attempts);
+            var result = await StatusAfter("enable");
+            Check(result.Error == failure && Volatile.Read(ref attempts) > before, "Enable must retry when the rule is already enabled");
+            await retried.Task.WaitAsync(token);
+            Check(!running.IsCompleted, "Startup timeout stopped background activation");
+            var disabled = await StatusAfter("disable");
+            Check(disabled is { Enabled: false, Active: 0, Error: null } && disabled.Rules.SequenceEqual(rules),
+                "Disable must retain the saved rule and clear its activation error");
+        }
+        finally
+        {
+            lifetime.Cancel();
+            await running;
         }
     }
 
