@@ -15,6 +15,8 @@ static class TapControl
 {
     internal const string DefaultSubnet = "37.0.0.0/24";
     internal const int DefaultPort = 44342;
+    internal const string RestartRequest = "local-tap-restart";
+    internal const string RestartReply = "local-tap-restarted";
     internal static bool Hex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
     internal static bool Active(Store db) => db.Get("cluster") is not null && db.Get("left") != "1" && db.Self() is { Removed: false };
 
@@ -40,6 +42,12 @@ static class TapControl
 
     internal static async Task Command(Store db, X509Certificate2 cert, string[] args)
     {
+        if (args is ["restart"])
+        {
+            await RestartLocal(cert);
+            Console.WriteLine("Локальный TAP перезапущен.");
+            return;
+        }
         if (!Active(db)) throw new IOException("Узел не состоит в активном кластере.");
         var self = Certificate.Id(cert);
         if (args is ["enable"] or ["enable", "--subnet", _] or ["disable"])
@@ -88,6 +96,19 @@ static class TapControl
             }
             catch (PingException) { Console.WriteLine("ICMP через TAP: проверка недоступна."); }
         }
+    }
+
+    internal static async Task RestartLocal(X509Certificate2 cert, int port = 442)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var peer = await Peer.ConnectRaw(IPAddress.Loopback.ToString(), Certificate.Fingerprint(cert), cert, timeout.Token, port);
+        await Peer.Send(peer.Stream, new Message(RestartRequest), timeout.Token);
+        Message? reply;
+        try { reply = await Peer.Read(peer.Stream, timeout.Token); }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        { throw new IOException("Истекло время ожидания перезапуска TAP. Проверьте pnt tap status."); }
+        if (reply?.Type != RestartReply || reply.Error is not null)
+            throw new IOException(reply?.Error ?? "Служба не подтвердила перезапуск TAP. Проверьте версию службы PNT.");
     }
 }
 

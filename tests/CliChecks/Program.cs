@@ -40,6 +40,8 @@ await Invoke("tap","enable","--subnet","10.234.42.0/24");
 Require(executed is ["tap","enable","--subnet","10.234.42.0/24"],"TAP enable lost the subnet.");
 await Invoke("tap","status","0123456789abcdef");
 Require(executed is ["tap","status","0123456789abcdef"],"TAP status lost the remote node.");
+Require((await Invoke("tap","restart")).Code == 17 && executed is ["tap","restart"], "TAP restart command did not dispatch.");
+Require((await Invoke("tap","restart","0123456789abcdef")).Code != 0 && executed is null, "TAP restart accepted a remote node.");
 Require((await Invoke("tap","disable","--subnet","10.234.42.0/24")).Code != 0 && executed is null, "TAP disable accepted a subnet.");
 Require(rootHelp.Code == 0 && rootHelp.Output.Contains("node") && !rootHelp.Output.Contains("--servers"), "Root help must list only its commands");
 var nodeHelp=await Invoke("node","--help");

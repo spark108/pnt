@@ -16,6 +16,9 @@ internal abstract class TapAdapter : IAsyncDisposable
     internal abstract ValueTask Write(byte[] frame, CancellationToken token);
     public abstract ValueTask DisposeAsync();
 
+    internal static Task Restart(CancellationToken token) =>
+        OperatingSystem.IsWindows() ? Windows.RestartDevice(token) : Task.CompletedTask;
+
     internal static async Task<TapAdapter> Open(string subnet, IPAddress ip, byte[] mac, IEnumerable<IPAddress> serviceAddresses, CancellationToken token)
     {
         var prefix = ip.GetAddressBytes()[..3];
@@ -124,7 +127,9 @@ internal abstract class TapAdapter : IAsyncDisposable
     sealed class Windows(SafeFileHandle file, byte[] mac, Guid adapter, IPAddress ip, bool manageFirewall) : TapAdapter
     {
         const string ClassPath = @"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+        static string AdapterName => Environment.GetEnvironmentVariable("PNT_TAP_ADAPTER") ?? "PNT TAP";
         internal override byte[] Mac => mac;
+        internal static Task RestartDevice(CancellationToken token) => WindowsTapInstaller.Restart(AdapterName, Driver, token);
         static Task<string> PowerShell(CancellationToken token, string script) =>
             Run(token, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';" + script);
         static string Select(Guid id) => $"$a=Get-NetAdapter -IncludeHidden | Where-Object InterfaceGuid -eq '{{{id:D}}}'; if (!$a) {{ throw 'TAP adapter missing' }};";
@@ -148,8 +153,7 @@ internal abstract class TapAdapter : IAsyncDisposable
 
         internal static async Task<Windows> Open(string subnet, IPAddress ip, byte[] prefix, CancellationToken token)
         {
-            var name = Environment.GetEnvironmentVariable("PNT_TAP_ADAPTER") ?? "PNT TAP";
-            var id = await WindowsTapInstaller.Ensure(name, Driver, token);
+            var id = await WindowsTapInstaller.Ensure(AdapterName, Driver, token);
             var setup = Select(id);
             var result = await PowerShell(token, setup + "Get-NetRoute -AddressFamily IPv4 | Where-Object InterfaceIndex -ne $a.ifIndex | ForEach-Object DestinationPrefix");
             if (result.Split('\n').Any(p => Overlap(prefix, p))) throw new IOException("Подсеть TAP пересекается с существующим IPv4-маршрутом.");

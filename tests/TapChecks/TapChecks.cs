@@ -18,6 +18,7 @@ static class TapChecks
         CheckFrameAndWire();
         await CheckRoutedEthernet();
         await CheckVpnFailover();
+        await CheckLocalRestart();
         await CheckDatabaseLockRecovery();
         Console.WriteLine("TAP checks passed.");
     }
@@ -206,6 +207,60 @@ static class TapChecks
         frame[12] = 8; frame[14] = 0x45;
         from.Address.GetAddressBytes().CopyTo(frame,26); to.Address.GetAddressBytes().CopyTo(frame,30);
         return frame;
+    }
+
+    static async Task CheckLocalRestart()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"pnt-tap-restart-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            using var store = new Store(Path.Combine(directory, "node.db"));
+            using var certificate = Certificate.Load(Path.Combine(directory, "node.pfx"));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = cancellation.Token;
+            var self = Certificate.Id(certificate);
+            store.Set("cluster", "test");
+            store.Set("self", self);
+            store.Put(new Node(self, "local", "127.0.0.1", Certificate.Fingerprint(certificate), 1));
+            var opens = Channel.CreateUnbounded<IPAddress>();
+            var closed = 0;
+            var opened = 0;
+            var runtime = new TapService.Runtime(0, (ip, mac) =>
+            {
+                var previous = Interlocked.Increment(ref opened) - 1;
+                Require(Volatile.Read(ref closed) == previous, "Restart opened a new TAP before closing the old one.");
+                opens.Writer.TryWrite(ip);
+                return new FakeAdapter(ip, mac, () => Interlocked.Increment(ref closed));
+            }, (_, _) => throw new InvalidOperationException("The isolated node has no peers."));
+            var service = new TapService(store, certificate, runtime);
+            var running = service.Run(token);
+            try
+            {
+                try
+                {
+                    await service.Restart(token);
+                    throw new InvalidOperationException("Restart enabled disabled TAP.");
+                }
+                catch (IOException e) when (e.Message.Contains("TAP выключен", StringComparison.Ordinal)) { }
+                Require(!opens.Reader.TryRead(out _), "Restart of disabled TAP created an adapter.");
+
+                store.ChangeTapConfig(self, true, "10.234.42.0/24");
+                await service.Restart(token);
+                var initial = await opens.Reader.ReadAsync(token);
+                var config = store.TapConfig();
+                await service.Restart(token);
+                var restarted = await opens.Reader.ReadAsync(token);
+                Require(initial.Equals(restarted) && store.TapConfig() == config && !running.IsCompleted,
+                    "Local restart changed the cluster configuration or stopped the TAP service.");
+            }
+            finally
+            {
+                cancellation.Cancel();
+                await running;
+            }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     static async Task CheckDatabaseLockRecovery()

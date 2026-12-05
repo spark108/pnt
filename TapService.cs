@@ -15,6 +15,10 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
     readonly string self = Certificate.Id(cert);
     readonly ConcurrentDictionary<string, (string Node, TapVpnSession Session)> vpnSessions = new();
     readonly ConcurrentDictionary<string, IPAddress> observed = new();
+    readonly object restartGate = new();
+    CancellationTokenSource? activeAttempt;
+    TaskCompletionSource? pendingRestart;
+    bool running;
     volatile Network? current;
 
     internal Task Accept(Stream stream, Message message, CancellationToken token)
@@ -79,58 +83,120 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
         finally { if (!connected) path.Dispose(); }
     }
 
+    internal Task Restart(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        lock (restartGate)
+        {
+            if (!running) throw new IOException("Подсистема TAP не запущена.");
+            if (pendingRestart is { } existing) return existing.Task.WaitAsync(token);
+            var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            pendingRestart = request;
+            activeAttempt?.Cancel();
+            return request.Task.WaitAsync(token);
+        }
+    }
+
+    void FinishRestart(TaskCompletionSource? request, string? error = null)
+    {
+        if (request is null) return;
+        lock (restartGate)
+        {
+            if (pendingRestart != request) return;
+            pendingRestart = null;
+            if (error is null) request.SetResult();
+            else request.SetException(new IOException(error));
+        }
+    }
+
     internal async Task Run(CancellationToken token)
     {
+        lock (restartGate) running = true;
         try
         {
             while (!token.IsCancellationRequested)
             {
-                string? epoch = null, address = null;
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+                TaskCompletionSource? restart;
+                lock (restartGate)
+                {
+                    activeAttempt = attempt;
+                    restart = pendingRestart;
+                }
                 try
                 {
-                    var config = db.TapConfig();
-                    var pool = db.TapPool();
-                    epoch = TapControl.Epoch(config, pool);
-                    var active = TapControl.Active(db);
-                    if (!active || epoch is null || config is null || pool is null)
-                        Status(null, null, null, active && config?.Enabled == true ? "ожидает адресацию" : "выключен", null, []);
-                    else
-                    {
-                        db.AllocateTapOctets(self);
-                        pool = db.TapPool()!;
-                        if (pool.Octets.TryGetValue(self, out var octet))
-                        {
-                            var ip = TapControl.Address(config.Subnet, octet);
-                            address = ip.ToString();
-                            var mac = Convert.FromHexString("02" + self[..8] + octet.ToString("x2"));
-                            var members = db.Nodes().Where(n => !n.Removed).ToArray();
-                            var serviceIps = members.SelectMany(n => new[] { n.Ip, MultiplexPool.Address(self, n.Cert, n.Ip), observed.GetValueOrDefault(n.Id)?.ToString() })
-                                .Append(App.OwnIp).Append(db.Get("bootstrap_host")).Where(s => s is not null)
-                                .Select(s => IPAddress.TryParse(s, out var parsed) ? parsed : IPAddress.None);
-                            await using var adapter = runtime?.Adapter(ip, mac) ?? await TapAdapter.Open(config.Subnet, ip, mac, serviceIps, token);
-                            using var network = new Network(db, cert, self, epoch, ip, (byte)octet, adapter, observed, runtime);
-                            current = network;
-                            try { await network.Run(token); }
-                            finally { current = null; }
-                        }
-                        else Status(epoch, null, null, "ожидает адрес", "Нет зарезервированного номера для этого узла.", []);
-                    }
+                    await RunAttempt(restart, attempt.Token);
+                    await Task.Delay(2500, attempt.Token);
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
-                catch (Exception e)
-                {
-                    var error = e.GetBaseException().Message;
-                    try { Status(epoch, address, null, "резервный транспорт", error[..Math.Min(error.Length, 1024)], []); }
-                    catch (Microsoft.Data.Sqlite.SqliteException statusError)
-                    {
-                        Console.Error.WriteLine("pnt: TAP status: " + statusError.Message);
-                    }
-                }
-                await Task.Delay(2500, token);
+                catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
+                finally { lock (restartGate) activeAttempt = null; }
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        finally { try { Status(null, null, null, "служба остановлена", null, []); } catch { } }
+        finally
+        {
+            lock (restartGate)
+            {
+                running = false;
+                pendingRestart?.TrySetCanceled(token);
+                pendingRestart = null;
+            }
+            try { Status(null, null, null, "служба остановлена", null, []); } catch { }
+        }
+    }
+
+    async Task RunAttempt(TaskCompletionSource? restart, CancellationToken token)
+    {
+        string? epoch = null, address = null;
+        try
+        {
+            var config = db.TapConfig();
+            var pool = db.TapPool();
+            epoch = TapControl.Epoch(config, pool);
+            var active = TapControl.Active(db);
+            if (!active || epoch is null || config is null || pool is null)
+            {
+                var waiting = active && config?.Enabled == true;
+                Status(null, null, null, waiting ? "ожидает адресацию" : "выключен", null, []);
+                FinishRestart(restart, waiting ? "TAP ожидает настройки адресации." : "TAP выключен на текущем узле.");
+                return;
+            }
+            db.AllocateTapOctets(self);
+            pool = db.TapPool()!;
+            if (!pool.Octets.TryGetValue(self, out var octet))
+            {
+                const string error = "Нет зарезервированного номера для этого узла.";
+                Status(epoch, null, null, "ожидает адрес", error, []);
+                FinishRestart(restart, error);
+                return;
+            }
+            var ip = TapControl.Address(config.Subnet, octet);
+            address = ip.ToString();
+            var mac = Convert.FromHexString("02" + self[..8] + octet.ToString("x2"));
+            var members = db.Nodes().Where(n => !n.Removed).ToArray();
+            var serviceIps = members.SelectMany(n => new[] { n.Ip, MultiplexPool.Address(self, n.Cert, n.Ip), observed.GetValueOrDefault(n.Id)?.ToString() })
+                .Append(App.OwnIp).Append(db.Get("bootstrap_host")).Where(s => s is not null)
+                .Select(s => IPAddress.TryParse(s, out var parsed) ? parsed : IPAddress.None);
+            token.ThrowIfCancellationRequested();
+            if (restart is not null && runtime is null) await TapAdapter.Restart(token);
+            await using var adapter = runtime?.Adapter(ip, mac) ?? await TapAdapter.Open(config.Subnet, ip, mac, serviceIps, token);
+            using var network = new Network(db, cert, self, epoch, ip, (byte)octet, adapter, observed, runtime);
+            token.ThrowIfCancellationRequested();
+            current = network;
+            FinishRestart(restart);
+            try { await network.Run(token); }
+            finally { current = null; }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception e)
+        {
+            var error = e.GetBaseException().Message;
+            FinishRestart(restart, error);
+            try { Status(epoch, address, null, "резервный транспорт", error[..Math.Min(error.Length, 1024)], []); }
+            catch (Microsoft.Data.Sqlite.SqliteException statusError)
+            {
+                Console.Error.WriteLine("pnt: TAP status: " + statusError.Message);
+            }
+        }
     }
 
     void Status(string? epoch, string? ip, string? mac, string state, string? error, TapLink[] links, int port = 0) =>

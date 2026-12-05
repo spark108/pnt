@@ -126,6 +126,15 @@ static class StoreChecks
             await Peer.Send(foreign.Stream, new Message(LocalStore.RequestType, Command: nameof(Store.Nodes),
                 StoreData: System.Text.Json.JsonSerializer.SerializeToElement(Array.Empty<string>())));
             Assert((await Peer.Read(foreign.Stream))?.Type == "error", "A different certificate obtained local store access");
+            using var foreignRestart = await Peer.ConnectRaw("127.0.0.1", Certificate.Fingerprint(cert), unrelated, port: service.ControlPort);
+            await Peer.Send(foreignRestart.Stream, new Message(TapControl.RestartRequest));
+            Assert((await Peer.Read(foreignRestart.Stream))?.Type == "error", "A different certificate requested a local TAP restart");
+            try
+            {
+                await TapControl.RestartLocal(cert, service.ControlPort);
+                throw new Exception("Restart unexpectedly enabled local TAP");
+            }
+            catch (IOException e) when (e.Message.Contains("TAP выключен", StringComparison.Ordinal)) { }
         }
         finally { service.Stop(); await running.WaitAsync(TimeSpan.FromSeconds(15)); }
         using var offline = Store.Connect(cert, service.ControlPort);

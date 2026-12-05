@@ -31,6 +31,46 @@ static class WindowsTapInstaller
         string.Equals(component, "tap0901", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(component, HardwareId, StringComparison.OrdinalIgnoreCase);
 
+    internal static async Task Restart(string name, Func<Guid, bool> isTap, CancellationToken token)
+    {
+        await InstallGate.WaitAsync(token);
+        try
+        {
+            retryAt = 0;
+            lastFailure = null;
+            var instance = await RestartInstance(name, isTap, token);
+            if (instance is not null)
+                await TapAdapter.Run(token, TimeSpan.FromSeconds(30), Path.Combine(Environment.SystemDirectory, "pnputil.exe"),
+                    "/restart-device", instance);
+        }
+        finally { InstallGate.Release(); }
+    }
+
+    static async Task<string?> RestartInstance(string name, Func<Guid, bool> isTap, CancellationToken token)
+    {
+        if (FindNamed(name, isTap) is { } adapter)
+        {
+            var output = await PowerShell(
+                $"Get-NetAdapter -IncludeHidden | Where-Object {{ [guid]$_.InterfaceGuid -eq [guid]'{adapter:D}' }} | Select-Object -ExpandProperty PnPDeviceID",
+                token);
+            var instance = output.Trim();
+            if (instance.Length == 0 || instance.Any(char.IsControl))
+                throw new IOException("Windows не вернула идентификатор выбранного TAP-адаптера.");
+            return instance;
+        }
+
+        using var devices = SetupDiCreateDeviceInfoList(NetworkClass, IntPtr.Zero);
+        if (devices.IsInvalid) throw Error("SetupDiCreateDeviceInfoList");
+        var device = new DeviceInfo { Size = (uint)Marshal.SizeOf<DeviceInfo>() };
+        if (!SetupDiOpenDeviceInfo(devices, Instance, IntPtr.Zero, 0, ref device))
+        {
+            if ((uint)Marshal.GetLastPInvokeError() == NoSuchDevice) return null;
+            throw Error("SetupDiOpenDeviceInfo");
+        }
+        VerifyHardwareId(devices, ref device);
+        return Instance;
+    }
+
     internal static async Task<Guid> Ensure(string name, Func<Guid, bool> isTap, CancellationToken token)
     {
         if (FindNamed(name, isTap) is { } existing) return existing;
@@ -169,7 +209,7 @@ static class WindowsTapInstaller
     static Task<string> Rename(Guid adapter, string name, CancellationToken token)
     {
         var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(name));
-        var script = "$ErrorActionPreference='Stop';" +
+        var script =
             $"$name=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'));" +
             $"$id=[guid]'{adapter:D}';" +
             // Registration of the Windows network adapter can lag behind the PnP device.
@@ -179,10 +219,13 @@ static class WindowsTapInstaller
             "if ($adapters | Where-Object Name -eq $name) { throw 'Requested TAP name is already in use' };" +
             "Rename-NetAdapter -InputObject $a -NewName $name -Confirm:$false; exit 0 };" +
             "Start-Sleep -Milliseconds 500 }; throw 'TAP adapter is not available yet'";
-        return TapAdapter.Run(token, TimeSpan.FromSeconds(30),
-            Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-            "-NoProfile", "-NonInteractive", "-Command", script);
+        return PowerShell(script, token);
     }
+
+    static Task<string> PowerShell(string script, CancellationToken token) =>
+        TapAdapter.Run(token, TimeSpan.FromSeconds(30),
+            Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';" + script);
 
     static Win32Exception Error(string operation)
     {

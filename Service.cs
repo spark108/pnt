@@ -88,13 +88,15 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type == LocalStore.RequestType)
+        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest)
         {
-            if (peer.RemoteAddress is { } address && IPAddress.IsLoopback(address) && peer.RemoteId == id &&
-                peer.RemoteFingerprint == Certificate.Fingerprint(cert))
+            if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
+                peer.RemoteFingerprint != Certificate.Fingerprint(cert))
+                await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
+            else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
             else
-                await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному хранилищу запрещён."));
+                await RestartTap(peer.Stream);
             return;
         }
         if(request.Type=="enroll"){await Enrollment.Receive(db,cert,peer,request,stop.Token);return;}
@@ -118,6 +120,15 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
             await MultiplexPool.Accept(peer, id, request.Name == "service"); return;
         }
         await Dispatch(peer.Stream, request);
+    }
+
+    async Task RestartTap(Stream stream)
+    {
+        string? error = null;
+        try { await tap.Restart(stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+        catch (Exception e) { error = e.GetBaseException().Message; }
+        await Peer.Send(stream, new Message(TapControl.RestartReply, Error: error), stop.Token);
     }
 
     void RegisterMultiplex()
