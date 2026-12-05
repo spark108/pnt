@@ -134,7 +134,7 @@ static class CommandLine
         Group("proxy", "Маршрутизация отдельных ресурсов через узлы PNT.");
         foreach (var action in new[] { "add", "remove" })
             Leaf("proxy " + action, action == "add" ? "Добавить правило проксирования." : "Удалить правило проксирования.",
-                [("destination", "Домен, IP или подсеть CIDR."), ("node_id", "Узел выхода."),
+                [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода."),
                     ("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
         Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
         Leaf("proxy enable", "Включить проксирование на текущем узле.");
