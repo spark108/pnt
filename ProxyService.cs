@@ -13,7 +13,7 @@ namespace Pnt;
 
 sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.Runtime? testRuntime = null)
 {
-    internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval,
+    internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string LegacyHostsFile, TimeSpan RetryInterval,
         Func<IPAddress[]>? ProtectedAddresses = null);
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
@@ -136,6 +136,8 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             (runtime is { Running: true } || (!settings.Enabled || settings.Rules.Length == 0) && runtime is null)) return;
         applied = null;
         await Stop();
+        if (!initialized && db.Get(ProxyControl.StateKey) is not null)
+            await ProxyLegacyHosts.Remove(testRuntime?.LegacyHostsFile, token);
         initialized = true;
         if (settings.Enabled && settings.Rules.Length > 0)
         {
@@ -152,20 +154,16 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     {
         var previous = runtime;
         runtime = null;
-        try { if (previous is not null || db.Get(ProxyControl.StateKey) is not null) ProxyHosts.Apply([], testRuntime?.HostsFile); }
-        finally
+        if (previous is not null) await previous.DisposeAsync();
+        else if (testRuntime is null)
         {
-            if (previous is not null) await previous.DisposeAsync();
-            else if (testRuntime is null)
+            try { await ProxyDnsPolicy.Cleanup(CancellationToken.None); }
+            finally
             {
-                try { await ProxyDnsPolicy.Cleanup(CancellationToken.None); }
-                finally
-                {
-                    await ProxyTapRoutes.CleanupWindows(CancellationToken.None);
-                    try { await ProxyCapture.CleanupWindows(CancellationToken.None); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                    { Console.Error.WriteLine("pnt: proxy legacy adapter: " + e.Message); }
-                }
+                await ProxyTapRoutes.CleanupWindows(CancellationToken.None);
+                try { await ProxyCapture.CleanupWindows(CancellationToken.None); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { Console.Error.WriteLine("pnt: proxy legacy adapter: " + e.Message); }
             }
         }
     }

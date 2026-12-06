@@ -364,22 +364,43 @@ static class WindowsJob
     static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
 }
 
-static class ProxyHosts
+static class ProxyLegacyHosts
 {
     const string Begin = "# BEGIN PNT PROXY";
     const string End = "# END PNT PROXY";
 
-    internal static void Apply(IEnumerable<(IPAddress Address, string Name)> entries, string? path = null)
+    internal static async Task Remove(string? path, CancellationToken token)
     {
         path ??= OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "etc", "hosts") : "/etc/hosts";
-        var mappings = entries.ToArray();
+        for (var attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var target = OperatingSystem.IsWindows() ? path : File.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? path;
+                RemoveBlock(target);
+                return;
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return; }
+            catch (IOException e) when (OperatingSystem.IsWindows() && attempt < 8 &&
+                (e.HResult == unchecked((int)0x80070020) || e.HResult == unchecked((int)0x80070021)))
+            {
+                await Task.Delay(125, token);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                throw new IOException($"Не удалось удалить старые записи прокси из {path}. {e.Message}", e);
+            }
+        }
+    }
+
+    static void RemoveBlock(string path)
+    {
         var saved = File.ReadAllBytes(path);
-        if (saved.AsSpan().StartsWith(new byte[] { 0xff, 0xfe }) || saved.AsSpan().StartsWith(new byte[] { 0xfe, 0xff }))
-            throw new IOException("Файл hosts использует неподдерживаемую кодировку UTF-16.");
         var original = Encoding.Latin1.GetString(saved);
-        var replacement = Update(original, mappings);
-        if (original == replacement) return;
+        var replacement = RemoveBlock(original, out var removed);
+        if (!removed) return;
         var temporary = path + ".pnt-" + Guid.NewGuid().ToString("N");
         try
         {
@@ -392,26 +413,20 @@ static class ProxyHosts
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    internal static string Update(string original, (IPAddress Address, string Name)[] entries)
+    static string RemoveBlock(string original, out bool removed)
     {
         var lines = original.Split('\n').ToList();
         var first = lines.FindIndex(line => line.TrimEnd('\r') == Begin);
-        if (first >= 0)
+        removed = first >= 0;
+        while (first >= 0)
         {
             var last = lines.FindIndex(first + 1, line => line.TrimEnd('\r') == End);
             if (last < 0 || lines.Skip(first + 1).Take(last - first - 1).Any(line => line.TrimEnd('\r') == Begin))
                 throw new IOException("Повреждён блок PNT в файле hosts.");
             lines.RemoveRange(first, last - first + 1);
+            first = lines.FindIndex(first, line => line.TrimEnd('\r') == Begin);
         }
-        if (entries.Length == 0) return string.Join('\n', lines);
-        var existing = lines.SelectMany(line => line.Split('#')[0].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Skip(1))
-            .Select(name => name.TrimEnd('.')).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (entries.Any(entry => existing.Contains(entry.Name)))
-            throw new IOException("Одно из доменных правил PNT уже присутствует в системном файле hosts.");
-        var newline = original.Contains("\r\n") || OperatingSystem.IsWindows() ? "\r\n" : "\n";
-        var retained = string.Join('\n', lines);
-        if (retained.Length != 0 && !retained.EndsWith('\n')) retained += newline;
-        return retained + string.Join(newline, new[] { Begin }.Concat(entries.Select(entry => $"{entry.Address} {entry.Name}")).Append(End)) + newline;
+        return removed ? string.Join('\n', lines) : original;
     }
 }
 
