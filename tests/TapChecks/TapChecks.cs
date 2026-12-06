@@ -35,10 +35,13 @@ static class TapChecks
             first.Set("cluster", "test");
             first.Set("self", a);
             first.Put(new Node(a, "a", "10.1.1.1", new string('a',64), 1));
-            first.Put(new Node(b, "b", "10.1.1.2", new string('b',64), 1, BehindNat: true));
-            Require(App.NodeColumns[4] == "Тип соединения" &&
-                App.NodeRows(first, null).Select(row => row[4].Value).Order().SequenceEqual(new[] { "—", "NAT" }.Order()),
-                "The connection type column must be present even with TAP disabled.");
+            first.Put(new Node(b, "b", "10.1.1.2", new string('b',64), 1, BehindNat: true, RelayEnabled: false));
+            Require(App.NodeColumns.SequenceEqual(["ID", "Имя", "IP", "RTT", "Реле"]) &&
+                App.TapNodeColumns.SequenceEqual(["ID", "Имя", "MAC", "IP", "RTT", "Реле"]),
+                "The two node list views must have distinct columns.");
+            var ordinary = App.NodeRows(first, null);
+            Require(ordinary.Count == 2 && ordinary.Single(row => row[0].Value == b)[2] == new CliCell("10.1.1.2 [NAT]", "grey"),
+                "The regular node list must mark NAT in the IP column.");
             first.ChangeTapConfig(a, true, null);
             var old = first.TapConfig()!;
             var pool = first.TapPool()!;
@@ -55,18 +58,26 @@ static class TapChecks
             [
                 new(b, epoch, "10.234.42.2", "020000000002", "готов", null, now, [new(a, 91)], Pings: [new(a, 24, now)])
             ]));
-            var remoteRows = App.NodeRows(first, b);
-            var tapIndex = remoteRows.FindIndex(row => row[2].Value == "10.234.42.1");
-            Require(tapIndex > 0 && remoteRows[tapIndex - 1][2].Value == "10.1.1.1" &&
-                remoteRows[tapIndex][3].Value == "24 ms" && remoteRows[tapIndex][4].Value == "TAP",
-                "The TAP row must follow its regular IP and use ICMP from the selected node.");
-            Require(App.NodeRows(first, null).Single(row => row[2].Value == "10.234.42.2")[3].Value == "нет замера",
+            first.PutPing(new(a, b, 252.0, now, false));
+            ordinary = App.NodeRows(first, null);
+            Require(ordinary.Count == 2 && ordinary.All(row => row.Length == 5) &&
+                ordinary.Single(row => row[0].Value == b)[3].Value == $"{252.0:0.0} ms через другой узел",
+                "The regular view must keep transport RTT and routes without TAP rows.");
+            var remoteRows = App.NodeRows(first, b, tap: true);
+            Require(remoteRows.Count == 2 && remoteRows.All(row => row.Length == 6) &&
+                remoteRows.Single(row => row[0].Value == a).Select(cell => cell.Value)
+                    .SequenceEqual([a, "a", "—", "10.234.42.1", "24 ms", "да"]) &&
+                remoteRows.Single(row => row[0].Value == b).Select(cell => cell.Value)
+                    .SequenceEqual([b, "b", "020000000002", "10.234.42.2", "0 ms", "резерв"]),
+                "TAP view must show interface addresses, MAC, ICMP from the selected node and relay policy.");
+            Require(App.NodeRows(first, null, tap: true).Single(row => row[0].Value == b)[4].Value == "нет замера",
                 "A different source must not reuse another node's ICMP measurements.");
             second.MergeTap(new Message("sync", Tap: old));
             Require(second.TapConfig()!.Subnet == "10.234.42.0/24", "A late replication message rolled back the subnet.");
             first.ChangeTapConfig(a, false, null);
             Require(first.TapConfig() is { Enabled: false, Subnet: "10.234.42.0/24" }, "Disabling lost the subnet.");
-            Require(App.NodeRows(first, null).All(row => row[4].Value != "TAP"), "Disabling TAP left extra rows in the list.");
+            Require(App.NodeRows(first, null, tap: true).All(row => row.Skip(2).Take(3).All(cell => cell.Value == "—")),
+                "Disabled TAP must hide interface addresses, MAC and RTT.");
             first.ChangeTapConfig(a, true, null);
             Require(first.TapConfig() is { Enabled: true, Subnet: "10.234.42.0/24" }, "Re-enabling lost the configured subnet.");
             first.Put(new Node(c, "c", "10.1.1.3", new string('c',64), 1));
@@ -78,9 +89,9 @@ static class TapChecks
             var retired = first.Resolve(b)!;
             await first.MergeState(new Message("sync", Nodes: [retired with { Removed = true, Version = retired.Version + 1 }]));
             Require(first.Nodes().Any(node => node.Id == b && node.Removed), "The exclusion must remain available for synchronization.");
-            var activeRows = App.NodeRows(first, null);
+            var activeRows = App.NodeRows(first, null, tap: true);
             Require(activeRows.Any(row => row[0].Value == a) &&
-                activeRows.All(row => row[0].Value != b && row[2].Value != "10.234.42.2"),
+                activeRows.All(row => row[0].Value != b && row[3].Value != "10.234.42.2"),
                 "The node list must omit excluded nodes and their TAP addresses.");
             Require(!TapControl.ValidSubnet("37.0.0.1/24") && !TapControl.ValidSubnet("37.0.0.0/16") && !TapControl.ValidSubnet("037.0.0.0/24"),
                 "Noncanonical prefixes were accepted.");

@@ -187,10 +187,12 @@ static class App
                 Active(db);NodeManagement.Leave(db);Console.WriteLine("Выход зарегистрирован."); break;
             case ["cluster", "nodes"]: PrintNodes(db, null); break;
             case ["cluster", "nodes", var fromNode]: PrintNodes(db, fromNode); break;
-            case ["nodes", "--interactive"]: await WatchNodes(db,null);break;
-            case ["nodes", var fromNode, "--interactive"]: await WatchNodes(db,fromNode);break;
-            case ["nodes"]: PrintNodes(db, null); break;
-            case ["nodes", var fromNode]: PrintNodes(db, fromNode); break;
+            case ["nodes", .. var listOptions]:
+                var listSource = listOptions.FirstOrDefault(option => option is not ("--tap" or "--interactive"));
+                var listTap = listOptions.Contains("--tap");
+                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap);
+                else PrintNodes(db, listSource, listTap);
+                break;
             case ["routes"]: PrintRoutes(db, null); break;
             case ["routes", var destination]: PrintRoutes(db, destination); break;
             case ["sh", var target, "--interactive", .. var command] when command.Length > 0:
@@ -260,14 +262,15 @@ static class App
         if (db.Get("cluster") == null || db.Get("left") == "1" || db.Self()?.Removed == true) throw new Exception("Узел не состоит в активном кластере.");
     }
 
-    internal static readonly string[] NodeColumns = ["ID", "Имя", "IP", "Пинг / статус", "Тип соединения", "Реле"];
-    static void PrintNodes(Store db,string? fromNode)
+    internal static readonly string[] NodeColumns = ["ID", "Имя", "IP", "RTT", "Реле"];
+    internal static readonly string[] TapNodeColumns = ["ID", "Имя", "MAC", "IP", "RTT", "Реле"];
+    static void PrintNodes(Store db, string? fromNode, bool tap = false)
     {
-        var rows=NodeRows(db,fromNode);
-        if(fromNode is not null)Console.WriteLine($"Пинг от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
-        CliOutput.Table(NodeColumns,rows);
+        var rows = NodeRows(db, fromNode, tap);
+        if (fromNode is not null) Console.WriteLine($"Пинг{(tap ? " TAP" : "")} от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
+        CliOutput.Table(tap ? TapNodeColumns : NodeColumns, rows);
     }
-    static async Task WatchNodes(Store db,string? fromNode)
+    static async Task WatchNodes(Store db, string? fromNode, bool tap)
     {
         using var stop=new CancellationTokenSource();
         ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
@@ -275,44 +278,62 @@ static class App
         try
         {
             if(!Console.IsOutputRedirected)Console.WriteLine("Обновление каждую секунду · Ctrl+C — выход"+(fromNode is null?"":" · пинг от "+CliOutput.Clean(fromNode)));
-            await CliOutput.LiveTable(NodeColumns,()=>NodeRows(db,fromNode),stop.Token);
+            await CliOutput.LiveTable(tap ? TapNodeColumns : NodeColumns, () => NodeRows(db, fromNode, tap), stop.Token);
         }
         finally{Console.CancelKeyPress-=cancel;}
     }
-    internal static List<CliCell[]> NodeRows(Store db,string? fromNode)
+    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false)
     {
         Active(db);
-        var source=fromNode is null?db.Self()!:db.Resolve(fromNode)??throw new Exception("Узел для измерения пинга не найден.");
-        var nodes=db.Nodes();var pings=db.Pings();
-        var tap = db.TapConfig();
-        var pool = tap?.Enabled == true ? db.TapPool() : null;
-        var epoch = TapControl.Epoch(tap, pool);
-        var tapSource = epoch is null ? null : db.TapStatus(source.Id);
-        if (tapSource?.Epoch != epoch) tapSource = null;
-        var tapPings = tapSource?.Pings;
-        var now = Now;
+        var source = fromNode is null ? db.Self()! : db.Resolve(fromNode) ?? throw new Exception("Узел для измерения пинга не найден.");
+        var nodes = db.Nodes();
+        if (tap) return TapNodeRows(db, source, nodes.Where(node => !node.Removed));
+        var pings = db.Pings().Where(ping => ping.Source == source.Id).ToDictionary(ping => ping.Target);
         var rows = new List<CliCell[]>();
         foreach (var node in nodes.Where(node => !node.Removed))
         {
             var ping = source.Id == node.Id ? new PingReport(source.Id, node.Id, 0, Now, true, [source.Id])
-                : pings.FirstOrDefault(x => x.Source == source.Id && x.Target == node.Id);
+                : pings.GetValueOrDefault(node.Id);
             var status = node.Updating && node.UpdatingSince > 0 && Now - node.UpdatingSince < 3600_000 ? "update"
                 : ping is not null ? $"{ping.Ms:0.0} ms" + (ping.Direct ? "" :
                     ping.Route is { Length: > 2 } route ? " через " + string.Join(" → ", route.Skip(1).SkipLast(1).Select(x => nodes.FirstOrDefault(n => n.Id == x)?.Name ?? x)) : " через другой узел")
                 : long.TryParse(db.Get("peer_sync_seen:"+node.Id),out var seen)&&Now-seen<30_000?"нет замера":"нет связи";
-            rows.Add([node.Id,node.Name,new(node.Ip,node.BehindNat?"grey":null),new(status,status=="нет связи"?"red":status is "update" or "нет замера"?"yellow":"green"),new(node.BehindNat?"NAT":"—",node.BehindNat?"cyan":"grey"),new(node.RelayEnabled?"да":"резерв",node.RelayEnabled?"green":"yellow")]);
-            if (pool?.Octets.TryGetValue(node.Id, out var octet) == true)
-            {
-                var tapIp = TapControl.Address(tap!.Subnet, octet).ToString();
-                var tapPing = tapPings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
-                var local = node.Id == source.Id && tapSource is { Mac: not null } &&
-                    now - tapSource.Updated is >= 0 and < 30_000;
-                var delay = local ? "0 ms" : tapPing is not null ? $"{tapPing.Ms} ms" : "нет замера";
-                rows.Add(["", "", tapIp, new(delay, local || tapPing is not null ? "green" : "yellow"), new("TAP", "cyan"), ""]);
-            }
+            var address = node.BehindNat ? new CliCell(node.Ip + " [NAT]", "grey") : new CliCell(node.Ip);
+            rows.Add([node.Id, node.Name, address, new(status, status == "нет связи" ? "red" :
+                status is "update" or "нет замера" ? "yellow" : "green"), RelayCell(node)]);
         }
         return rows;
     }
+
+    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<Node> nodes)
+    {
+        var config = db.TapConfig();
+        var pool = config?.Enabled == true ? db.TapPool() : null;
+        var epoch = TapControl.Epoch(config, pool);
+        var statuses = epoch is null ? new Dictionary<string, TapStatus>() :
+            db.TapStatuses().Where(status => status.Epoch == epoch).ToDictionary(status => status.Node);
+        var sourceStatus = statuses.GetValueOrDefault(source.Id);
+        var now = Now;
+        var rows = new List<CliCell[]>();
+        foreach (var node in nodes)
+        {
+            if (pool?.Octets.TryGetValue(node.Id, out var octet) != true)
+            {
+                rows.Add([node.Id, node.Name, "—", "—", "—", RelayCell(node)]);
+                continue;
+            }
+            var ip = TapControl.Address(config!.Subnet, octet).ToString();
+            var status = statuses.GetValueOrDefault(node.Id);
+            var mac = status?.Address == ip && TapControl.Hex(status.Mac, 12) ? status.Mac! : "—";
+            var ping = sourceStatus?.Pings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
+            var rtt = node.Id == source.Id && mac != "—" && now - status!.Updated is >= 0 and < 30_000 ? new CliCell("0 ms", "green")
+                : ping is not null ? new CliCell($"{ping.Ms} ms", "green") : new CliCell("нет замера", "yellow");
+            rows.Add([node.Id, node.Name, mac, ip, rtt, RelayCell(node)]);
+        }
+        return rows;
+    }
+
+    static CliCell RelayCell(Node node) => node.RelayEnabled ? new("да", "green") : new("резерв", "yellow");
 
     static void PrintRoutes(Store db, string? destination)
     {

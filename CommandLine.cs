@@ -56,7 +56,17 @@ static class CommandLine
             var named = (options ?? []).Select(o => new Option<string>(o.Name)
                 { Description = o.Description, Required = o.Required }).ToArray();
             var switches = (flags ?? []).Select(f => new Option<bool>(f)
-                { Description = f switch { "--fingerprint" => "Показать отпечаток сертификата.", "--require-cluster" => "Вернуть ошибку, если узел не состоит в активном кластере.", "--check" => "Только проверить наличие новой версии без установки.", "--interactive" when path=="node list" => "Обновлять таблицу на месте до Ctrl+C.", _ => "Интерактивный режим." } }).ToArray();
+            {
+                Description = f switch
+                {
+                    "--fingerprint" => "Показать отпечаток сертификата.",
+                    "--require-cluster" => "Вернуть ошибку, если узел не состоит в активном кластере.",
+                    "--check" => "Только проверить наличие новой версии без установки.",
+                    "--tap" => "Показать MAC, адреса и RTT сети TAP.",
+                    "--interactive" when path == "node list" => "Обновлять таблицу на месте до Ctrl+C.",
+                    _ => "Интерактивный режим."
+                }
+            }).ToArray();
             foreach (var argument in arguments) command.Arguments.Add(argument);
             foreach (var option in named) command.Options.Add(option);
             foreach (var flag in switches) command.Options.Add(flag);
@@ -96,7 +106,7 @@ static class CommandLine
         Leaf("node status", "Показать состояние узла и подключения.", flags:["--require-cluster"]);
         Leaf("node identity", "Показать уникальный ID текущего узла.", flags:["--fingerprint"], dispatch:"identity");
         Leaf("node name", "Изменить имя текущего узла.", [("name", "Новое имя.")], dispatch:"name", hidden:!clustered);
-        Leaf("node list", "Показать узлы, пинг и транспортные маршруты.", [("from?", "ID или имя узла, от лица которого показать пинг.")], flags:["--interactive"], dispatch:"nodes", hidden:!clustered);
+        Leaf("node list", "Показать узлы, пинг и транспортные маршруты.", [("from?", "ID или имя узла, от лица которого показать пинг.")], flags:["--tap","--interactive"], dispatch:"nodes", hidden:!clustered);
         Leaf("node routes", "Показать основные и резервные маршруты.", [("node?", "ID, имя или IP конечного узла.")], dispatch:"routes", hidden:!clustered);
         Group("node relay", "Участие узла в транзите; выключенный транзит используется только как резерв.");groups["node relay"].Hidden=!clustered;
         Leaf("node relay enable", "Включить обычный транзит (по умолчанию у всех узлов).",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
