@@ -165,7 +165,7 @@ function ProxyPanel() {
     switch (dialog.groupAction) {
       case 'create': return change(groupsApi, 'POST', { name: values.name.trim() }, close);
       case 'addAddresses': return change(groupUrl('/addresses', group), 'POST', { address: values.address }, close);
-      case 'assign': return change(groupUrl('/nodes', group), 'POST', { target: values.target, exit: values.exit }, close);
+      case 'assign': return change(groupUrl('/nodes', group), 'POST', { target: values.target || undefined, exit: values.exit }, close);
       case 'removeAddress': return change(groupUrl('/addresses', group, { address: dialog.address }), 'DELETE', null, close);
       case 'unassign': return change(groupUrl('/nodes', group, { target: dialog.target, exit: dialog.exit }), 'DELETE', null, close);
       case 'removeGroup': return change(groupUrl('', group), 'DELETE', null, close);
@@ -234,7 +234,7 @@ function ProxyPanel() {
                     <PriorityButtons subject={'выхода для ' + rule.destination + ' через ' + exitName}
                       index={rule.priority - 1} count={exitCounts.get(rule.destination)} busy={pending}
                       onMove={direction => rule.group
-                        ? groupPriority(rule.group, node?.id, rule.exit, direction)
+                        ? groupPriority(rule.group, undefined, rule.exit, direction)
                         : change('/api/proxy/rules/priority/' + direction, 'POST', { destination: rule.destination, exit: rule.exit })} />
                     <button type="button" className="remove" disabled={pending} aria-label={`Удалить выход для ${rule.destination} через ${exitName}`}
                       onClick={() => openDialog({ mode: 'remove', rule })}>Удалить</button>

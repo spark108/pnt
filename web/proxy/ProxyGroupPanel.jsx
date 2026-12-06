@@ -102,7 +102,8 @@ const forms = {
 export function ProxyGroupDialog({ dialog, nodes, currentNode, busy, error, onClose, onSave }) {
   const element = useRef(null);
   const titleId = useId();
-  const [target, setTarget] = useState(currentNode ?? '');
+  const [selectedTarget, setSelectedTarget] = useState('');
+  const target = selectedTarget || currentNode;
   const { groupAction: action, group } = dialog;
   const { title, submit, destructive } = forms[action];
   const existingExits = group?.targets.find(assignment => assignment.node === target)?.exits ?? [];
@@ -143,9 +144,11 @@ export function ProxyGroupDialog({ dialog, nodes, currentNode, busy, error, onCl
         {action === 'assign' && (
           <div className="form-fields">
             <label htmlFor="group-target">Узел применения</label>
-            <select id="group-target" name="target" required value={target} onChange={event => setTarget(event.target.value)} disabled={busy}>
-              <option value="">Выберите узел</option>
-              {nodes.map(node => <option key={node.id} value={node.id}>{node.name} · {node.ip || node.id}</option>)}
+            <select id="group-target" name="target" required={!currentNode} value={selectedTarget}
+              onChange={event => setSelectedTarget(event.target.value)} disabled={busy}>
+              <option value="">{currentNode ? 'Текущий узел · ' + nameOf(currentNode) : 'Выберите узел'}</option>
+              {nodes.filter(node => node.id !== currentNode)
+                .map(node => <option key={node.id} value={node.id}>{node.name} · {node.ip || node.id}</option>)}
             </select>
             <label htmlFor="group-exit">Узел выхода</label>
             <select id="group-exit" key={target} name="exit" required disabled={busy || !target || exits.length === 0}>
