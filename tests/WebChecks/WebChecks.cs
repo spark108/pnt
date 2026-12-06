@@ -169,9 +169,11 @@ static class WebChecks
             var endpoint="/api/nodes/bbbbbbbbbbbbbbbb/location";
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=90,longitude=180})).StatusCode==HttpStatusCode.Forbidden,"Location CSRF bypassed");
             const string proxyRules = "/api/proxy/rules";
+            const string proxyPriority = proxyRules + "/priority/";
             const string proxyToggle = "/api/proxy/enabled";
             var rule = new { destination = "*.example.org", exit = "bbbbbbbbbbbbbbbb" };
             Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.Forbidden, "Proxy API bypassed CSRF");
+            Assert((await client.PostAsJsonAsync(proxyPriority + "up", rule)).StatusCode == HttpStatusCode.Forbidden, "Priority API bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
             var proxyPage = await client.GetStringAsync("/proxy");
             Assert(proxyPage.Contains("/assets/proxy.js") && proxyPage.Contains("proxy-root"), "Proxy page missing");
@@ -192,9 +194,24 @@ static class WebChecks
                     is [{ Destination: "*.example.org", Exit: "bbbbbbbbbbbbbbbb", Priority: 1 }], "Proxy rule not saved");
             Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.BadRequest, "Duplicate rule accepted");
             const string backup = "cccccccccccccccc";
-            using (var add = await client.PostAsJsonAsync(proxyRules, new { rule.destination, exit = backup }))
+            var backupRule = new { rule.destination, exit = backup };
+            using (var add = await client.PostAsJsonAsync(proxyRules, backupRule))
                 Assert(add.IsSuccessStatusCode && (await add.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
                     is [{ Priority: 1 }, { Destination: "*.example.org", Exit: backup, Priority: 2 }], "Backup proxy exit not saved");
+            var originalOrder = ProxyControl.Read(db).Rules;
+            foreach (var (direction, selection) in new[] { ("up", rule), ("down", backupRule) })
+            {
+                using var edge = await client.PostAsJsonAsync(proxyPriority + direction, selection);
+                Assert(edge.IsSuccessStatusCode && ProxyControl.Read(db).Rules.SequenceEqual(originalOrder), "Priority changed at the edge");
+            }
+            using (var invalid = await client.PostAsJsonAsync(proxyPriority + "remove", rule))
+                Assert(invalid.StatusCode == HttpStatusCode.BadRequest && ProxyControl.Read(db).Rules.SequenceEqual(originalOrder),
+                    "Unknown priority direction changed the rules");
+            using (var up = await client.PostAsJsonAsync(proxyPriority + "up", backupRule))
+                Assert(up.IsSuccessStatusCode && (await up.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Exit: backup, Priority: 1 }, { Exit: "bbbbbbbbbbbbbbbb", Priority: 2 }], "Web promotion did not swap priorities");
+            using (var down = await client.PostAsJsonAsync(proxyPriority + "down", backupRule))
+                Assert(down.IsSuccessStatusCode && ProxyControl.Read(db).Rules.SequenceEqual(originalOrder), "Web demotion did not restore the order");
             using (var enable = await client.PutAsJsonAsync(proxyToggle, new { enabled = true }))
                 Assert(enable.IsSuccessStatusCode && (await enable.Content.ReadFromJsonAsync<ProxyStatus>()) is
                     { Enabled: true, Active: 0, Error: activationError }, "Activation error missing from proxy status");
