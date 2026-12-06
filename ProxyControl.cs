@@ -26,6 +26,14 @@ static class ProxyControl
     internal const string Open = "proxy-open";
     internal const string StateKey = "proxy_settings";
 
+    internal static string[] NormalizeList(string value)
+    {
+        var entries = value.Split(',', StringSplitOptions.TrimEntries);
+        if (entries.Any(string.IsNullOrEmpty))
+            throw new ArgumentException("В списке назначений есть пустой адрес.");
+        return entries.Select(Normalize).Distinct(StringComparer.Ordinal).ToArray();
+    }
+
     internal static string Normalize(string value)
     {
         if (value.Contains('/'))
@@ -101,8 +109,12 @@ static class ProxyControl
                     Command: action == "priority-up" ? "group-node-up" : "group-node-down"),
             _ => null
         };
-        var destination = groupRequest is null && action is ("add" or "remove" or "priority-up" or "priority-down")
-            ? Normalize(args[1]) : null;
+        var destination = groupRequest is null ? action switch
+        {
+            "add" => string.Join(',', NormalizeList(args[1])),
+            "remove" or "priority-up" or "priority-down" => Normalize(args[1]),
+            _ => null
+        } : null;
         var exit = destination is not null ? args[2] : null;
         var request = groupRequest ?? new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
         using var cancel = new CancellationTokenSource();

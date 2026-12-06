@@ -164,7 +164,7 @@ static class CommandLine
         Group("proxy", "Маршрутизация отдельных ресурсов через узлы PNT.");
         foreach (var action in new[] { "add", "remove" })
             Leaf("proxy " + action, action == "add" ? "Добавить выход после существующих выходов для назначения." : "Удалить выход для назначения.",
-                [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода."),
+                [("destination", action == "add" ? "Домены, маски, IP или подсети CIDR через запятую." : "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода."),
                     ("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
         Group("proxy priority", "Настроить порядок узлов выхода.");
         Leaf("proxy priority up", "Поднять выход на одну позицию для указанного назначения.",

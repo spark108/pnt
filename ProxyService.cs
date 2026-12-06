@@ -193,23 +193,12 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         if (request.Command == "enable") return settings with { Enabled = true };
         if (request.Command is not ("add" or "remove" or "priority-up" or "priority-down") || request.Name is null || request.Via is null)
             throw new ArgumentException("Неверное правило проксирования.");
-        var destination = ProxyControl.Normalize(request.Name);
         var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "add" ? null : request.Via);
         if (exit is null || exit == self) throw new ArgumentException("Выберите другой узел PNT в качестве выхода.");
+        if (request.Command == "add") return AddRules(settings, ProxyControl.NormalizeList(request.Name), exit, ignoreExisting);
+        var destination = ProxyControl.Normalize(request.Name);
         var rules = settings.Rules;
         var index = Array.FindIndex(rules, rule => rule.Destination == destination && rule.Exit == exit);
-        if (request.Command == "add")
-        {
-            if (index >= 0)
-            {
-                if (ignoreExisting) return settings;
-                throw new ArgumentException("Этот узел выхода уже добавлен для указанного назначения.");
-            }
-            var priority = rules.Count(rule => rule.Destination == destination) + 1;
-            var added = rules.Append(new(destination, exit, priority)).OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
-            if (!settings.Enabled) _ = new ProxyPlan(added, ProtectedAddresses());
-            return settings with { Rules = added };
-        }
         if (index < 0) throw new ArgumentException("Такое правило проксирования не найдено.");
         var selected = rules[index];
         if (request.Command == "remove")
@@ -225,6 +214,26 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         updated[adjacent] = selected with { Priority = priorityToSwap };
         updated[index] = rules[adjacent] with { Priority = selected.Priority };
         return settings with { Rules = updated };
+    }
+
+    ProxySettings AddRules(ProxySettings settings, string[] destinations, string exit, bool ignoreExisting)
+    {
+        var existing = settings.Rules.ToLookup(rule => rule.Destination, StringComparer.Ordinal);
+        var added = new List<ProxyRule>();
+        foreach (var destination in destinations)
+        {
+            var exits = existing[destination];
+            if (exits.Any(rule => rule.Exit == exit))
+            {
+                if (ignoreExisting) continue;
+                throw new ArgumentException($"Узел выхода уже добавлен для назначения {destination}.");
+            }
+            added.Add(new(destination, exit, exits.Count() + 1));
+        }
+        if (added.Count == 0) return settings;
+        var rules = settings.Rules.Concat(added).OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
+        if (!settings.Enabled) _ = new ProxyPlan(rules, ProtectedAddresses());
+        return settings with { Rules = rules };
     }
 
     IPAddress[] ProtectedAddresses() => testRuntime?.ProtectedAddresses?.Invoke() ?? ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort);
