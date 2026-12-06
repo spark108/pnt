@@ -56,6 +56,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .rules { list-style: none; padding: 0; margin: 0; }
 .rules li { display: flex; align-items: center; justify-content: space-between; gap: .65rem; border-top: 1px solid var(--line); padding: .7rem 1.2rem; }
 .rule-details { min-width: 0; }
+.rule-actions { display: flex; align-items: center; gap: .35rem; flex-shrink: 0; margin-inline-start: auto; }
+.priority-button { width: 44px; padding: 0; font-size: 1.2rem; }
 .destination { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: .95rem; overflow-wrap: anywhere; }
 .muted, .hint, .exit-hint, .empty { color: var(--muted); font-size: .91rem; }
 .muted { overflow-wrap: anywhere; }
@@ -79,6 +81,8 @@ dialog::backdrop { background: #060b15b8; }
   .status-card, .rules-header, .rules li { padding-inline: .85rem; }
   .rules-header { gap: .5rem; }
   .rules-header button { font-size: .86rem; padding-inline: .55rem; }
+  .rules li { flex-wrap: wrap; }
+  .rule-details { flex: 1 1 9rem; }
   .active-count { display: block; margin-inline-start: 0; }
 }
 

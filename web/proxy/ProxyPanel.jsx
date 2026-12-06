@@ -153,7 +153,10 @@ function ProxyPanel() {
     : <p className="muted" role="status">Загрузка настроек…</p>;
 
   const { status, exits, node } = data;
-  const destinationCount = new Set(status.rules.map(rule => rule.destination)).size;
+  const exitCounts = new Map();
+  for (const { destination } of status.rules) {
+    exitCounts.set(destination, (exitCounts.get(destination) ?? 0) + 1);
+  }
   const stateLabel = status.enabled ? (status.error ? 'Ошибка запуска' : 'Включено') : 'Выключено';
   return (
     <>
@@ -165,7 +168,7 @@ function ProxyPanel() {
             <p className="status-detail" role="status">
               <span className={'dot ' + (status.error ? 'warning' : status.enabled ? 'on' : '')} aria-hidden="true" />
               {pending && !dialog ? 'Применяем настройки…' : stateLabel}
-              {status.enabled && <span className="active-count">· Активно {status.active} из {destinationCount}</span>}
+              {status.enabled && <span className="active-count">· Активно {status.active} из {exitCounts.size}</span>}
             </p>
           </div>
           <button type="button" className="switch" role="switch" aria-label="Проксирование"
@@ -197,8 +200,20 @@ function ProxyPanel() {
                     <strong className="destination">{rule.destination}</strong>
                     <p className="muted" title={rule.exit}>Через {exitName} · Приоритет {rule.priority}</p>
                   </div>
-                  <button className="remove" disabled={pending} aria-label={`Удалить выход для ${rule.destination} через ${exitName}`}
-                    onClick={() => openDialog({ mode: 'remove', rule })}>Удалить</button>
+                  <div className="rule-actions">
+                    {[
+                      { direction: 'up', arrow: '↑', label: 'Поднять приоритет', atEdge: rule.priority === 1 },
+                      { direction: 'down', arrow: '↓', label: 'Опустить приоритет', atEdge: rule.priority === exitCounts.get(rule.destination) },
+                    ].map(({ direction, arrow, label, atEdge }) => (
+                      <button key={direction} type="button" className="secondary priority-button" disabled={pending || atEdge}
+                        title={label} aria-label={`${label} выхода для ${rule.destination} через ${exitName}`}
+                        onClick={() => change(`/api/proxy/rules/priority/${direction}`, 'POST', { destination: rule.destination, exit: rule.exit })}>
+                        <span aria-hidden="true">{arrow}</span>
+                      </button>
+                    ))}
+                    <button type="button" className="remove" disabled={pending} aria-label={`Удалить выход для ${rule.destination} через ${exitName}`}
+                      onClick={() => openDialog({ mode: 'remove', rule })}>Удалить</button>
+                  </div>
                 </li>
               );
             })}
