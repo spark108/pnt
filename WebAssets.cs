@@ -6,6 +6,21 @@ namespace Pnt;
 
 static class WebAssets
 {
+    internal static readonly Lazy<IResult> ProxyPage = Embedded("proxy/index.html", "text/html; charset=utf-8");
+    internal static readonly Lazy<IResult> ProxyStyle = Embedded("proxy/proxy.css", "text/css; charset=utf-8");
+    internal static readonly Lazy<IResult> ProxyScript = Embedded("proxy/proxy.js", "text/javascript; charset=utf-8");
+
+    static Lazy<IResult> Embedded(string path, string contentType) => new(() =>
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var suffix = ".web." + path.Replace('/', '.');
+        var resource = assembly.GetManifestResourceNames().Single(name => name.EndsWith(suffix, StringComparison.Ordinal));
+        using var input = assembly.GetManifestResourceStream(resource)!;
+        using var output = new MemoryStream();
+        input.CopyTo(output);
+        return Results.Bytes(output.ToArray(), contentType);
+    });
+
     static readonly Lazy<byte[]> geography=new(()=>
     {
         var assembly=Assembly.GetExecutingAssembly();

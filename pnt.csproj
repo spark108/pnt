@@ -16,6 +16,7 @@
     <EmbeddedResource Include="web/index.html" />
     <EmbeddedResource Include="web/cesium.zip" />
     <EmbeddedResource Include="web/geography.json" />
+    <EmbeddedResource Include="web/proxy/index.html;web/proxy/proxy.css;web/proxy/proxy.js" />
     <EmbeddedResource Include="deploy/access.ps1" />
     <EmbeddedResource Include="deploy/vpn_adapter.py" />
     <EmbeddedResource Include="deploy/vpn_server.py" />

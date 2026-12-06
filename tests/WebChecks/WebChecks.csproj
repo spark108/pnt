@@ -5,6 +5,7 @@
     <EmbeddedResource Include="../../web/index.html" Link="web/index.html" />
     <EmbeddedResource Include="../../web/cesium.zip" Link="web/cesium.zip" />
     <EmbeddedResource Include="../../web/geography.json" Link="web/geography.json" />
+    <EmbeddedResource Include="../../web/proxy/index.html;../../web/proxy/proxy.css;../../web/proxy/proxy.js" Link="web/proxy/%(Filename)%(Extension)" />
     <FrameworkReference Include="Microsoft.AspNetCore.App"/>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14"/>
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13"/>

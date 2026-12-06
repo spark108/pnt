@@ -86,6 +86,9 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         using var reader = new StreamReader(stream);
         var html = reader.ReadToEnd();
         server.MapGet("/", () => Results.Content(html, "text/html; charset=utf-8"));
+        server.MapGet("/proxy", () => WebAssets.ProxyPage.Value);
+        server.MapGet("/assets/proxy.css", () => WebAssets.ProxyStyle.Value);
+        server.MapGet("/assets/proxy.js", () => WebAssets.ProxyScript.Value);
         server.MapGet("/api/proxy", async (HttpContext context) =>
         {
             var status = await proxy.Command(new Message(ProxyControl.Local, Command: "status"), context.RequestAborted);
