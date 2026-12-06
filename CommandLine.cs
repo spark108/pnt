@@ -23,6 +23,7 @@ static class CommandLine
             var child = current.Subcommands.FirstOrDefault(c => c.Name == token);
             if(child is null&&current.Name=="node"&&!targetSeen&&(token=="*"||token.Length==16&&token.All(Uri.IsHexDigit))){targetSeen=true;continue;}
             if (child is null && current.Name == "server" && !targetSeen && !token.StartsWith('-')) { targetSeen = true; continue; }
+            if (child is null && current.Name == "group" && !targetSeen && !token.StartsWith('-')) { targetSeen = true; continue; }
             if (child is null) { groupsOnly = false; break; }
             current = child;
         }
@@ -34,6 +35,8 @@ static class CommandLine
     {
         var nodeTarget=new Argument<string>("id"){Arity=ArgumentArity.ZeroOrOne,Description="ID узла или * для команды reboot; указывается перед reboot."};
         var root = new RootCommand("PNT — управление децентрализованной сетью серверов. Селекторы: * — все, запятая — список, -id — исключение. Требуется подтверждение Y/N.");
+        var proxyGroupName = new Argument<string>("group_name")
+            { Arity = ArgumentArity.ZeroOrOne, Description = "Имя группы проксирования." };
         var groups = new Dictionary<string, Command> { [""] = root };
         void Group(string path, string description)
         {
@@ -80,9 +83,20 @@ static class CommandLine
             {
                 if(result.GetValue(nodeTarget) is not null)result.AddError("Эта команда используется без ID перед подкомандой.");
             });
+            var scopedProxyGroup = path.StartsWith("proxy group address ", StringComparison.Ordinal) ||
+                path.StartsWith("proxy group node ", StringComparison.Ordinal);
+            if (scopedProxyGroup) command.Validators.Add(result =>
+            {
+                if (result.GetValue(proxyGroupName) is null) result.AddError("Укажите имя группы перед подкомандой.");
+            });
+            if (path is "proxy group create" or "proxy group remove") command.Validators.Add(result =>
+            {
+                if (result.GetValue(proxyGroupName) is not null) result.AddError("Укажите имя группы после команды.");
+            });
             command.SetAction(async (result, cancellation) =>
             {
                 var values = (dispatch ?? path).Split(' ').ToList();
+                if (scopedProxyGroup) values.Insert(2, result.GetValue(proxyGroupName)!);
                 foreach (var argument in arguments)
                     if (result.GetValue(argument) is { } value) values.Add(value);
                 foreach (var option in named)
@@ -154,15 +168,34 @@ static class CommandLine
                     ("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
         Group("proxy priority", "Настроить порядок узлов выхода.");
         Leaf("proxy priority up", "Поднять выход на одну позицию для указанного назначения.",
-            [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-up");
+            [("destination", "Домен, маска *.example.com, IP, подсеть CIDR или «Group: имя»."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-up");
         Leaf("proxy priority down", "Опустить выход на одну позицию для указанного назначения.",
-            [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-down");
+            [("destination", "Домен, маска *.example.com, IP, подсеть CIDR или «Group: имя»."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-down");
         Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")],
             options: [("--out", "Показать правила только для указанного узла выхода.", false)]);
         Leaf("proxy enable", "Включить проксирование на текущем узле.");
         Leaf("proxy disable", "Выключить проксирование, сохранив правила.");
         Leaf("proxy status", "Показать состояние проксирования на текущем узле.");
         Leaf("proxy trace", "Показать события проксирования в реальном времени.");
+        Group("proxy group", "Общие для кластера группы проксирования.");
+        groups["proxy group"].Arguments.Add(proxyGroupName);
+        Leaf("proxy group create", "Создать группу.", [("name", "Имя группы.")]);
+        Leaf("proxy group remove", "Удалить группу со всех узлов.", [("name", "Имя группы.")]);
+        Group("proxy group address", "Адреса группы.");
+        Group("proxy group node", "Назначения группы на узлах.");
+        Group("proxy group node priority", "Порядок выходов группы на узле.");
+        foreach (var action in new[] { "add", "remove" })
+        {
+            Leaf("proxy group address " + action, action == "add" ? "Добавить адрес в группу." : "Удалить адрес из группы.",
+                [("destination", "Домен, маска *.example.com, IP или подсеть CIDR.")]);
+            Leaf("proxy group node " + action, action == "add" ? "Назначить группу с указанным выходом." : "Удалить выход группы с узла.",
+                [("exit_node_id", "Узел выхода."), ("target_node_id?", "Узел применения группы. По умолчанию текущий.")]);
+        }
+        Leaf("proxy group address list", "Показать адреса группы.");
+        Leaf("proxy group node list", "Показать узлы применения, выходы и приоритеты группы.");
+        foreach (var direction in new[] { "up", "down" })
+            Leaf("proxy group node priority " + direction, direction == "up" ? "Поднять выход группы на одну позицию." : "Опустить выход группы на одну позицию.",
+                [("exit_node_id", "Узел выхода."), ("target_node_id?", "Узел применения группы. По умолчанию текущий.")]);
         Leaf("tap status", "Показать состояние TAP.", [("id?", "ID узла.")]);
         Leaf("tap restart", "Перезапустить TAP на текущем узле.");
         Leaf("tap enable", "Включить TAP или сменить его подсеть без смены номеров узлов.", options: [("--subnet", "IPv4-подсеть /24. По умолчанию последняя сохранённая или 37.0.0.0/24.", false)]);

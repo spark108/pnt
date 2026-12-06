@@ -39,6 +39,21 @@ sealed class ProxyPlan
     internal const string LocalV6 = "fd86:706e:7470::1";
     static readonly IPNetwork DomainV4 = IPNetwork.Parse("198.18.0.0/15");
     static readonly IPNetwork DomainV6 = IPNetwork.Parse("fd86:706e:7470::/48");
+    static readonly IPNetwork[] ReservedV4 = [DomainV4, IPNetwork.Parse("127.0.0.0/8"), IPNetwork.Parse("224.0.0.0/4")];
+    static readonly IPNetwork[] ReservedV6 = [DomainV6, IPNetwork.Parse("fe80::/10"), IPNetwork.Parse("ff00::/8")];
+
+    static bool Conflicts(IPNetwork network, IEnumerable<IPAddress> addresses)
+    {
+        var reserved = network.BaseAddress.AddressFamily == AddressFamily.InterNetwork ? ReservedV4 : ReservedV6;
+        return addresses.Any(network.Contains) ||
+            reserved.Any(prefix => prefix.Contains(network.BaseAddress) || network.Contains(prefix.BaseAddress));
+    }
+
+    internal static bool AllowsGroupDestination(string destination, IPAddress[] addresses, bool ipv6) =>
+        ProxyControl.Network(destination) is { } network
+            ? (ipv6 || network.BaseAddress.AddressFamily == AddressFamily.InterNetwork) && !Conflicts(network, addresses)
+            : !destination.StartsWith("*.", StringComparison.Ordinal) ||
+                !addresses.Any(address => DomainV4.Contains(address) || ipv6 && DomainV6.Contains(address));
 
     internal ProxyPlan(IEnumerable<ProxyRule> rules, IEnumerable<IPAddress> protectedAddresses, bool ipv6 = true,
         DomainAddresses? domains = null)
@@ -58,11 +73,7 @@ sealed class ProxyPlan
             {
                 if (!ipv6 && network.BaseAddress.AddressFamily == AddressFamily.InterNetworkV6)
                     throw new IOException("IPv6 недоступен на узле применения правила.");
-                var reserved = network.BaseAddress.AddressFamily == AddressFamily.InterNetwork
-                    ? new[] { DomainV4, IPNetwork.Parse("127.0.0.0/8"), IPNetwork.Parse("224.0.0.0/4") }
-                    : new[] { DomainV6, IPNetwork.Parse("fe80::/10"), IPNetwork.Parse("ff00::/8") };
-                if (this.protectedAddresses.Any(network.Contains) ||
-                    reserved.Any(prefix => prefix.Contains(network.BaseAddress) || network.Contains(prefix.BaseAddress)))
+                if (Conflicts(network, this.protectedAddresses))
                     throw new ArgumentException($"Маршрут {network} пересекается с локальным, служебным или зарезервированным адресом.");
                 prefixes.Add((network, rule));
                 continue;

@@ -19,6 +19,9 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     readonly RouteTransport routing = new(db, certificate);
     internal TapService? Tap { get; set; }
     readonly SemaphoreSlim mutations = new(1, 1);
+    readonly Channel<bool> groupRefresh = Channel.CreateBounded<bool>(1);
+    internal Action? GroupChanged { get; set; }
+    internal void RefreshGroups() => groupRefresh.Writer.TryWrite(true);
     readonly ProxyPlan.DomainAddresses domainAddresses = new();
     readonly SemaphoreSlim sessions = new(256, 256);
     readonly ConcurrentDictionary<Channel<ProxyEvent>, byte> traces = new();
@@ -32,14 +35,18 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     {
         try
         {
-            using var timer = new PeriodicTimer(testRuntime?.RetryInterval ?? TimeSpan.FromSeconds(15));
+            var interval = testRuntime?.RetryInterval ?? TimeSpan.FromSeconds(15);
             do
             {
                 await mutations.WaitAsync(token);
-                try { await Apply(ProxyControl.Read(db), token); }
+                try { await Apply(Effective(ProxyControl.Read(db), db.ProxyGroupSnapshot()), token); }
                 catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
                 finally { mutations.Release(); }
-            } while (await timer.WaitForNextTickAsync(token));
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
+                wait.CancelAfter(interval);
+                try { await groupRefresh.Reader.ReadAsync(wait.Token); }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+            } while (!token.IsCancellationRequested);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
@@ -68,7 +75,8 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         Message response;
         try
         {
-            var status = await Command(request, token);
+            object status = request.Command?.StartsWith("group-", StringComparison.Ordinal) == true
+                ? await GroupCommand(request, token) : await Command(request, token);
             response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
         }
         catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
@@ -90,14 +98,90 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 if (next.Enabled) _ = Plan(next);
                 db.Set(ProxyControl.StateKey, JsonSerializer.Serialize(next, App.Json));
             }
+            var groups = db.ProxyGroupSnapshot();
+            var effective = Effective(next, groups);
             if (request.Command is "enable" or "disable" or "add" or "remove" || next != settings)
             {
-                try { await Apply(next, token); }
+                try { await Apply(effective, token); }
                 catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
             }
-            return new ProxyStatus(next.Enabled, runtime is { Running: true } activeRuntime ? activeRuntime.Plan.DestinationCount : 0, next.Rules, failure);
+            return new ProxyStatus(next.Enabled, runtime is { Running: true } activeRuntime ? activeRuntime.Plan.DestinationCount : 0,
+                [.. next.Rules, .. ProxyGroups.Rows(groups, self)], failure,
+                effective.Rules.Select(rule => rule.Destination).Distinct().Count());
         }
         finally { mutations.Release(); }
+    }
+
+    internal async Task<ProxyGroup> GroupCommand(Message request, CancellationToken token)
+    {
+        var action = request.Command;
+        if (action is not ("group-create" or "group-remove" or "group-address-add" or "group-address-remove" or "group-address-list" or
+            "group-node-add" or "group-node-remove" or "group-node-list" or "group-node-up" or "group-node-down") || request.Name is null)
+            throw new ArgumentException("Неизвестная команда группы прокси.");
+        var name = ProxyGroups.Name(request.Name);
+        await mutations.WaitAsync(token);
+        try
+        {
+            if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
+                throw new IOException("Узел не состоит в активном кластере.");
+            if (action is "group-address-list" or "group-node-list")
+                return ProxyGroups.Change(ProxyGroups.Find(db.ProxyGroupSnapshot(), name), name, action, self, null, self, null);
+
+            var target = self;
+            string? exit = null;
+            string? address = null;
+            if (action.StartsWith("group-node-", StringComparison.Ordinal))
+            {
+                target = ResolveGroupNode(request.Target ?? self, action != "group-node-add");
+                exit = ResolveGroupNode(request.Via, action != "group-node-add");
+                if (target == exit) throw new ArgumentException("Выберите другой узел PNT в качестве выхода.");
+            }
+            if (action is "group-address-add" or "group-address-remove")
+            {
+                var input = request.Host ?? throw new ArgumentException("Укажите адрес.");
+                address = ProxyControl.Normalize(input);
+                if (action == "group-address-add" && !ProxyPlan.AllowsGroupDestination(address, [], true))
+                    throw new ArgumentException("Адрес пересекается со служебной или зарезервированной подсетью.");
+            }
+            ProxyGroup? result = null;
+            if (db.ChangeProxyGroups(groups =>
+            {
+                var old = ProxyGroups.Find(groups, name);
+                result = ProxyGroups.Change(old, name, action, self, address, target, exit);
+                return result == old ? null : [.. groups.Where(group => group != old), result];
+            }))
+            {
+                RefreshGroups();
+                GroupChanged?.Invoke();
+            }
+            return result!;
+        }
+        finally { mutations.Release(); }
+    }
+
+    string ResolveGroupNode(string? value, bool allowRemoved)
+    {
+        if (value is not null && db.Resolve(value) is { } node) return node.Id;
+        if (allowRemoved && ProxyGroups.NodeId(value)) return value!;
+        throw new ArgumentException("Узел PNT не найден.");
+    }
+
+    ProxySettings Effective(ProxySettings local, ProxyGroup[] groups)
+    {
+        var assigned = groups.Where(group => !group.Removed && group.Targets.Any(target => target.Node == self && target.Exits.Length > 0))
+            .OrderBy(group => group.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (assigned.Length == 0) return local;
+        var destinations = local.Rules.Select(rule => rule.Destination).ToHashSet(StringComparer.Ordinal);
+        var rules = local.Rules.ToList();
+        var protectedAddresses = ProtectedAddresses();
+        foreach (var group in assigned)
+        {
+            var exits = group.Targets.Single(target => target.Node == self).Exits;
+            foreach (var entry in group.Addresses.Where(entry => !entry.Removed).OrderBy(entry => entry.Destination, StringComparer.Ordinal))
+                if (ProxyPlan.AllowsGroupDestination(entry.Destination, protectedAddresses, Socket.OSSupportsIPv6) && destinations.Add(entry.Destination))
+                    rules.AddRange(exits.Select((exit, index) => new ProxyRule(entry.Destination, exit, index + 1)));
+        }
+        return local with { Rules = [.. rules] };
     }
 
     ProxySettings Change(ProxySettings settings, Message request, bool ignoreExisting)

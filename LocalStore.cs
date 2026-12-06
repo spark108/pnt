@@ -95,6 +95,7 @@ sealed partial class Store
             case nameof(Set): Set(Arg<string>(0), Arg<string>(1)); break;
             case nameof(ReplaceRoutes): return ReplaceRoutes(Arg<string>(0), Arg<string?>(1), Arg<List<CachedRoute>>(2));
             case nameof(ReplaceCesium): return ReplaceCesium(Arg<string?>(0), Arg<CesiumConfig>(1));
+            case nameof(MergeProxyGroups): return MergeProxyGroups(Arg<ProxyGroup[]>(0));
             case nameof(PutLink): PutLink(Arg<PingReport>(0)); break;
             case nameof(Links): return Links();
             case nameof(PutTraffic): PutTraffic(Arg<LinkTrafficReport>(0)); break;

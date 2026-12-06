@@ -18,6 +18,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     readonly CancellationTokenSource stop = new();
     readonly Dictionary<string, Task> checks = new();
     readonly Dictionary<string, Task> synchronizations = new();
+    readonly SemaphoreSlim groupSync = new(0, 1);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> notificationSync = new();
     readonly Dictionary<string, (Task Work, long Due)> routeScans = new();
     Task topologyWork = Task.CompletedTask;
@@ -52,6 +53,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         if (udp is null && QuicTransport.Enabled) Console.Error.WriteLine("pnt: UDP transport inactive; check QUIC support and libmsquic on Linux.");
         using var term = OperatingSystem.IsLinux() ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, x => { x.Cancel = true; stop.Cancel(); }) : null;
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
+        proxy.GroupChanged = WakeGroupSync;
         _ = Task.Run(Maintain);
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
@@ -303,10 +305,10 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         }
         if (!db.Consume(invite)) { await Peer.Send(peer.Stream, new Message("error", Error: "Приглашение уже использовано.")); return; }
         db.Put(new Node(m.Id, m.Name, m.Ip, m.Cert, App.Now,Platform:m.Platform=="windows"?"windows":"linux"));
-        await Peer.Send(peer.Stream, new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Update: db.Update(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool()));
+        await Peer.Send(peer.Stream, new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Update: db.Update(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),ProxyGroups:db.ProxyGroupSnapshot()));
     }
 
-    Message Sync() => new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses());
+    Message Sync() => new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot());
 
     async Task Merge(Message m)
     {
@@ -314,8 +316,18 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         if (m.Update is not null) db.PutUpdate(m.Update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);
+        if (db.MergeProxyGroups(m.ProxyGroups))
+        {
+            proxy.RefreshGroups();
+            WakeGroupSync();
+        }
         if (m.Ftp is not null) db.PutFtp(m.Ftp);
         if (m.Cesium is not null) db.PutCesium(m.Cesium);
+    }
+
+    void WakeGroupSync()
+    {
+        try { groupSync.Release(); } catch (SemaphoreFullException) { }
     }
 
     async Task Maintain()
@@ -351,7 +363,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 }
             }
             catch (Exception e) { Console.Error.WriteLine("pnt: maintenance: " + e.Message); }
-            await Task.Delay(5000, stop.Token);
+            await groupSync.WaitAsync(TimeSpan.FromSeconds(5), stop.Token);
         }
     }
     async Task Bootstrap()

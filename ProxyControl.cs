@@ -7,9 +7,9 @@ using System.Text.Json;
 
 namespace Pnt;
 
-record ProxyRule(string Destination, string Exit, int Priority = 1);
+record ProxyRule(string Destination, string Exit, int Priority = 1, string? Group = null);
 record ProxySettings(bool Enabled, ProxyRule[] Rules);
-record ProxyStatus(bool Enabled, int Active, ProxyRule[] Rules, string? Error);
+record ProxyStatus(bool Enabled, int Active, ProxyRule[] Rules, string? Error, int? Destinations = null);
 record ProxyProof(byte[] Certificate, byte[] Signature);
 record ProxyEvent(DateTimeOffset Time, string Id, string State, string Protocol, string Destination, int Port,
     string Exit, long Sent = 0, long Received = 0, string? Error = null)
@@ -92,10 +92,19 @@ static class ProxyControl
         }
         var target = action is "add" or "remove" && args.Length == 4 ? args[3] :
             action == "list" && args.Length == 2 ? args[1] : self;
-        var destination = action is "add" or "remove" or "priority-up" or "priority-down" ? Normalize(args[1]) : null;
-        var exit = destination is not null ? args[2] : null;
         var recipient = target == self ? self : db.Resolve(target)?.Id ?? throw new ArgumentException("Узел применения правила не найден.");
-        var request = new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
+        var groupRequest = action switch
+        {
+            "group" => GroupRequest(args, self),
+            "priority-up" or "priority-down" when args[1].StartsWith("Group: ", StringComparison.OrdinalIgnoreCase) =>
+                new Message(Local, self, Name: args[1][7..], Via: args[2], Target: self,
+                    Command: action == "priority-up" ? "group-node-up" : "group-node-down"),
+            _ => null
+        };
+        var destination = groupRequest is null && action is ("add" or "remove" or "priority-up" or "priority-down")
+            ? Normalize(args[1]) : null;
+        var exit = destination is not null ? args[2] : null;
+        var request = groupRequest ?? new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
         Console.CancelKeyPress += handler;
@@ -114,6 +123,12 @@ static class ProxyControl
             if (reply.Type != "proxy-result" || reply.RequestId != request.RequestId)
                 throw new IOException($"Узел PNT {recipient} вернул неожиданный ответ на команду прокси.");
 
+            if (groupRequest is not null)
+            {
+                var group = reply.StoreData?.Deserialize<ProxyGroup>(App.Json) ?? throw new IOException("Нет данных группы прокси.");
+                ShowGroup(db, groupRequest.Command!, group);
+                return;
+            }
             if (action == "trace")
             {
                 Console.WriteLine("Трассировка прокси запущена. Ctrl+C завершает просмотр.");
@@ -138,6 +153,41 @@ static class ProxyControl
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (OperationCanceledException) { throw new IOException($"Истекло время ожидания ответа прокси от узла {recipient}."); }
         finally { Console.CancelKeyPress -= handler; }
+    }
+
+    static Message GroupRequest(string[] args, string self) => args switch
+    {
+        ["group", ("create" or "remove") and var action, var name] =>
+            new(Local, self, Name: name, Command: "group-" + action),
+        ["group", var name, "address", ("add" or "remove") and var action, var address] =>
+            new(Local, self, Name: name, Host: address, Command: "group-address-" + action),
+        ["group", var name, ("address" or "node") and var scope, "list"] =>
+            new(Local, self, Name: name, Command: "group-" + scope + "-list"),
+        ["group", var name, "node", ("add" or "remove") and var action, var exit, .. var target] =>
+            new(Local, self, Name: name, Via: exit, Target: target.FirstOrDefault() ?? self, Command: "group-node-" + action),
+        ["group", var name, "node", "priority", ("up" or "down") and var direction, var exit, .. var target] =>
+            new(Local, self, Name: name, Via: exit, Target: target.FirstOrDefault() ?? self, Command: "group-node-" + direction),
+        _ => throw new ArgumentException("Неверная команда группы прокси.")
+    };
+
+    static void ShowGroup(Store db, string action, ProxyGroup group)
+    {
+        if (action == "group-address-list")
+            CliOutput.Table(["Назначение"], group.Addresses.Where(entry => !entry.Removed).OrderBy(entry => entry.Destination, StringComparer.Ordinal)
+                .Select(entry => new CliCell[] { entry.Destination }));
+        else if (action == "group-node-list")
+        {
+            var nodes = db.Nodes().ToDictionary(node => node.Id, node => node.Name);
+            CliOutput.Table(["Узел применения", "Имя", "Узел выхода", "Приоритет"], group.Targets.OrderBy(target => target.Node, StringComparer.Ordinal)
+                .SelectMany(target => target.Exits.Select((exit, index) => new CliCell[]
+                    { target.Node, nodes.GetValueOrDefault(target.Node) ?? "", exit, (index + 1).ToString(CultureInfo.InvariantCulture) })));
+        }
+        else Console.WriteLine(action switch
+        {
+            "group-create" => $"Группа «{group.Name}» создана.",
+            "group-remove" => $"Группа «{group.Name}» удалена.",
+            _ => $"Настройки группы «{group.Name}» сохранены."
+        });
     }
 
     static byte[] SignedFields(Message request) => JsonSerializer.SerializeToUtf8Bytes(
