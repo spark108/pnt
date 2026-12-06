@@ -38,9 +38,8 @@ static class ProxyChecks
             Check(plan.Match(IPAddress.Parse("10.20.30.40"))?.Rule.Exit == "specific", "Longest prefix selection");
             Check(plan.Match(IPAddress.Parse("2001:db8::1"))?.Rule.Exit == "ipv6", "IPv6 matching");
             Check(plan.Match(IPAddress.Parse("10.21.30.40")) is null, "Unmatched address");
-            Check(plan.TryResolve("www.spark108.ru", assignAddress: true, out var resolved) &&
-                resolved.Length == 2 && resolved.All(address => plan.Match(address)?.Host == "www.spark108.ru"),
-                "Domain mapping for both address families");
+            await CheckExactDns(plan);
+            await CheckLegacyHostsCleanup(directory.FullName);
             try
             {
                 _ = new ProxyPlan(rules, [IPAddress.Parse("10.20.30.40")]);
@@ -59,9 +58,13 @@ static class ProxyChecks
                 Check(code == 0, "CLI parsing for " + action);
             }
             CheckReleaseKits(directory.FullName);
-            if (OperatingSystem.IsWindows()) await CheckWindowsAdapterCleanup();
+            if (OperatingSystem.IsWindows())
+            {
+                await CheckWindowsAdapterCleanup();
+                await CheckWindowsHostsSharing(directory.FullName);
+            }
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, wildcard DNS over UDP/TCP, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP/UDP and cluster cache");
+            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, exact and wildcard DNS, CIDR precedence, legacy hosts migration, signed remote rules, trace, routed TCP/UDP and cluster cache");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -206,6 +209,70 @@ static class ProxyChecks
         var sum = Sum(bytes) + seed;
         while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
         return (ushort)~sum;
+    }
+
+    static async Task CheckExactDns(ProxyPlan plan)
+    {
+        const string name = "www.spark108.ru";
+        Check(plan.DnsRules.SequenceEqual([name]) &&
+            ProxyDnsPolicy.Namespaces(plan, windows: true).SequenceEqual([name]) &&
+            ProxyDnsPolicy.Namespaces(plan, windows: false).SequenceEqual(["~" + name]),
+            "An exact-only plan must enable DNS and register the hostname on both platforms");
+        using var upstream = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var dns = new ProxyDns(plan, new IPEndPoint(IPAddress.Loopback, 0),
+            [(IPEndPoint)upstream.Client.LocalEndPoint!], new HashSet<IPAddress> { IPAddress.Loopback });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        using var client = new UdpClient(AddressFamily.InterNetwork);
+        client.Connect(dns.Endpoint);
+        foreach (var (type, length) in new[] { ((ushort)1, 4), ((ushort)28, 16) })
+        {
+            await client.SendAsync(DnsQuery(name, type).AsMemory(), token);
+            var answer = (await client.ReceiveAsync(token)).Buffer;
+            Check(answer[7] == 1, "Exact domain DNS returned no address");
+            var address = new IPAddress(answer.AsSpan(answer.Length - length));
+            Check(plan.Match(address) is { Host: name, Rule.Exit: "web" } &&
+                plan.Routes.Contains(new IPNetwork(address, length * 8)), "Exact DNS answer lost the rule or route");
+        }
+        var subdomain = DnsQuery("sub." + name, 1);
+        await client.SendAsync(subdomain.AsMemory(), token);
+        var upstreamQuery = await upstream.ReceiveAsync(token);
+        Check(upstreamQuery.Buffer.SequenceEqual(subdomain), "An exact rule captured a subdomain");
+        upstreamQuery.Buffer[2] |= 0x80;
+        await upstream.SendAsync(upstreamQuery.Buffer, upstreamQuery.RemoteEndPoint, token);
+        Check((await client.ReceiveAsync(token)).Buffer.SequenceEqual(upstreamQuery.Buffer), "PNT changed the upstream reply");
+    }
+
+    static async Task CheckLegacyHostsCleanup(string directory)
+    {
+        var path = Path.Combine(directory, "legacy.hosts");
+        const string firstLine = "127.0.0.1 localhost\r\n";
+        const string manualEntry = "192.0.2.18 api.example.net # manual\r\n";
+        const string legacy = "# BEGIN PNT PROXY\r\n198.19.38.147 api.example.net\r\n# END PNT PROXY\r\n";
+        await File.WriteAllTextAsync(path, firstLine + legacy + manualEntry);
+        await ProxyLegacyHosts.Remove(path, CancellationToken.None);
+        Check(await File.ReadAllTextAsync(path) == firstLine + manualEntry, "Migration removed a user-managed hosts entry");
+        File.SetLastWriteTimeUtc(path, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var lastWrite = File.GetLastWriteTimeUtc(path);
+        await ProxyLegacyHosts.Remove(path, CancellationToken.None);
+        Check(File.GetLastWriteTimeUtc(path) == lastWrite, "Migration rewrote a hosts file without PNT entries");
+    }
+
+    static async Task CheckWindowsHostsSharing(string directory)
+    {
+        var path = Path.Combine(directory, "locked.hosts");
+        const string original = "127.0.0.1 localhost\r\n";
+        const string legacy = "# BEGIN PNT PROXY\r\n198.19.38.147 api.example.net\r\n# END PNT PROXY\r\n";
+        await File.WriteAllTextAsync(path, original + legacy);
+        Task update;
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            update = ProxyLegacyHosts.Remove(path, CancellationToken.None);
+            Check(!update.IsCompleted, "A sharing violation ended hosts replacement without retrying");
+            Check(await File.ReadAllTextAsync(path) == original + legacy, "A failed replacement modified hosts");
+        }
+        await update;
+        Check(await File.ReadAllTextAsync(path) == original, "Hosts cleanup did not restore the original file");
     }
 
     static async Task CheckWindowsAdapterCleanup()
@@ -517,7 +584,8 @@ static class ProxyChecks
     {
         const string failure = "Test timeout preparing TAP capture";
         var hosts = Path.Combine(root, "proxy-check.hosts");
-        File.WriteAllText(hosts, "127.0.0.1 localhost\n");
+        const string manualHosts = "127.0.0.1 localhost\n";
+        File.WriteAllText(hosts, manualHosts + "# BEGIN PNT PROXY\n198.19.38.147 example.net\n# END PNT PROXY\n");
         var attempts = 0;
         var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var runtime = new ProxyService.Runtime((_, _) =>
@@ -544,6 +612,7 @@ static class ProxyChecks
 
             var status = await StatusAfter("status");
             Check(status is { Enabled: true, Active: 0, Error: failure }, "Startup timeout missing from proxy status");
+            Check(await File.ReadAllTextAsync(hosts, token) == manualHosts, "Starting the DNS-only proxy did not remove legacy hosts entries");
             var before = Volatile.Read(ref attempts);
             var result = await StatusAfter("enable");
             Check(result.Error == failure && Volatile.Read(ref attempts) > before, "Enable must retry when the rule is already enabled");
