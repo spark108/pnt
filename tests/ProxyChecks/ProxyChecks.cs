@@ -656,8 +656,13 @@ static class ProxyChecks
         await app.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)incoming.LocalEndpoint).Port, token);
         using var appStream = app.GetStream();
         using var accepted = await incoming.AcceptTcpClientAsync(token);
-        var rule = new ProxyRule("localhost", exit);
-        using var peer = await source.Connect(rule, rule.Destination, ((IPEndPoint)resource.LocalEndpoint).Port, "tcp", token);
+        var offline = new ProxyRule("localhost", "aaaaaaaaaaaaaaaa");
+        var rule = new ProxyRule(offline.Destination, exit, 2);
+        var failed = new List<ProxyRule>();
+        var (connected, selected) = await source.Connect([offline, rule], rule.Destination,
+            ((IPEndPoint)resource.LocalEndpoint).Port, "tcp", token, (candidate, _) => failed.Add(candidate));
+        using var peer = connected;
+        Check(selected == rule && failed.SequenceEqual([offline]), "TCP did not fall back after the preferred exit failed");
         using var server = await resource.AcceptTcpClientAsync(token);
         using var serverStream = server.GetStream();
         var counters = new ProxyTransfer.Counters();
@@ -679,8 +684,12 @@ static class ProxyChecks
     {
         var address = Socket.OSSupportsIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
         using var resource = new UdpClient(new IPEndPoint(address, 0));
-        var rule = new ProxyRule(address.ToString(), exit);
-        using var peer = await source.Connect(rule, rule.Destination, ((IPEndPoint)resource.Client.LocalEndPoint!).Port, "udp", token);
+        var offline = new ProxyRule(address.ToString(), "aaaaaaaaaaaaaaaa");
+        var rule = new ProxyRule(offline.Destination, exit, 2);
+        var (connected, selected) = await source.Connect([offline, rule], rule.Destination,
+            ((IPEndPoint)resource.Client.LocalEndPoint!).Port, "udp", token);
+        using var peer = connected;
+        Check(selected == rule, "UDP did not fall back to the available exit");
         byte[] content = [3, 0, 254, 15];
         using var proxySocket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         using var app = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));

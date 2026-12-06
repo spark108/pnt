@@ -200,7 +200,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         flow.Event with { Time = DateTimeOffset.UtcNow, State = state,
             Sent = Interlocked.Read(ref flow.Counters.Sent), Received = Interlocked.Read(ref flow.Counters.Received) };
 
-    void Log(ProxyEvent entry)
+    internal void Log(ProxyEvent entry)
     {
         Console.Error.WriteLine("pnt: proxy: " + entry);
         foreach (var channel in traces.Keys) channel.Writer.TryWrite(entry);
@@ -246,11 +246,33 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         }
     }
 
-    internal async Task<Peer> Connect(ProxyRule rule, string host, int port, string protocol, CancellationToken token)
+    internal async Task<(Peer Peer, ProxyRule Rule)> Connect(ProxyRule[] exits, string host, int port, string protocol,
+        CancellationToken token, Action<ProxyRule, string>? failed = null)
+    {
+        for (var i = 0; i < exits.Length; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var rule = exits[i];
+            var hasBackup = i + 1 < exits.Length;
+            try { return (await ConnectExit(rule, host, port, protocol, hasBackup, token), rule); }
+            catch (Exception e) when (!token.IsCancellationRequested && e is IOException or SocketException or OperationCanceledException or TimeoutException)
+            {
+                var error = e is OperationCanceledException or TimeoutException
+                    ? "Истекло время ожидания ответа узла выхода." : e.GetBaseException().Message;
+                failed?.Invoke(rule, error);
+                if (!hasBackup) throw;
+            }
+        }
+        throw new IOException("Для назначения не настроены узлы выхода.");
+    }
+
+    async Task<Peer> ConnectExit(ProxyRule rule, string host, int port, string protocol, bool hasBackup, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(35));
-        var peer = await routing.Connect(rule.Exit, cancellation: timeout.Token);
+        using var routeTimeout = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        if (hasBackup) routeTimeout.CancelAfter(TimeSpan.FromSeconds(8));
+        var peer = await routing.Connect(rule.Exit, cancellation: routeTimeout.Token);
         try
         {
             var request = await ProxyControl.Send(peer, new Message(ProxyControl.Open, self, Name: rule.Destination,
@@ -387,13 +409,14 @@ sealed class ProxyRuntime : IAsyncDisposable
     async Task Tcp(TcpClient client, IPEndPoint destination, CancellationToken token)
     {
         var stream = client.GetStream();
-        if (Plan.Match(destination.Address) is not { } match)
+        var plan = Plan;
+        if (plan.Match(destination.Address) is not { } match)
         {
             await SocksRequest.Reply(stream, 2, null, token);
             return;
         }
         var opened = false;
-        await Transfer(match, destination.Port, "tcp", async (peer, counters) =>
+        await Transfer(plan.ExitsFor(match.Rule.Destination), match.Host, destination.Port, "tcp", async (peer, counters) =>
         {
             await SocksRequest.Reply(stream, 0, null, token);
             opened = true;
@@ -415,10 +438,11 @@ sealed class ProxyRuntime : IAsyncDisposable
         {
             if (await Task.WhenAny(disconnected, firstPacket) == disconnected) return;
             var first = await firstPacket;
+            var plan = Plan;
             if (!SocksRequest.ParseDatagram(first.Buffer, out var destination, out var header) ||
-                Plan.Match(destination.Address) is not { } match) return;
+                plan.Match(destination.Address) is not { } match) return;
             socket.Connect(first.RemoteEndPoint);
-            var transfer = Transfer(match, destination.Port, "udp", async (stream, counters) =>
+            var transfer = Transfer(plan.ExitsFor(match.Rule.Destination), match.Host, destination.Port, "udp", async (stream, counters) =>
             {
                 async ValueTask<byte[]> Receive(CancellationToken cancellation)
                 {
@@ -451,17 +475,20 @@ sealed class ProxyRuntime : IAsyncDisposable
         }
     }
 
-    async Task Transfer((ProxyRule Rule, string Host) match, int port, string protocol,
+    async Task Transfer(ProxyRule[] exits, string host, int port, string protocol,
         Func<Stream, ProxyTransfer.Counters, Task> copy, CancellationToken token)
     {
         var id = Guid.NewGuid().ToString("N")[..12];
         var counters = new ProxyTransfer.Counters();
-        var entry = new ProxyEvent(DateTimeOffset.UtcNow, id, "открытие", protocol, match.Host, port, match.Rule.Exit);
-        service.StartFlow(entry, counters);
+        ProxyEvent? entry = null;
         string? error = null;
         try
         {
-            using var peer = await service.Connect(match.Rule, match.Host, port, protocol, token);
+            var (connected, rule) = await service.Connect(exits, host, port, protocol, token, (failed, reason) =>
+                service.Log(new(DateTimeOffset.UtcNow, id, "ошибка", protocol, host, port, failed.Exit, Error: reason)));
+            using var peer = connected;
+            entry = new ProxyEvent(DateTimeOffset.UtcNow, id, "открытие", protocol, host, port, rule.Exit);
+            service.StartFlow(entry, counters);
             await copy(peer.Stream, counters);
         }
         catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or TimeoutException)
@@ -470,7 +497,7 @@ sealed class ProxyRuntime : IAsyncDisposable
         }
         finally
         {
-            service.EndFlow(entry, error);
+            if (entry is not null) service.EndFlow(entry, error);
         }
     }
 
