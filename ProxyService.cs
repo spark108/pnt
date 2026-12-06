@@ -125,11 +125,11 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
                 throw new IOException("Узел не состоит в активном кластере.");
             if (action is "group-address-list" or "group-node-list")
-                return ProxyGroups.Change(ProxyGroups.Find(db.ProxyGroupSnapshot(), name), name, action, self, null, self, null);
+                return ProxyGroups.Change(ProxyGroups.Find(db.ProxyGroupSnapshot(), name), name, action, self, [], self, null);
 
             var target = self;
             string? exit = null;
-            string? address = null;
+            string[] addresses = [];
             if (action.StartsWith("group-node-", StringComparison.Ordinal))
             {
                 target = ResolveGroupNode(request.Target ?? self, action != "group-node-add");
@@ -139,15 +139,15 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             if (action is "group-address-add" or "group-address-remove")
             {
                 var input = request.Host ?? throw new ArgumentException("Укажите адрес.");
-                address = ProxyControl.Normalize(input);
-                if (action == "group-address-add" && !ProxyPlan.AllowsGroupDestination(address, [], true))
+                addresses = action == "group-address-add" ? ProxyControl.NormalizeList(input) : [ProxyControl.Normalize(input)];
+                if (action == "group-address-add" && !addresses.All(address => ProxyPlan.AllowsGroupDestination(address, [], true)))
                     throw new ArgumentException("Адрес пересекается со служебной или зарезервированной подсетью.");
             }
             ProxyGroup? result = null;
             if (db.ChangeProxyGroups(groups =>
             {
                 var old = ProxyGroups.Find(groups, name);
-                result = ProxyGroups.Change(old, name, action, self, address, target, exit);
+                result = ProxyGroups.Change(old, name, action, self, addresses, target, exit);
                 return result == old ? null : [.. groups.Where(group => group != old), result];
             }))
             {

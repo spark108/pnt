@@ -187,7 +187,7 @@ static class CommandLine
         foreach (var action in new[] { "add", "remove" })
         {
             Leaf("proxy group address " + action, action == "add" ? "Добавить адрес в группу." : "Удалить адрес из группы.",
-                [("destination", "Домен, маска *.example.com, IP или подсеть CIDR.")]);
+                [("destination", action == "add" ? "Домены, маски, IP или подсети CIDR через запятую." : "Домен, маска *.example.com, IP или подсеть CIDR.")]);
             Leaf("proxy group node " + action, action == "add" ? "Назначить группу с указанным выходом." : "Удалить выход группы с узла.",
                 [("exit_node_id", "Узел выхода."), ("target_node_id?", "Узел применения группы. По умолчанию текущий.")]);
         }

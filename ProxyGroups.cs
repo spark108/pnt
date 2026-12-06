@@ -26,7 +26,7 @@ static class ProxyGroups
                 .Select((exit, index) => new ProxyRule("Group: " + group.Name, exit, index + 1, group.Name)))];
 
     internal static ProxyGroup Change(ProxyGroup? group, string name, string action, string writer,
-        string? address, string target, string? exit)
+        string[] addresses, string target, string? exit)
     {
         if (action == "group-create")
         {
@@ -39,12 +39,18 @@ static class ProxyGroups
         if (action is "group-address-list" or "group-node-list") return group;
         if (action is "group-address-add" or "group-address-remove")
         {
-            var old = group.Addresses.FirstOrDefault(entry => entry.Destination == address);
             var removed = action == "group-address-remove";
-            if (removed && (old is null || old.Removed)) throw new ArgumentException("Адрес в группе не найден.");
-            if (old?.Removed == removed) return group;
-            return group with { Addresses = [.. group.Addresses.Where(entry => entry != old),
-                new(address!, Next(old?.Version ?? 0), writer, removed)] };
+            var entries = group.Addresses.ToDictionary(entry => entry.Destination, StringComparer.Ordinal);
+            var changed = false;
+            foreach (var address in addresses)
+            {
+                entries.TryGetValue(address, out var old);
+                if (removed && (old is null || old.Removed)) throw new ArgumentException("Адрес в группе не найден.");
+                if (old?.Removed == removed) continue;
+                entries[address] = new(address, Next(old?.Version ?? 0), writer, removed);
+                changed = true;
+            }
+            return changed ? group with { Addresses = [.. entries.Values] } : group;
         }
 
         var previous = group.Targets.FirstOrDefault(entry => entry.Node == target);
