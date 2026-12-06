@@ -14,6 +14,9 @@ namespace Pnt;
 record RenameNode(string? Name);
 record WebProxyRule(string? Destination, string? Exit, string? Group = null);
 record WebProxyEnabled(bool? Enabled);
+record WebProxyGroup(string? Name);
+record WebProxyGroupAddress(string? Address);
+record WebProxyGroupNode(string? Target, string? Exit);
 
 sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int listenPort=8016,HttpClient? ionClient=null)
 {
@@ -89,15 +92,26 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         server.MapGet("/proxy", () => WebAssets.ProxyPage.Value);
         server.MapGet("/assets/proxy.css", () => WebAssets.ProxyStyle.Value);
         server.MapGet("/assets/proxy.js", () => WebAssets.ProxyScript.Value);
-        server.MapGet("/api/proxy", async (HttpContext context) =>
-        {
-            var status = await proxy.Command(new Message(ProxyControl.Local, Command: "status"), context.RequestAborted);
-            var currentNode = db.Self();
-            var exits = db.Nodes().Where(node => !node.Removed && node.Id != currentNode?.Id)
-                .OrderBy(node => node.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(node => node.Id)
-                .Select(node => new { node.Id, node.Name, node.Ip });
-            return Results.Json(new { status, csrfToken, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, exits });
-        });
+        server.MapGet("/api/proxy", (CancellationToken token) => ProxyState(token));
+        server.MapPost("/api/proxy/groups", (WebProxyGroup input, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: input.Name, Command: "group-create"), context.RequestAborted));
+        server.MapDelete("/api/proxy/groups", (string group, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: group, Command: "group-remove"), context.RequestAborted));
+        server.MapPost("/api/proxy/groups/addresses", (string group, WebProxyGroupAddress input, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: group, Host: input.Address, Command: "group-address-add"), context.RequestAborted));
+        server.MapDelete("/api/proxy/groups/addresses", (string group, string address, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: group, Host: address, Command: "group-address-remove"), context.RequestAborted));
+        server.MapPost("/api/proxy/groups/nodes", (string group, WebProxyGroupNode input, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: group, Target: input.Target, Via: input.Exit, Command: "group-node-add"), context.RequestAborted));
+        server.MapDelete("/api/proxy/groups/nodes", (string group, string? target, string exit, HttpContext context) =>
+            ChangeProxyGroup(new(ProxyControl.Local, Name: group, Target: target, Via: exit, Command: "group-node-remove"), context.RequestAborted));
+        server.MapPost("/api/proxy/groups/nodes/priority/{direction}", (string direction, string group, WebProxyGroupNode input, HttpContext context) =>
+            direction switch
+            {
+                "up" => ChangeProxyGroup(new(ProxyControl.Local, Name: group, Target: input.Target, Via: input.Exit, Command: "group-node-up"), context.RequestAborted),
+                "down" => ChangeProxyGroup(new(ProxyControl.Local, Name: group, Target: input.Target, Via: input.Exit, Command: "group-node-down"), context.RequestAborted),
+                _ => Task.FromResult(Results.BadRequest(new { error = "Выберите направление изменения приоритета." }))
+            });
         server.MapPost("/api/proxy/rules", (WebProxyRule rule, HttpContext context) => ChangeProxyRule("add", rule, context.RequestAborted));
         server.MapDelete("/api/proxy/rules", (string destination, string exit, string? group, HttpContext context) =>
             ChangeProxyRule("remove", new(destination, exit, group), context.RequestAborted));
@@ -216,6 +230,38 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             Console.WriteLine($"pnt: web listening on HTTPS {ListeningPort}");
         }
         catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
+    }
+
+    async Task<IResult> ProxyState(CancellationToken token)
+    {
+        var status = await proxy.Command(new(ProxyControl.Local, Command: "status"), token);
+        var currentNode = db.Self();
+        var nodes = db.Nodes().Where(node => !node.Removed)
+            .OrderBy(node => node.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(node => node.Id)
+            .Select(node => new { node.Id, node.Name, node.Ip }).ToArray();
+        var exits = nodes.Where(node => node.Id != currentNode?.Id);
+        var names = nodes.ToDictionary(node => node.Id, node => node.Name);
+        var groups = db.ProxyGroupSnapshot().Where(group => !group.Removed).OrderBy(group => group.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new
+            {
+                group.Id, group.Name,
+                Addresses = group.Addresses.Where(address => !address.Removed).Select(address => address.Destination).Order(StringComparer.Ordinal),
+                Targets = group.Targets.Where(target => target.Exits.Length > 0)
+                    .OrderBy(target => names.GetValueOrDefault(target.Node) ?? target.Node, StringComparer.CurrentCultureIgnoreCase)
+                    .ThenBy(target => target.Node).Select(target => new { target.Node, target.Exits })
+            });
+        return Results.Json(new { status, csrfToken, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, nodes, exits, groups });
+    }
+
+    async Task<IResult> ChangeProxyGroup(Message request, CancellationToken token)
+    {
+        try
+        {
+            await proxy.GroupCommand(request, token);
+            return await ProxyState(token);
+        }
+        catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
     async Task<IResult> ChangeProxyRule(string action, WebProxyRule input, CancellationToken token)
