@@ -8,7 +8,8 @@ static class CommandLine
     {
         if (args is ["sh", var target, .. var tail] && target is not ("--help" or "-h" or "-?" or "help") && tail.Length > 0)
         {
-            if (tail is ["--interactive"]) throw new ArgumentException("После --interactive укажите команду.");
+            if (tail is ["--interactive" or "-i"]) throw new ArgumentException("После --interactive или -i укажите команду.");
+            if (tail[0] == "-i") return execute(["sh", target, "--interactive", .. tail[1..]]);
             return execute(args);
         }
         var root = Build(execute, clustered);
@@ -57,6 +58,7 @@ static class CommandLine
                 { Description = o.Description, Required = o.Required }).ToArray();
             var switches = (flags ?? []).Select(f => new Option<bool>(f, f switch
             {
+                "--interactive" => ["-i"],
                 "--tap" => ["-t"],
                 _ => []
             })
@@ -260,7 +262,7 @@ static class CommandLine
         var shell = new Command("sh", "Выполнить команду на узле с потоковой передачей вывода. Аргументы после узла передаются удалённой оболочке без разбора.");
         shell.Arguments.Add(new Argument<string>("node") { Description = "ID/имя узла либо селектор *, id1,id2, *,-id; требуется Y/N." });
         shell.Arguments.Add(new Argument<string[]>("command") { Description = "Команда и её аргументы.", Arity = ArgumentArity.OneOrMore });
-        shell.Options.Add(new Option<bool>("--interactive") { Description = "Интерактивный терминал одного узла; несовместим с селекторами." });
+        shell.Options.Add(new Option<bool>("--interactive", "-i") { Description = "Интерактивный терминал одного узла; несовместим с селекторами." });
         shell.SetAction((result, cancellation) => execute(["sh", .. result.Tokens.Select(t => t.Value).Skip(1)]));
         root.Subcommands.Add(shell);
         return root;
