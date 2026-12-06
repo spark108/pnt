@@ -18,7 +18,8 @@ static class SelectorChecks
         var alice=new VpnClient("aaaaaaaaaaaaaaaa","Alice",new string('D',64),[],App.Now);
         var bob=new VpnClient("bbbbbbbbbbbbbbbb","Bob",new string('E',64),[],App.Now);
         db.PutVpn(alice);db.PutVpn(bob);db.PutVpn(new VpnClient("cccccccccccccccc","Revoked",new string('F',64),[],App.Now,Removed:true));
-        foreach(var ordinaryList in new[]{new[]{"nodes"},new[]{"nodes","--interactive"},new[]{"nodes",linux},new[]{"nodes",linux,"--interactive"}})
+        foreach(var ordinaryList in new[]{new[]{"nodes"},new[]{"nodes","--interactive"},new[]{"nodes",linux},new[]{"nodes",linux,"--interactive"},
+            new[]{"nodes","--tap"},new[]{"nodes","--tap","--interactive"},new[]{"nodes",linux,"--tap","--interactive"}})
             Assert(CommandSelectors.Create(db,ordinaryList) is null,"Single-source node list or --interactive treated as selector");
         try{Plan(db,"nodes","*");throw new Exception("Node list accepted a selector");}catch(ArgumentException error){Assert(error.Message.StartsWith("В node list можно указать только один исходный узел."),"Node-list error text has a damaged source encoding");}
         Assert(Plan(db,"vpn","server","status","*").Commands().All(a=>a[3]!=windows&&a[3]!=removed),"VPN server status selector included unsuitable nodes");
