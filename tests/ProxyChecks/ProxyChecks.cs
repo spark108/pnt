@@ -33,8 +33,11 @@ static class ProxyChecks
             Check(ProxyControl.Normalize("10.20.30.42/24") == "10.20.30.0/24", "IPv4 mask normalization");
             Check(ProxyControl.Normalize("2001:db8:1::1/48") == "2001:db8:1::/48", "IPv6 mask normalization");
             var rules = new ProxyRule[] { new("10.20.0.0/16", "wide"), new("10.20.30.0/24", "specific"),
-                new("www.spark108.ru", "web"), new("2001:db8::/32", "ipv6") };
+                new("www.spark108.ru", "web"), new("2001:db8::/32", "ipv6"),
+                new("10.20.30.0/24", "specific-backup", 2), new("www.spark108.ru", "web-backup", 2) };
             var plan = new ProxyPlan(rules, []);
+            Check(plan.DestinationCount == 4 && plan.Routes.Distinct().Count() == plan.Routes.Length &&
+                plan.DnsRules is ["www.spark108.ru"] && plan.ExitsFor("10.20.30.0/24").Length == 2, "Backup exits duplicated routes or DNS entries");
             Check(plan.Match(IPAddress.Parse("10.20.30.40"))?.Rule.Exit == "specific", "Longest prefix selection");
             Check(plan.Match(IPAddress.Parse("2001:db8::1"))?.Rule.Exit == "ipv6", "IPv6 matching");
             Check(plan.Match(IPAddress.Parse("10.21.30.40")) is null, "Unmatched address");
@@ -57,6 +60,14 @@ static class ProxyChecks
                 var code = await CommandLine.Run(args, parsed => Task.FromResult(parsed.SequenceEqual(args) ? 0 : 1), true);
                 Check(code == 0, "CLI parsing for " + action);
             }
+            foreach (var direction in new[] { "up", "down" })
+            {
+                string[] expected = ["proxy", "priority-" + direction, "example.net", "exit"];
+                Check(await CommandLine.Run(["proxy", "priority", direction, "example.net", "exit"], parsed =>
+                    Task.FromResult(parsed.SequenceEqual(expected) ? 0 : 1), true) == 0, "CLI priority " + direction + " parsing");
+            }
+            Check(await CommandLine.Run(["proxy", "list", "--out", "exit", "target"], parsed =>
+                Task.FromResult(parsed is ["proxy", "list", "target", "--out", "exit"] ? 0 : 1), true) == 0, "CLI exit filter parsing");
             CheckReleaseKits(directory.FullName);
             if (OperatingSystem.IsWindows())
             {
@@ -64,7 +75,7 @@ static class ProxyChecks
                 await CheckWindowsHostsSharing(directory.FullName);
             }
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, exact and wildcard DNS, CIDR precedence, legacy hosts migration, signed remote rules, trace, routed TCP/UDP and cluster cache");
+            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, DNS, legacy hosts migration, signed remote rules, exit priorities and TCP/UDP failover, trace and cluster cache");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -505,16 +516,51 @@ static class ProxyChecks
                 return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
             }
             var added = await Remote(request);
-            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net" }], "Remote rule not stored");
+            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net", Priority: 1 }], "Remote rule not stored");
+            exitDb.Set(ProxyControl.StateKey, JsonSerializer.Serialize(new { enabled = false,
+                rules = new[] { new { destination = "*.example.net", exit = original.Id } } }, App.Json));
             var listed = await Remote(request with { Command = "list" });
-            Check(listed.Rules.SequenceEqual(added.Rules), "Remote list diverges from stored rules");
+            Check(listed.Rules.SequenceEqual(added.Rules), "Legacy rule did not retain priority 1");
+            var backup = new Node("aaaaaaaaaaaaaaaa", "backup", "127.0.0.2", "test", App.Now);
+            var third = new Node("bbbbbbbbbbbbbbbb", "third", "127.0.0.3", "test", App.Now);
+            exitDb.Put(backup);
+            exitDb.Put(third);
+            await Remote(request with { Via = backup.Id });
+            var three = await Remote(request with { Via = third.Id });
+            Check(three.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(original.Id, 1), (backup.Id, 2), (third.Id, 3)]),
+                "Adding backups did not retain existing exits in priority order");
+            Check((await Remote(request with { Via = backup.Id })).Rules.SequenceEqual(three.Rules), "Adding an existing exit changed priorities");
+            await ProxyControl.Command(exitDb, b, ["priority-up", "*.example.net", third.Id], port);
+            var promoted = await Remote(request with { Command = "list" });
+            Check(promoted.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(original.Id, 1), (third.Id, 2), (backup.Id, 3)]),
+                "Promotion did not swap exactly one position");
+            await ProxyControl.Command(exitDb, b, ["priority-down", "*.example.net", original.Id], port);
+            var demoted = await Remote(request with { Command = "list" });
+            Check(demoted.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(third.Id, 1), (original.Id, 2), (backup.Id, 3)]),
+                "Demotion did not swap exactly one position");
+            var stored = exitDb.Get(ProxyControl.StateKey);
+            await ProxyControl.Command(exitDb, b, ["priority-up", "*.example.net", third.Id], port);
+            await ProxyControl.Command(exitDb, b, ["priority-down", "*.example.net", backup.Id], port);
+            Check(exitDb.Get(ProxyControl.StateKey) == stored, "Moving the first exit up or the last exit down changed the settings");
+            using var output = new StringWriter();
+            var console = Console.Out;
+            Console.SetOut(output);
+            try { await ProxyControl.Command(exitDb, b, ["list", "--out", backup.Id], port); }
+            finally { Console.SetOut(console); }
+            var filtered = output.ToString();
+            Check(filtered.Contains("Приоритет") && filtered.Contains(backup.Id) && !filtered.Contains(original.Id) && !filtered.Contains(third.Id),
+                "List did not filter by exit");
+            var remaining = await Remote(request with { Command = "remove" });
+            Check(remaining.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(third.Id, 1), (backup.Id, 2)]),
+                "Removing a preferred exit did not compact priorities");
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
             {
                 await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "disable"), token);
                 var disabled = (await Peer.Read(local.Stream, token))!.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
-                Check(!disabled.Enabled && disabled.Rules.SequenceEqual(added.Rules), "Disable did not preserve rules");
+                Check(!disabled.Enabled && disabled.Rules.SequenceEqual(remaining.Rules), "Disable did not preserve rules");
             }
-            Check((await Remote(request with { Command = "remove" })).Rules.Length == 0, "Remote rule not removed");
+            await Remote(request with { Command = "remove", Via = backup.Id });
+            Check((await Remote(request with { Command = "remove", Via = third.Id })).Rules.Length == 0, "Remote rule not removed");
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
             {
                 await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "enable"), token);

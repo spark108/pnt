@@ -189,15 +189,21 @@ static class WebChecks
                 HttpStatusCode.BadRequest, "Self accepted as proxy exit");
             using (var add = await client.PostAsJsonAsync(proxyRules, rule))
                 Assert(add.IsSuccessStatusCode && (await add.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
-                    is [{ Destination: "*.example.org", Exit: "bbbbbbbbbbbbbbbb" }], "Proxy rule not saved");
+                    is [{ Destination: "*.example.org", Exit: "bbbbbbbbbbbbbbbb", Priority: 1 }], "Proxy rule not saved");
             Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.BadRequest, "Duplicate rule accepted");
+            const string backup = "cccccccccccccccc";
+            using (var add = await client.PostAsJsonAsync(proxyRules, new { rule.destination, exit = backup }))
+                Assert(add.IsSuccessStatusCode && (await add.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Priority: 1 }, { Destination: "*.example.org", Exit: backup, Priority: 2 }], "Backup proxy exit not saved");
             using (var enable = await client.PutAsJsonAsync(proxyToggle, new { enabled = true }))
                 Assert(enable.IsSuccessStatusCode && (await enable.Content.ReadFromJsonAsync<ProxyStatus>()) is
                     { Enabled: true, Active: 0, Error: activationError }, "Activation error missing from proxy status");
             using (var disable = await client.PutAsJsonAsync(proxyToggle, new { enabled = false }))
                 Assert(disable.IsSuccessStatusCode && (await disable.Content.ReadFromJsonAsync<ProxyStatus>()) is
-                    { Enabled: false, Rules.Length: 1, Error: null }, "Disabling proxy did not retain the rule");
+                    { Enabled: false, Rules.Length: 2, Error: null }, "Disabling proxy did not retain the rules");
             using (var remove = await client.DeleteAsync(proxyRules + "?destination=%2A.example.org&exit=" + rule.exit))
+                Assert(remove.IsSuccessStatusCode && ProxyControl.Read(db).Rules is [{ Exit: backup, Priority: 1 }], "Removal did not preserve the backup exit");
+            using (var remove = await client.DeleteAsync(proxyRules + "?destination=%2A.example.org&exit=" + backup))
                 Assert(remove.IsSuccessStatusCode && ProxyControl.Read(db).Rules.Length == 0, "Proxy rule not removed");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=91,longitude=0})).StatusCode==HttpStatusCode.BadRequest,"Invalid coordinate accepted");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=50.2,longitude=8.7})).IsSuccessStatusCode,"Manual location failed");
