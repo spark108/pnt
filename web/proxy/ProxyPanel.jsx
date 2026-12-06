@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { PriorityButtons, ProxyGroupDialog, ProxyGroupPanel } from './ProxyGroupPanel.jsx';
+
+const groupsApi = '/api/proxy/groups';
+function groupUrl(path, group, params = {}) {
+  return groupsApi + path + '?' + new URLSearchParams({ group, ...params });
+}
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -120,12 +126,12 @@ function ProxyPanel() {
     setActionError('');
     setDialogError('');
     try {
-      const status = await request(path, {
+      const result = await request(path, {
         method,
         headers: { 'X-PNT-CSRF': data.csrfToken, ...(body && { 'Content-Type': 'application/json' }) },
         body: body ? JSON.stringify(body) : undefined,
       });
-      setData(previous => ({ ...previous, status }));
+      setData(previous => result.status ? result : { ...previous, status: result });
       setLoadError('');
       onSuccess?.();
     } catch (error) {
@@ -143,8 +149,8 @@ function ProxyPanel() {
 
   function saveRule(rule) {
     if (dialog.mode === 'remove') {
-      const query = new URLSearchParams(rule);
-      void change('/api/proxy/rules?' + query, 'DELETE', null, () => {
+      const path = rule.group ? groupUrl('/nodes', rule.group, { exit: rule.exit }) : '/api/proxy/rules?' + new URLSearchParams(rule);
+      void change(path, 'DELETE', null, () => {
         setDialog(null);
         requestAnimationFrame(() => addButton.current?.focus());
       });
@@ -153,11 +159,28 @@ function ProxyPanel() {
     }
   }
 
+  function saveGroup(values) {
+    const group = dialog.group?.name;
+    const close = () => setDialog(null);
+    switch (dialog.groupAction) {
+      case 'create': return change(groupsApi, 'POST', { name: values.name.trim() }, close);
+      case 'addAddresses': return change(groupUrl('/addresses', group), 'POST', { address: values.address }, close);
+      case 'assign': return change(groupUrl('/nodes', group), 'POST', { target: values.target, exit: values.exit }, close);
+      case 'removeAddress': return change(groupUrl('/addresses', group, { address: dialog.address }), 'DELETE', null, close);
+      case 'unassign': return change(groupUrl('/nodes', group, { target: dialog.target, exit: dialog.exit }), 'DELETE', null, close);
+      case 'removeGroup': return change(groupUrl('', group), 'DELETE', null, close);
+    }
+  }
+
+  function groupPriority(group, target, exit, direction) {
+    void change(groupUrl('/nodes/priority/' + direction, group), 'POST', { target, exit });
+  }
+
   if (!data) return loadError
     ? <div className="card load-error"><p role="alert">{loadError}</p><button className="secondary" onClick={refresh}>Повторить</button></div>
     : <p className="muted" role="status">Загрузка настроек…</p>;
 
-  const { status, exits, node } = data;
+  const { status, exits, node, groups, nodes } = data;
   const exitCounts = new Map();
   for (const { destination } of status.rules) {
     exitCounts.set(destination, (exitCounts.get(destination) ?? 0) + 1);
@@ -187,6 +210,8 @@ function ProxyPanel() {
       </section>
       {loadError && <div className="connection-error"><p role="alert">Не удалось обновить статус. Показаны последние данные.</p>
         <button className="secondary" onClick={refresh}>Повторить</button></div>}
+      <ProxyGroupPanel groups={groups} nodes={nodes} busy={pending} onAction={openDialog}
+        onPriority={(group, target, exit, direction) => groupPriority(group.name, target, exit, direction)} />
       <section className="card rules-card" aria-labelledby="rules-title">
         <div className="rules-header">
           <h2 id="rules-title">Правила <span className="count">{status.rules.length}</span></h2>
@@ -206,17 +231,11 @@ function ProxyPanel() {
                     <p className="muted" title={rule.exit}>Через {exitName} · Приоритет {rule.priority}</p>
                   </div>
                   <div className="rule-actions">
-                    {[
-                      { direction: 'up', arrow: '↑', label: 'Поднять приоритет', atEdge: rule.priority === 1 },
-                      { direction: 'down', arrow: '↓', label: 'Опустить приоритет', atEdge: rule.priority === exitCounts.get(rule.destination) },
-                    ].map(({ direction, arrow, label, atEdge }) => (
-                      <button key={direction} type="button" className="secondary priority-button" disabled={pending || atEdge}
-                        title={label} aria-label={`${label} выхода для ${rule.destination} через ${exitName}`}
-                        onClick={() => change(`/api/proxy/rules/priority/${direction}`, 'POST',
-                          { destination: rule.destination, exit: rule.exit, group: rule.group })}>
-                        <span aria-hidden="true">{arrow}</span>
-                      </button>
-                    ))}
+                    <PriorityButtons subject={'выхода для ' + rule.destination + ' через ' + exitName}
+                      index={rule.priority - 1} count={exitCounts.get(rule.destination)} busy={pending}
+                      onMove={direction => rule.group
+                        ? groupPriority(rule.group, node?.id, rule.exit, direction)
+                        : change('/api/proxy/rules/priority/' + direction, 'POST', { destination: rule.destination, exit: rule.exit })} />
                     <button type="button" className="remove" disabled={pending} aria-label={`Удалить выход для ${rule.destination} через ${exitName}`}
                       onClick={() => openDialog({ mode: 'remove', rule })}>Удалить</button>
                   </div>
@@ -227,8 +246,11 @@ function ProxyPanel() {
         ) : <p className="empty">Правил пока нет.</p>}
         {!exits.length && <p className="exit-hint">Добавление станет доступно, когда в кластере появится другой узел.</p>}
       </section>
-      {dialog && <RuleDialog dialog={dialog} exits={exits} busy={pending} error={dialogError}
-        onClose={() => setDialog(null)} onSave={saveRule} />}
+      {dialog && (dialog.groupAction
+        ? <ProxyGroupDialog dialog={dialog} nodes={nodes} currentNode={node?.id} busy={pending} error={dialogError}
+          onClose={() => setDialog(null)} onSave={saveGroup} />
+        : <RuleDialog dialog={dialog} exits={exits} busy={pending} error={dialogError}
+          onClose={() => setDialog(null)} onSave={saveRule} />)}
     </>
   );
 }
