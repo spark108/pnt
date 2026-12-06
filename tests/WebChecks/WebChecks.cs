@@ -171,9 +171,13 @@ static class WebChecks
             const string proxyRules = "/api/proxy/rules";
             const string proxyPriority = proxyRules + "/priority/";
             const string proxyToggle = "/api/proxy/enabled";
+            const string proxyGroups = "/api/proxy/groups";
+            const string managedGroup = "Team / Lab & Tools";
+            var groupQuery = "?group=" + Uri.EscapeDataString(managedGroup);
             var rule = new { destination = "*.example.org", exit = "bbbbbbbbbbbbbbbb" };
             Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.Forbidden, "Proxy API bypassed CSRF");
             Assert((await client.PostAsJsonAsync(proxyPriority + "up", rule)).StatusCode == HttpStatusCode.Forbidden, "Priority API bypassed CSRF");
+            Assert((await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup })).StatusCode == HttpStatusCode.Forbidden, "Group API bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
             var proxyPage = await client.GetStringAsync("/proxy");
             Assert(proxyPage.Contains("/assets/proxy.js") && proxyPage.Contains("proxy-root"), "Proxy page missing");
@@ -241,6 +245,42 @@ static class WebChecks
                 Assert(remove.IsSuccessStatusCode && (await remove.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
                     is [{ Group: group, Exit: "bbbbbbbbbbbbbbbb", Priority: 1 }], "Web removal did not detach a group exit");
             await proxy.GroupCommand(new(ProxyControl.Local, Name: group, Command: "group-remove"), CancellationToken.None);
+            async Task<JsonElement> ProxySnapshot(HttpResponseMessage response)
+            {
+                using (response)
+                {
+                    Assert(response.IsSuccessStatusCode, "Group API failed: " + await response.Content.ReadAsStringAsync());
+                    return await response.Content.ReadFromJsonAsync<JsonElement>();
+                }
+            }
+            var created = await ProxySnapshot(await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup }));
+            Assert(created.GetProperty("groups")[0].GetProperty("name").GetString() == managedGroup, "Group not created in the web panel");
+            var groupAddresses = proxyGroups + "/addresses" + groupQuery;
+            using (var invalid = await client.PostAsJsonAsync(groupAddresses, new { address = "valid.example,127.0.0.1" }))
+                Assert(invalid.StatusCode == HttpStatusCode.BadRequest &&
+                    ProxyGroups.Find(db.ProxyGroupSnapshot(), managedGroup)?.Addresses.Length == 0, "Invalid web group list saved addresses");
+            var updated = await ProxySnapshot(await client.PostAsJsonAsync(groupAddresses, new { address = "godish.ru, *.adm.ru, 92.12.21.0/24" }));
+            Assert(updated.GetProperty("groups")[0].GetProperty("addresses").EnumerateArray().Select(address => address.GetString())
+                .SequenceEqual(["*.adm.ru", "92.12.21.0/24", "godish.ru"]), "Batch list missing from group snapshot");
+            var groupNodes = proxyGroups + "/nodes" + groupQuery;
+            using (var invalid = await client.PostAsJsonAsync(groupNodes, new { target = backup, exit = backup }))
+                Assert(invalid.StatusCode == HttpStatusCode.BadRequest, "Target accepted as its own group exit");
+            var assignedLocally = await ProxySnapshot(await client.PostAsJsonAsync(groupNodes, new { rule.exit }));
+            Assert(assignedLocally.GetProperty("groups")[0].GetProperty("targets")[0].GetProperty("node").GetString() == self,
+                "Omitting the target did not assign the group to the current node");
+            await ProxySnapshot(await client.PostAsJsonAsync(groupNodes, new { target = backup, rule.exit }));
+            await ProxySnapshot(await client.PostAsJsonAsync(groupNodes, new { target = backup, exit = self }));
+            var reordered = await ProxySnapshot(await client.PostAsJsonAsync(proxyGroups + "/nodes/priority/up" + groupQuery, new { target = backup, exit = self }));
+            var assignment = reordered.GetProperty("groups")[0].GetProperty("targets").EnumerateArray()
+                .Single(entry => entry.GetProperty("node").GetString() == backup);
+            Assert(assignment.GetProperty("node").GetString() == backup &&
+                assignment.GetProperty("exits").EnumerateArray().Select(entry => entry.GetString()).SequenceEqual([self, rule.exit]),
+                "Remote group assignment order was not saved");
+            await ProxySnapshot(await client.DeleteAsync(groupNodes + "&target=" + backup + "&exit=" + self));
+            await ProxySnapshot(await client.DeleteAsync(groupAddresses + "&address=godish.ru"));
+            var removedGroup = await ProxySnapshot(await client.DeleteAsync(proxyGroups + groupQuery));
+            Assert(removedGroup.GetProperty("groups").GetArrayLength() == 0 &&
+                ProxyGroups.Find(db.ProxyGroupSnapshot(), managedGroup)?.Removed == true, "Group deletion was not persisted or hidden from the list");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=91,longitude=0})).StatusCode==HttpStatusCode.BadRequest,"Invalid coordinate accepted");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=50.2,longitude=8.7})).IsSuccessStatusCode,"Manual location failed");
             using(var reopened=new Store(Path.Combine(folder,"pnt.db")))Assert(reopened.Resolve("bbbbbbbbbbbbbbbb")?.Location is {Manual:true,Latitude:50.2},"Manual location not persisted");
