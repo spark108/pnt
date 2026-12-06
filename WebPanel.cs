@@ -12,7 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Pnt;
 
 record RenameNode(string? Name);
-record WebProxyRule(string? Destination, string? Exit);
+record WebProxyRule(string? Destination, string? Exit, string? Group = null);
 record WebProxyEnabled(bool? Enabled);
 
 sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int listenPort=8016,HttpClient? ionClient=null)
@@ -99,8 +99,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             return Results.Json(new { status, csrfToken, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, exits });
         });
         server.MapPost("/api/proxy/rules", (WebProxyRule rule, HttpContext context) => ChangeProxyRule("add", rule, context.RequestAborted));
-        server.MapDelete("/api/proxy/rules", (string destination, string exit, HttpContext context) =>
-            ChangeProxyRule("remove", new(destination, exit), context.RequestAborted));
+        server.MapDelete("/api/proxy/rules", (string destination, string exit, string? group, HttpContext context) =>
+            ChangeProxyRule("remove", new(destination, exit, group), context.RequestAborted));
         server.MapPost("/api/proxy/rules/priority/{direction}", (string direction, WebProxyRule rule, HttpContext context) => direction switch
         {
             "up" => ChangeProxyRule("priority-up", rule, context.RequestAborted),
@@ -218,15 +218,33 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
     }
 
-    Task<IResult> ChangeProxyRule(string action, WebProxyRule input, CancellationToken token)
+    async Task<IResult> ChangeProxyRule(string action, WebProxyRule input, CancellationToken token)
     {
         var destination = input.Destination?.Trim();
         var exit = input.Exit?.Trim();
         if (destination is not { Length: > 0 and <= 256 } || exit is not { Length: > 0 and <= 64 })
-            return Task.FromResult(Results.BadRequest(new { error = "Укажите назначение и узел выхода." }));
+            return Results.BadRequest(new { error = "Укажите назначение и узел выхода." });
+        if (input.Group is not null)
+        {
+            var groupAction = action switch
+            {
+                "remove" => "group-node-remove",
+                "priority-up" => "group-node-up",
+                "priority-down" => "group-node-down",
+                _ => null
+            };
+            if (groupAction is null) return Results.BadRequest(new { error = "Неверная команда группы прокси." });
+            try
+            {
+                await proxy.GroupCommand(new(ProxyControl.Local, Name: input.Group, Via: exit, Command: groupAction), token);
+                return Results.Json(await proxy.Command(new(ProxyControl.Local, Command: "status"), token));
+            }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+            catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
+        }
         if (action == "add" && db.Resolve(exit)?.Id != exit)
-            return Task.FromResult(Results.BadRequest(new { error = "Узел выхода недоступен." }));
-        return ChangeProxy(new Message(ProxyControl.Local, Name: destination, Via: exit, Command: action), token);
+            return Results.BadRequest(new { error = "Узел выхода недоступен." });
+        return await ChangeProxy(new Message(ProxyControl.Local, Name: destination, Via: exit, Command: action), token);
     }
 
     async Task<IResult> ChangeProxy(Message request, CancellationToken token)

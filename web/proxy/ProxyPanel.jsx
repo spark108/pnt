@@ -28,7 +28,12 @@ function RuleDialog({ dialog, exits, busy, error, onClose, onSave }) {
 
   function submit(event) {
     event.preventDefault();
-    onSave(removing ? { destination: dialog.rule.destination, exit: dialog.rule.exit } : { destination: destination.trim(), exit });
+    if (removing) {
+      const { destination, exit, group } = dialog.rule;
+      onSave({ destination, exit, ...(group && { group }) });
+    } else {
+      onSave({ destination: destination.trim(), exit });
+    }
   }
 
   return (
@@ -168,7 +173,7 @@ function ProxyPanel() {
             <p className="status-detail" role="status">
               <span className={'dot ' + (status.error ? 'warning' : status.enabled ? 'on' : '')} aria-hidden="true" />
               {pending && !dialog ? 'Применяем настройки…' : stateLabel}
-              {status.enabled && <span className="active-count">· Активно {status.active} из {exitCounts.size}</span>}
+              {status.enabled && <span className="active-count">· Активно {status.active} из {status.destinations ?? exitCounts.size}</span>}
             </p>
           </div>
           <button type="button" className="switch" role="switch" aria-label="Проксирование"
@@ -207,7 +212,8 @@ function ProxyPanel() {
                     ].map(({ direction, arrow, label, atEdge }) => (
                       <button key={direction} type="button" className="secondary priority-button" disabled={pending || atEdge}
                         title={label} aria-label={`${label} выхода для ${rule.destination} через ${exitName}`}
-                        onClick={() => change(`/api/proxy/rules/priority/${direction}`, 'POST', { destination: rule.destination, exit: rule.exit })}>
+                        onClick={() => change(`/api/proxy/rules/priority/${direction}`, 'POST',
+                          { destination: rule.destination, exit: rule.exit, group: rule.group })}>
                         <span aria-hidden="true">{arrow}</span>
                       </button>
                     ))}
