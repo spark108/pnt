@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -49,6 +50,8 @@ static class ProxyChecks
             }
             catch (ArgumentException) { }
             await CheckWildcardDns();
+            await CheckTapPacketBridge(directory.FullName, ipv6: false);
+            await CheckTapPacketBridge(directory.FullName, ipv6: true);
             var commands = new[] { "add", "remove", "list", "enable", "disable", "status", "trace" };
             foreach (var action in commands)
             {
@@ -58,10 +61,202 @@ static class ProxyChecks
                 Check(code == 0, "CLI parsing for " + action);
             }
             CheckReleaseKits(directory.FullName);
+            if (OperatingSystem.IsWindows()) await CheckWindowsAdapterCleanup();
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: proxy CLI, wildcard DNS over UDP/TCP, CIDR precedence, hosts and resolver restoration, signed remote rules, trace, routed TCP/UDP and cluster component cache");
+            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, wildcard DNS over UDP/TCP, CIDR precedence, hosts restoration, signed remote rules, trace, routed TCP/UDP and cluster cache");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    sealed class PacketAdapter : TapAdapter
+    {
+        internal override byte[] Mac { get; } = [2, 1, 2, 3, 4, 5];
+        internal byte[]? Written { get; private set; }
+        internal override ValueTask<int> Read(byte[] frame, CancellationToken token) => throw new NotSupportedException();
+        internal override ValueTask Write(byte[] frame, CancellationToken token)
+        {
+            Written = frame;
+            return ValueTask.CompletedTask;
+        }
+        public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    static async Task CheckTapPacketBridge(string root, bool ipv6)
+    {
+        var arch = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        var rid = (OperatingSystem.IsWindows() ? "win-" : "linux-") + arch;
+        using var bundle = Assembly.GetExecutingAssembly().GetManifestResourceStream($"pnt.proxy-packets.{rid}.gz") ??
+            throw new IOException($"Packet helper missing for {rid}");
+        using var gzip = new GZipStream(bundle, CompressionMode.Decompress);
+        var executable = Path.Combine(root, OperatingSystem.IsWindows() ? "packets.exe" : "packets");
+        using (var extracted = File.Create(executable)) await gzip.CopyToAsync(extracted);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var relay = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        const string password = "fixture";
+        var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true };
+        info.ArgumentList.Add(listener.LocalEndpoint.ToString()!);
+        info.ArgumentList.Add(password);
+        using var child = Process.Start(info)!;
+        try
+        {
+            var length = new byte[2];
+            var input = child.StandardInput.BaseStream;
+            var output = child.StandardOutput.BaseStream;
+            await output.ReadExactlyAsync(length, token);
+            Check(BinaryPrimitives.ReadUInt16BigEndian(length) == 0, "Packet helper did not signal readiness");
+            var adapter = new PacketAdapter();
+            var tap = new TapProxyPort(adapter, IPAddress.Parse("37.0.0.4"));
+            tap.Attach(async (packet, cancellation) =>
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(length, (ushort)packet.Length);
+                await input.WriteAsync(length, cancellation);
+                await input.WriteAsync(packet, cancellation);
+                await input.FlushAsync(cancellation);
+            });
+            var local = ipv6 ? IPAddress.Parse(ProxyPlan.LocalV6) : tap.Address;
+            var destination = new IPEndPoint(IPAddress.Parse(ipv6 ? "2001:db8::8" : "203.0.113.8"), 443);
+            var payload = "packet through TAP"u8.ToArray();
+            var header = ipv6 ? 40 : 20;
+            var packet = UdpPacket(local, destination, payload);
+            var frame = new byte[14 + packet.Length];
+            adapter.Mac.CopyTo(frame, 6);
+            BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(12), ipv6 ? (ushort)0x86dd : (ushort)0x0800);
+            packet.CopyTo(frame, 14);
+            Check(!await tap.Offer(frame, token), "An ordinary TAP frame was intercepted by proxy");
+            TapProxyPort.GatewayMac.CopyTo(frame, 0);
+            Check(await tap.Offer(frame, token), "The proxy gateway frame was not intercepted");
+            using var control = await listener.AcceptTcpClientAsync(token);
+            var stream = control.GetStream();
+            Check((await SocksRequest.Read(stream, password, token)).Command == 3, "Packet helper did not establish a SOCKS UDP association");
+            await SocksRequest.Reply(stream, 0, (IPEndPoint)relay.Client.LocalEndPoint!, token);
+            var forwarded = await relay.ReceiveAsync(token);
+            Check(SocksRequest.ParseDatagram(forwarded.Buffer, out var remote, out var offset) && remote.Equals(destination) &&
+                forwarded.Buffer.AsSpan(offset).SequenceEqual(payload), "IP packet lost its destination through the TAP bridge");
+            var reply = "reply"u8.ToArray();
+            await relay.SendAsync(SocksRequest.Datagram(destination, reply), forwarded.RemoteEndPoint, token);
+            await output.ReadExactlyAsync(length, token);
+            var response = new byte[BinaryPrimitives.ReadUInt16BigEndian(length)];
+            await output.ReadExactlyAsync(response, token);
+            await tap.Inject(response, token);
+            Check(adapter.Written is { } result && result.AsSpan(0, 6).SequenceEqual(adapter.Mac) &&
+                result.AsSpan(6, 6).SequenceEqual(TapProxyPort.GatewayMac) &&
+                response.AsSpan(ipv6 ? 8 : 12, ipv6 ? 16 : 4).SequenceEqual(destination.Address.GetAddressBytes()) &&
+                response.AsSpan(ipv6 ? 24 : 16, ipv6 ? 16 : 4).SequenceEqual(local.GetAddressBytes()) &&
+                response.AsSpan(header + 8).SequenceEqual(reply), "The reply was not injected back into the same TAP adapter");
+        }
+        finally
+        {
+            listener.Stop();
+            if (!child.HasExited) child.Kill();
+            await child.WaitForExitAsync();
+        }
+    }
+
+    static byte[] UdpPacket(IPAddress source, IPEndPoint destination, byte[] payload)
+    {
+        var ipv6 = source.AddressFamily == AddressFamily.InterNetworkV6;
+        var header = ipv6 ? 40 : 20;
+        var packet = new byte[header + 8 + payload.Length];
+        var udp = packet.AsSpan(header);
+        BinaryPrimitives.WriteUInt16BigEndian(udp, 40_000);
+        BinaryPrimitives.WriteUInt16BigEndian(udp[2..], (ushort)destination.Port);
+        BinaryPrimitives.WriteUInt16BigEndian(udp[4..], (ushort)udp.Length);
+        payload.CopyTo(udp[8..]);
+        if (ipv6)
+        {
+            packet[0] = 0x60;
+            BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(4), (ushort)udp.Length);
+            packet[6] = 17;
+            packet[7] = 64;
+            source.GetAddressBytes().CopyTo(packet, 8);
+            destination.Address.GetAddressBytes().CopyTo(packet, 24);
+            var checksum = Checksum(udp, Sum(packet.AsSpan(8, 32)) + (uint)udp.Length + 17);
+            BinaryPrimitives.WriteUInt16BigEndian(udp[6..], checksum == 0 ? ushort.MaxValue : checksum);
+        }
+        else
+        {
+            packet[0] = 0x45;
+            BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(2), (ushort)packet.Length);
+            packet[8] = 64;
+            packet[9] = 17;
+            source.GetAddressBytes().CopyTo(packet, 12);
+            destination.Address.GetAddressBytes().CopyTo(packet, 16);
+            BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(10), Checksum(packet.AsSpan(0, 20)));
+        }
+        return packet;
+    }
+
+    static uint Sum(ReadOnlySpan<byte> bytes)
+    {
+        uint sum = 0;
+        for (var i = 0; i + 1 < bytes.Length; i += 2) sum += BinaryPrimitives.ReadUInt16BigEndian(bytes[i..]);
+        return sum + (bytes.Length % 2 == 0 ? 0 : (uint)bytes[^1] << 8);
+    }
+
+    static ushort Checksum(ReadOnlySpan<byte> bytes, uint seed = 0)
+    {
+        var sum = Sum(bytes) + seed;
+        while (sum >> 16 != 0) sum = (sum & 0xffff) + (sum >> 16);
+        return (ushort)~sum;
+    }
+
+    static async Task CheckWindowsAdapterCleanup()
+    {
+        var id = Guid.Parse("d232f73e-9419-4637-8007-eb4194731e8d");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        Task<string> Run(bool disconnectedOnly, bool present, string name = "pnt-proxy", string driver = "Wintun",
+            string expectedName = "pnt-proxy", bool exists = true)
+        {
+            var device = $@"SWD\{driver}\{id:B}";
+            var fixture = $$"""
+                function Get-ItemProperty {
+                    param($LiteralPath, $ErrorAction)
+                    if (!$LiteralPath.EndsWith('\{{id:B}}\Connection')) { throw 'Unexpected adapter GUID' }
+                    @{Name = '{{name}}'; PnpInstanceID = '{{device}}'}
+                }
+                function Get-PnpDevice {
+                    param($Class)
+                    if ($Class -ne 'Net') { throw 'Unexpected PnP lookup' }
+                    if ({{(exists ? "$true" : "$false")}}) {
+                        [pscustomobject]@{InstanceId = '{{device}}'; FriendlyName = 'tun2socks Tunnel'; Present = {{(present ? "$true" : "$false")}}}
+                    }
+                }
+                function pnputil.exe {
+                    if ($args.Length -ne 2 -or $args[0] -ne '/remove-device' -or $args[1] -ne '{{device}}') {
+                        throw 'Unexpected removal command'
+                    }
+                    $global:LASTEXITCODE = 0
+                    Write-Output 'Removed test device'
+                }
+                """;
+            return TapAdapter.Run(timeout.Token, TimeSpan.FromSeconds(10), "powershell.exe", "-NoProfile",
+                "-NonInteractive", "-Command", fixture + "\n" + ProxyCapture.WindowsRemovalScript(id, expectedName, disconnectedOnly));
+        }
+
+        Check((await Run(disconnectedOnly: true, present: false)).Trim() == "Removed test device",
+            "A disconnected Wintun adapter was not cleaned up");
+        Check((await Run(disconnectedOnly: false, present: true)).Trim() == "Removed test device",
+            "A recorded Wintun adapter was not cleaned up");
+        Check((await Run(disconnectedOnly: false, present: true, name: "pnt-proxy-2", expectedName: "pnt-proxy-2")).Trim() ==
+            "Removed test device", "A recorded fallback alias was not cleaned up");
+        Check(string.IsNullOrWhiteSpace(await Run(disconnectedOnly: true, present: false, exists: false)),
+            "An already-removed legacy PnP device should not be removed again");
+        foreach (var (present, name, driver) in new[] { (true, "pnt-proxy", "Wintun"),
+            (false, "another-tunnel", "Wintun"), (false, "pnt-proxy", "AnotherDriver") })
+        {
+            try
+            {
+                await Run(disconnectedOnly: true, present: present, name: name, driver: driver);
+                throw new InvalidOperationException("Cleanup accepted an active or unrelated device");
+            }
+            catch (IOException e) when (e.Message.Contains("pnt-proxy") || e.Message.Contains("PNT")) { }
+        }
     }
 
     static async Task CheckWildcardDns()
@@ -311,7 +506,7 @@ static class ProxyChecks
     static async Task CheckActivationTimeout(Store db, System.Security.Cryptography.X509Certificates.X509Certificate2 certificate,
         string exit, string root, CancellationToken token)
     {
-        const string failure = "Test timeout starting tun2socks";
+        const string failure = "Test timeout preparing TAP capture";
         var hosts = Path.Combine(root, "proxy-check.hosts");
         File.WriteAllText(hosts, "127.0.0.1 localhost\n");
         var attempts = 0;
