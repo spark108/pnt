@@ -107,7 +107,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
             throw new IOException("Узел не состоит в активном кластере.");
         if (request.Command == "enable") return settings with { Enabled = true };
-        if (request.Command is not ("add" or "remove" or "priority-up") || request.Name is null || request.Via is null)
+        if (request.Command is not ("add" or "remove" or "priority-up" or "priority-down") || request.Name is null || request.Via is null)
             throw new ArgumentException("Неверное правило проксирования.");
         var destination = ProxyControl.Normalize(request.Name);
         var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "add" ? null : request.Via);
@@ -134,7 +134,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 ? rule with { Priority = rule.Priority - 1 } : rule).ToArray();
             return settings with { Rules = remaining };
         }
-        var priorityToSwap = selected.Priority - 1;
+        var priorityToSwap = selected.Priority + (request.Command == "priority-up" ? -1 : 1);
         var adjacent = Array.FindIndex(rules, rule => rule.Destination == destination && rule.Priority == priorityToSwap);
         if (adjacent < 0) return settings;
         var updated = rules.ToArray();
