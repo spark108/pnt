@@ -101,6 +101,12 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         server.MapPost("/api/proxy/rules", (WebProxyRule rule, HttpContext context) => ChangeProxyRule("add", rule, context.RequestAborted));
         server.MapDelete("/api/proxy/rules", (string destination, string exit, HttpContext context) =>
             ChangeProxyRule("remove", new(destination, exit), context.RequestAborted));
+        server.MapPost("/api/proxy/rules/priority/{direction}", (string direction, WebProxyRule rule, HttpContext context) => direction switch
+        {
+            "up" => ChangeProxyRule("priority-up", rule, context.RequestAborted),
+            "down" => ChangeProxyRule("priority-down", rule, context.RequestAborted),
+            _ => Task.FromResult(Results.BadRequest(new { error = "Выберите направление изменения приоритета." }))
+        });
         server.MapPut("/api/proxy/enabled", (WebProxyEnabled input, HttpContext context) => input.Enabled is { } enabled
             ? ChangeProxy(new Message(ProxyControl.Local, Command: enabled ? "enable" : "disable"), context.RequestAborted)
             : Task.FromResult(Results.BadRequest(new { error = "Укажите состояние прокси." })));
