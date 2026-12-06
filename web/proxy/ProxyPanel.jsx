@@ -48,11 +48,11 @@ function RuleDialog({ dialog, exits, busy, error, onClose, onSave }) {
         ) : (
           <div className="form-fields">
             <label htmlFor="destination">Назначение</label>
-            <input id="destination" ref={focus} required maxLength={256} value={destination}
+            <input id="destination" ref={focus} required value={destination}
               onChange={event => setDestination(event.target.value)} disabled={busy}
               autoComplete="off" autoCapitalize="none" spellCheck={false}
               placeholder="*.example.org" aria-describedby="destination-hint" />
-            <p id="destination-hint" className="hint">Домен, маска поддоменов, IP-адрес или подсеть CIDR.</p>
+            <p id="destination-hint" className="hint">Домены, маски поддоменов, IP-адреса или подсети CIDR. Разделяйте адреса запятыми.</p>
             <label htmlFor="exit">Узел выхода</label>
             <select id="exit" required value={exit} onChange={event => setExit(event.target.value)} disabled={busy}>
               <option value="">Выберите узел</option>

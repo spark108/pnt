@@ -222,7 +222,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     {
         var destination = input.Destination?.Trim();
         var exit = input.Exit?.Trim();
-        if (destination is not { Length: > 0 and <= 256 } || exit is not { Length: > 0 and <= 64 })
+        if (string.IsNullOrEmpty(destination) || action != "add" && destination.Length > 256 || exit is not { Length: > 0 and <= 64 })
             return Results.BadRequest(new { error = "Укажите назначение и узел выхода." });
         if (input.Group is not null)
         {
