@@ -177,6 +177,8 @@ static class CommandLine
         Leaf("proxy disable", "Выключить проксирование, сохранив правила.");
         Leaf("proxy status", "Показать состояние проксирования на текущем узле.");
         Leaf("proxy trace", "Показать события проксирования в реальном времени.");
+        Leaf("proxy tracetest", "Показать исходящие TCP- и UDP-адреса локального процесса.",
+            [("pid", "Числовой ID процесса.")]);
         Group("proxy group", "Общие для кластера группы проксирования.");
         groups["proxy group"].Arguments.Add(proxyGroupName);
         Leaf("proxy group create", "Создать группу.", [("name", "Имя группы.")]);

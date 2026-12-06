@@ -92,6 +92,7 @@ static class App
         {
             if(a is ["_vpn-client", .. var clientArgs])return await VpnClientAgent.Run(clientArgs);
             LocalAccess.Demand();
+            if (a is ["proxy", "tracetest", var pid]) { await ProcessNetworkTrace.Run(pid); return 0; }
             if(a is ["_prepare-access"]){LocalAccess.Prepare();return 0;}
             if(a is ["_vpn-server-setup",var selection])return await VpnServerInstaller.Setup(selection);
 
