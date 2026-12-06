@@ -91,10 +91,64 @@ async function checkProxyPanel(url) {
     await london.getByRole('button', { name: /^Удалить выход/ }).click();
     await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
     await page.getByText('Правил пока нет.').waitFor();
+
+    const groups = page.getByRole('region', { name: 'Группы прокси' });
+    await groups.getByRole('button', { name: 'Создать группу' }).click();
+    await dialog.getByLabel('Имя группы').fill('Рабочие ресурсы');
+    await dialog.getByRole('button', { name: 'Создать', exact: true }).click();
+    const group = groups.locator('.proxy-group').filter({ hasText: 'Рабочие ресурсы' });
+    await group.locator('summary').click();
+    await group.getByRole('button', { name: 'Добавить адреса' }).click();
+    await dialog.getByLabel('Адреса группы').fill('godish.ru,127.0.0.1');
+    await save.click();
+    await dialog.getByRole('alert').waitFor();
+    await dialog.getByLabel('Адреса группы').fill('92.12.21.0/24,godish.ru,*.adm.ru');
+    await save.click();
+    await group.getByText('*.adm.ru', { exact: true }).waitFor();
+    await group.getByText('92.12.21.0/24', { exact: true }).waitFor();
+    await group.getByText('godish.ru', { exact: true }).waitFor();
+
+    async function assign(exit, targetId) {
+      await group.getByRole('button', { name: 'Назначить на узел' }).click();
+      const targetField = dialog.getByLabel('Узел применения');
+      assert.equal(await targetField.inputValue(), '');
+      if (targetId) {
+        await targetField.selectOption(targetId);
+        assert.equal(await dialog.getByLabel('Узел выхода').locator('option[value="' + targetId + '"]').count(), 0);
+      }
+      await dialog.getByLabel('Узел выхода').selectOption(exit);
+      const submitted = page.waitForRequest(req => new URL(req.url()).pathname === '/api/proxy/groups/nodes' && req.method() === 'POST');
+      await dialog.getByRole('button', { name: 'Назначить', exact: true }).click();
+      assert.deepEqual((await submitted).postDataJSON(), targetId ? { target: targetId, exit } : { exit });
+      await dialog.waitFor({ state: 'hidden' });
+    }
+    await assign('bbbbbbbbbbbbbbbb');
+    await group.getByRole('heading', { name: 'Amsterdam' }).waitFor();
+    await assign('cccccccccccccccc', 'bbbbbbbbbbbbbbbb');
+    await assign('dddddddddddddddd', 'bbbbbbbbbbbbbbbb');
+    const target = group.locator('.group-target').filter({ has: page.getByRole('heading', { name: 'Frankfurt' }) });
+    await target.getByRole('heading', { name: 'Frankfurt' }).waitFor();
+    await target.getByRole('button', { name: 'Поднять приоритет NAT node для узла Frankfurt' }).click();
+    await target.getByRole('listitem').first().getByText('Через NAT node').waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.screenshot({ path: '.test-data/proxy-groups-mobile.png' });
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await page.screenshot({ path: '.test-data/proxy-groups-desktop.png' });
+
+    await group.getByRole('button', { name: 'Снять назначение через NAT node для узла Frankfurt' }).click();
+    await dialog.getByRole('button', { name: 'Снять', exact: true }).click();
+    await target.getByText('Через NAT node').waitFor({ state: 'detached' });
+    await group.getByRole('button', { name: 'Удалить адрес godish.ru' }).click();
+    await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+    await group.getByText('godish.ru', { exact: true }).waitFor({ state: 'detached' });
+    await group.getByRole('button', { name: 'Удалить группу' }).click();
+    await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+    await groups.getByText('Групп пока нет.').waitFor();
+
     await page.getByRole('link', { name: 'К глобусу' }).click();
     await page.locator('#graph').waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS: proxy navigation, status, rule validation, add, priority controls, disable, confirmed removal and mobile layout.');
+    console.log('PASS: proxy rules, group creation and removal, batch addresses, remote assignments, priorities and mobile layout.');
   } finally {
     await browser.close();
   }
