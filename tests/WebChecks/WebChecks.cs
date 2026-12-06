@@ -78,10 +78,12 @@ static class WebChecks
         Assert(!GeoLocations.Public("192.168.1.1")&&!GeoLocations.Public("100.64.0.1")&&!GeoLocations.Public("::1")&&GeoLocations.Public("8.8.8.8"),"Private IP classification failed");
         await geo.Refresh(default);Assert(handler.Calls==1&&db.Self()!.Location?.Latitude==52.37,"Automatic geo lookup failed");
         await geo.Refresh(default);Assert(handler.Calls==1,"Geolocation was not cached");
-        db.Put(db.Self()! with{Location=new(10,20,true),Version=App.Now+1});
+        var located = db.Self()!;
+        db.Put(located with{Location=new(10,20,true),Version=located.Version+1});
         await geo.Refresh(default);Assert(handler.Calls==1&&geo.Get(db.Self()!)?.Latitude==10,"Manual location overwritten");
-        db.Set("geo:8.8.8.8","null");db.Put(db.Self()! with{Location=null,Version=App.Now+2});
-        handler.Before=()=>{db.Put(db.Self()! with{Location=new(52.37,4.89,true),Version=App.Now+3});return Task.CompletedTask;};
+        var manual = db.Self()!;
+        db.Set("geo:8.8.8.8","null");db.Put(manual with{Location=null,Version=manual.Version+1});
+        handler.Before=()=>{var latest=db.Self()!;db.Put(latest with{Location=new(52.37,4.89,true),Version=latest.Version+1});return Task.CompletedTask;};
         await geo.Refresh(default);Assert(db.Self()!.Location?.Manual==true,"In-flight lookup overwrote manual location");
         db.Put(new Node("bbbbbbbbbbbbbbbb","Frankfurt","1.1.1.1","test",App.Now,Location:new(50.11,8.68,true)));
         db.Put(new Node("cccccccccccccccc","London","9.9.9.9","test",App.Now,Location:new(51.51,-.13,true)));
@@ -90,10 +92,10 @@ static class WebChecks
         {
             var merge=typeof(Service).GetMethod("Merge",BindingFlags.NonPublic|BindingFlags.Instance)!;
             var replicaService=new Service(replica,cert);
-            merge.Invoke(replicaService,[new Message("sync",Nodes:db.Nodes().ToArray())]);
+            await (Task)merge.Invoke(replicaService,[new Message("sync",Nodes:db.Nodes().ToArray())])!;
             Assert(replica.Resolve(self)?.Location is {Manual:true,Latitude:52.37},"Membership synchronization lost manual location");
             var known=replica.Resolve(self)!;
-            merge.Invoke(replicaService,[new Message("sync",Nodes:[known with{Location=new(999,0,true),Version=known.Version+1}])]);
+            await (Task)merge.Invoke(replicaService,[new Message("sync",Nodes:[known with{Location=new(999,0,true),Version=known.Version+1}])])!;
             Assert(replica.Resolve(self)?.Location?.Latitude==52.37,"Invalid replicated location accepted");
         }
         db.PutTraffic(new(self,"bbbbbbbbbbbbbbbb",250000,125000,App.Now,5000));
@@ -124,7 +126,8 @@ static class WebChecks
             ionHandler.Leak=false;Assert(db.Cesium()!.Id==before.Id,"Failed API request modified configuration");
             using var replica=new Store(Path.Combine(folder,"ion-replica.db"));var replicaService=new Service(replica,cert);
             var sync=(Message)typeof(Service).GetMethod("Sync",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(new Service(db,cert),null)!;
-            typeof(Service).GetMethod("Merge",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(replicaService,[JsonSerializer.Deserialize<Message>(JsonSerializer.Serialize(sync,App.Json),App.Json)!]);
+            await (Task)typeof(Service).GetMethod("Merge",BindingFlags.NonPublic|BindingFlags.Instance)!
+                .Invoke(replicaService,[JsonSerializer.Deserialize<Message>(JsonSerializer.Serialize(sync,App.Json),App.Json)!])!;
             Assert(replica.Cesium()?.Token==MasterToken&&replica.Cesium()!.Assets.Length==5,"Cluster did not replicate ion configuration");
             replica.Set("self",self);
             await CesiumControl.Command(replica,["token","clear"],ionHttp);replica.PutCesium(before);
