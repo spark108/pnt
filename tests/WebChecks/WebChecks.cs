@@ -134,7 +134,7 @@ static class WebChecks
             Assert(replica.Cesium()!.Token.Length==0,"Stale gossip resurrected a removed token");
         }
         finally{Console.SetOut(originalOut);}
-        var panel=new WebPanel(db,cert,0,ionHttp);await panel.Refresh();
+        var panel=new WebPanel(db,cert,new ProxyService(db,cert),0,ionHttp);await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         try
         {

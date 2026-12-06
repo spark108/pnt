@@ -7,8 +7,11 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Pnt;
 
-sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
+sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService, int controlPort)
 {
+    public Service(Store db, X509Certificate2 cert, int controlPort = 442)
+        : this(db, cert, new ProxyService(db, cert), controlPort) { }
+
     public int ControlPort {get;private set;}=controlPort;
     readonly string id = Certificate.Id(cert);
     readonly Dictionary<string, TcpListener> listeners = new();
@@ -21,9 +24,9 @@ sealed class Service(Store db, X509Certificate2 cert,int controlPort=442)
     Task bootstrapWork = Task.CompletedTask;
     Task vpnWork = Task.CompletedTask;
     Task vpnUsageWork = Task.CompletedTask;
-    readonly WebPanel web = new(db, cert);
+    readonly WebPanel web = new(db, cert, proxyService);
     readonly TapService tap = new(db, cert);
-    readonly ProxyService proxy = new(db, cert);
+    readonly ProxyService proxy = proxyService;
     readonly ComponentCache components = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert);

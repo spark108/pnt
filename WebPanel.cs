@@ -12,8 +12,10 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Pnt;
 
 record RenameNode(string? Name);
+record WebProxyRule(string? Destination, string? Exit);
+record WebProxyEnabled(bool? Enabled);
 
-sealed class WebPanel(Store db, X509Certificate2 cert,int listenPort=8016,HttpClient? ionClient=null)
+sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int listenPort=8016,HttpClient? ionClient=null)
 {
     public const int Port = 8016;
     internal int ListeningPort {get;private set;}
@@ -84,6 +86,21 @@ sealed class WebPanel(Store db, X509Certificate2 cert,int listenPort=8016,HttpCl
         using var reader = new StreamReader(stream);
         var html = reader.ReadToEnd();
         server.MapGet("/", () => Results.Content(html, "text/html; charset=utf-8"));
+        server.MapGet("/api/proxy", async (HttpContext context) =>
+        {
+            var status = await proxy.Command(new Message(ProxyControl.Local, Command: "status"), context.RequestAborted);
+            var currentNode = db.Self();
+            var exits = db.Nodes().Where(node => !node.Removed && node.Id != currentNode?.Id)
+                .OrderBy(node => node.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(node => node.Id)
+                .Select(node => new { node.Id, node.Name, node.Ip });
+            return Results.Json(new { status, csrfToken, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, exits });
+        });
+        server.MapPost("/api/proxy/rules", (WebProxyRule rule, HttpContext context) => ChangeProxyRule("add", rule, context.RequestAborted));
+        server.MapDelete("/api/proxy/rules", (string destination, string exit, HttpContext context) =>
+            ChangeProxyRule("remove", new(destination, exit), context.RequestAborted));
+        server.MapPut("/api/proxy/enabled", (WebProxyEnabled input, HttpContext context) => input.Enabled is { } enabled
+            ? ChangeProxy(new Message(ProxyControl.Local, Command: enabled ? "enable" : "disable"), context.RequestAborted)
+            : Task.FromResult(Results.BadRequest(new { error = "Укажите состояние прокси." })));
         server.MapGet("/assets/cesium/{**path}",WebAssets.Cesium);
         server.MapGet("/assets/geography.json",WebAssets.Geography);
         server.MapGet("/api/cesium/ion/v1/assets/{asset:long}/endpoint",async (long asset,HttpContext context)=>
@@ -190,6 +207,24 @@ sealed class WebPanel(Store db, X509Certificate2 cert,int listenPort=8016,HttpCl
             Console.WriteLine($"pnt: web listening on HTTPS {ListeningPort}");
         }
         catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
+    }
+
+    Task<IResult> ChangeProxyRule(string action, WebProxyRule input, CancellationToken token)
+    {
+        var destination = input.Destination?.Trim();
+        var exit = input.Exit?.Trim();
+        if (destination is not { Length: > 0 and <= 256 } || exit is not { Length: > 0 and <= 64 })
+            return Task.FromResult(Results.BadRequest(new { error = "Укажите назначение и узел выхода." }));
+        if (action == "add" && db.Resolve(exit)?.Id != exit)
+            return Task.FromResult(Results.BadRequest(new { error = "Узел выхода недоступен." }));
+        return ChangeProxy(new Message(ProxyControl.Local, Name: destination, Via: exit, Command: action), token);
+    }
+
+    async Task<IResult> ChangeProxy(Message request, CancellationToken token)
+    {
+        try { return Results.Json(await proxy.Command(request, token, allowReplace: false)); }
+        catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
     object State()=>new
