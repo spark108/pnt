@@ -21,6 +21,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
     TaskCompletionSource? pendingRestart;
     bool running;
     volatile Network? current;
+    internal TapProxyPort? ProxyPort => current?.ProxyPort;
 
     internal Task Accept(Stream stream, Message message, CancellationToken token)
         => current is { } network ? network.Accept(stream, message, token) : Peer.Send(stream, new("tap-unavailable"));
@@ -256,12 +257,14 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
         readonly ConcurrentDictionary<string, Link> receivers = new(StringComparer.Ordinal);
         readonly ConcurrentDictionary<string, long> retry = new(StringComparer.Ordinal);
         volatile Snapshot snapshot = new([], [], [], []);
+        internal TapProxyPort ProxyPort { get; }
         internal Network(Store db, X509Certificate2 cert, string self, string epoch, IPAddress address, byte octet,
             TapAdapter adapter,
             ConcurrentDictionary<string, IPAddress> observed, Runtime? runtime)
         {
             this.db = db; this.cert = cert; this.self = self; this.epoch = epoch; this.address = address;
             this.octet = octet; this.adapter = adapter; this.observed = observed; this.runtime = runtime; prefix = address.GetAddressBytes()[..3];
+            ProxyPort = new TapProxyPort(adapter, address);
             var setting = Environment.GetEnvironmentVariable("PNT_TAP_PORT");
             var requestedPort = runtime?.Port ?? (setting is null ? 0 : int.TryParse(setting, out var number) && number is >= 0 and <= 65535
                 ? number : throw new IOException("PNT_TAP_PORT должен быть номером UDP-порта 0–65535."));
@@ -295,6 +298,7 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
             try { await await Task.WhenAny(jobs); }
             finally
             {
+                ProxyPort.Stop();
                 lifetime.Cancel();
                 try { await Task.WhenAll(jobs); } catch { }
             }
@@ -472,12 +476,14 @@ sealed class TapService(Store db, X509Certificate2 cert, TapService.Runtime? run
 
         async Task ReadTap(CancellationToken token)
         {
-            var buffer = new byte[TapAdapter.Mtu + 18];
+            var buffer = new byte[TapProxyPort.Mtu + 18];
             while (!token.IsCancellationRequested)
             {
                 var length = await adapter.Read(buffer, token);
                 if (length == 0) throw new IOException("TAP-адаптер отключён.");
-                if (length is < 14 or > TapAdapter.Mtu + 14 || !buffer.AsSpan(6, 6).SequenceEqual(adapter.Mac)) continue;
+                if (length is < 14 or > TapProxyPort.Mtu + 14 || !buffer.AsSpan(6, 6).SequenceEqual(adapter.Mac)) continue;
+                if (await ProxyPort.Offer(buffer.AsMemory(0, length), token)) continue;
+                if (length > TapAdapter.Mtu + 14) continue;
                 var state = snapshot;
                 var frame = buffer[..length];
                 if (TapWire.Destination(frame, prefix, octet) is not { } target || !state.Routes.TryGetValue(target, out var path) ||

@@ -12,6 +12,8 @@ internal abstract class TapAdapter : IAsyncDisposable
 {
     internal const int Mtu = 1120; // Leave room for the authenticated UDP envelope, even on 1280-byte outer paths.
     internal abstract byte[] Mac { get; }
+    internal virtual string? InterfaceName => null;
+    internal virtual Guid? InterfaceId => null;
     internal abstract ValueTask<int> Read(byte[] frame, CancellationToken token);
     internal abstract ValueTask Write(byte[] frame, CancellationToken token);
     public abstract ValueTask DisposeAsync();
@@ -72,9 +74,10 @@ internal abstract class TapAdapter : IAsyncDisposable
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
     }
 
-    sealed class Linux(SafeFileHandle file, byte[] mac) : TapAdapter
+    sealed class Linux(SafeFileHandle file, string name, byte[] mac) : TapAdapter
     {
         internal override byte[] Mac => mac;
+        internal override string InterfaceName => name;
         internal static async Task<Linux> Open(IPAddress ip, byte[] mac, CancellationToken token)
         {
             var fd = open("/dev/net/tun", 2 | 0x800 | 0x80000); // O_RDWR | O_NONBLOCK | O_CLOEXEC
@@ -92,7 +95,7 @@ internal abstract class TapAdapter : IAsyncDisposable
                 var ipv6 = $"/proc/sys/net/ipv6/conf/{name}/disable_ipv6";
                 if (File.Exists(ipv6)) await File.WriteAllTextAsync(ipv6, "1", token);
                 await Run(token, "ip", "-4", "address", "add", ip + "/24", "dev", name);
-                return new(file, mac);
+                return new(file, name, mac);
             }
             catch { file.Dispose(); throw; }
         }
@@ -130,6 +133,8 @@ internal abstract class TapAdapter : IAsyncDisposable
         const string ClassPath = @"SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}";
         static string AdapterName => Environment.GetEnvironmentVariable("PNT_TAP_ADAPTER") ?? "PNT TAP";
         internal override byte[] Mac => mac;
+        internal override Guid? InterfaceId => adapter;
+        internal override string InterfaceName => AdapterName;
         internal static Task RestartDevice(CancellationToken token) => WindowsTapInstaller.Restart(AdapterName, Driver, token);
         static Task<string> PowerShell(CancellationToken token, string script) =>
             Run(token, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';" + script);
