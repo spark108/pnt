@@ -84,6 +84,12 @@ static class ProxyControl
     {
         var self = Certificate.Id(certificate);
         var action = args[0];
+        string? exitFilter = null;
+        if (action == "list" && args.Length >= 3 && args[^2] == "--out")
+        {
+            exitFilter = db.Resolve(args[^1])?.Id ?? args[^1];
+            args = args[..^2];
+        }
         var target = action is "add" or "remove" && args.Length == 4 ? args[3] :
             action == "list" && args.Length == 2 ? args[1] : self;
         var destination = action is "add" or "remove" or "priority-up" or "priority-down" ? Normalize(args[1]) : null;
@@ -118,7 +124,8 @@ static class ProxyControl
             var status = reply.StoreData?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования.");
             if (action == "list")
             {
-                CliOutput.Table(["Назначение", "Узел выхода", "Приоритет"], status.Rules.Select(rule => new CliCell[]
+                var rules = status.Rules.Where(rule => exitFilter is null || rule.Exit.Equals(exitFilter, StringComparison.OrdinalIgnoreCase));
+                CliOutput.Table(["Назначение", "Узел выхода", "Приоритет"], rules.Select(rule => new CliCell[]
                     { rule.Destination, rule.Exit, rule.Priority.ToString(CultureInfo.InvariantCulture) }));
             }
             Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");

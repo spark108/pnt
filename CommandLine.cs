@@ -157,7 +157,8 @@ static class CommandLine
             [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-up");
         Leaf("proxy priority down", "Опустить выход на одну позицию для указанного назначения.",
             [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-down");
-        Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
+        Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")],
+            options: [("--out", "Показать правила только для указанного узла выхода.", false)]);
         Leaf("proxy enable", "Включить проксирование на текущем узле.");
         Leaf("proxy disable", "Выключить проксирование, сохранив правила.");
         Leaf("proxy status", "Показать состояние проксирования на текущем узле.");
