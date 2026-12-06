@@ -117,7 +117,10 @@ static class ProxyControl
             }
             var status = reply.StoreData?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования.");
             if (action == "list")
-                CliOutput.Table(["Назначение", "Узел выхода"], status.Rules.Select(rule => new CliCell[] { rule.Destination, rule.Exit }));
+            {
+                CliOutput.Table(["Назначение", "Узел выхода", "Приоритет"], status.Rules.Select(rule => new CliCell[]
+                    { rule.Destination, rule.Exit, rule.Priority.ToString(CultureInfo.InvariantCulture) }));
+            }
             Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");
             if (status.Error is not null)
             {
