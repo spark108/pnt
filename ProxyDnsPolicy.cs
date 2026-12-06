@@ -5,7 +5,7 @@ using System.Text;
 
 namespace Pnt;
 
-sealed class ProxyDnsPolicy(ProxyDns dns, bool resolved) : IAsyncDisposable
+sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink) : IAsyncDisposable
 {
     const string ResolvConf = "/etc/resolv.conf";
     const string ResolvedServers = "/run/systemd/resolve/resolv.conf";
@@ -14,13 +14,13 @@ sealed class ProxyDnsPolicy(ProxyDns dns, bool resolved) : IAsyncDisposable
     const string SavedPrefix = "# PNT proxy original DNS: ";
     static string WindowsState => Path.Combine(App.ConfigDir, "proxy", "dns-policy");
 
-    internal bool Running => dns.Running && (!OperatingSystem.IsLinux() || resolved || ResolverConfigured());
+    internal bool Running => dns.Running && (!OperatingSystem.IsLinux() || resolvedLink is not null || ResolverConfigured());
 
-    internal static async Task<ProxyDnsPolicy> Start(ProxyPlan plan, CancellationToken token)
+    internal static async Task<ProxyDnsPolicy> Start(ProxyPlan plan, TapProxyPort tap, CancellationToken token)
     {
         var windows = OperatingSystem.IsWindows();
         var resolved = OperatingSystem.IsLinux() && await IsResolved(token);
-        var interfaces = NetworkInterface.GetAllNetworkInterfaces().Where(adapter => adapter.Name != ProxyCapture.Device &&
+        var interfaces = NetworkInterface.GetAllNetworkInterfaces().Where(adapter => !tap.IsInterface(adapter) &&
             adapter.OperationalStatus == OperationalStatus.Up).Select(adapter => adapter.GetIPProperties()).ToArray();
         IEnumerable<IPAddress> servers = windows ? interfaces.SelectMany(adapter => adapter.DnsAddresses) :
             ReadServers(resolved && File.Exists(ResolvedServers) ? ResolvedServers : ResolvConf);
@@ -33,7 +33,7 @@ sealed class ProxyDnsPolicy(ProxyDns dns, bool resolved) : IAsyncDisposable
         var localClients = interfaces.SelectMany(adapter => adapter.UnicastAddresses).Select(item => item.Address)
             .Append(IPAddress.Loopback).Append(local).ToHashSet();
         var dns = new ProxyDns(plan, new IPEndPoint(local, 53), upstreams, localClients);
-        var policy = new ProxyDnsPolicy(dns, resolved);
+        var policy = new ProxyDnsPolicy(dns, tap, resolved ? tap.Name : null);
         try
         {
             if (windows)
@@ -55,11 +55,11 @@ sealed class ProxyDnsPolicy(ProxyDns dns, bool resolved) : IAsyncDisposable
             }
             else if (resolved)
             {
-                await ResolveCtl(token, "default-route", ProxyCapture.Device, "no");
-                await ResolveCtl(token, "dnssec", ProxyCapture.Device, "no");
-                await ResolveCtl(token, "dnsovertls", ProxyCapture.Device, "no");
-                await ResolveCtl(token, "dns", ProxyCapture.Device, ProxyPlan.LocalV4);
-                await ResolveCtl(token, ["domain", ProxyCapture.Device, .. plan.DnsSuffixes.Select(suffix => "~" + suffix)]);
+                await ResolveCtl(token, "default-route", tap.Name, "no");
+                await ResolveCtl(token, "dnssec", tap.Name, "no");
+                await ResolveCtl(token, "dnsovertls", tap.Name, "no");
+                await ResolveCtl(token, "dns", tap.Name, ProxyPlan.LocalV4);
+                await ResolveCtl(token, ["domain", tap.Name, .. plan.DnsSuffixes.Select(suffix => "~" + suffix)]);
                 await ResolveCtl(token, "flush-caches");
             }
             else if (OperatingSystem.IsLinux()) ConfigureResolvConf(install: true);
@@ -145,8 +145,8 @@ sealed class ProxyDnsPolicy(ProxyDns dns, bool resolved) : IAsyncDisposable
     {
         try
         {
-            if (resolved && NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.Name == ProxyCapture.Device))
-                await ResolveCtl(CancellationToken.None, "revert", ProxyCapture.Device);
+            if (resolvedLink is not null && tap.Active)
+                await ResolveCtl(CancellationToken.None, "revert", resolvedLink);
             await Cleanup(CancellationToken.None);
         }
         finally { await dns.DisposeAsync(); }

@@ -54,6 +54,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
         _ = Task.Run(Maintain);
         var tapWork = tap.Run(stop.Token);
+        proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
         try
         {

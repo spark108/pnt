@@ -16,7 +16,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval);
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
-    internal ComponentCache Components { get; } = new(db, certificate);
+    internal TapService? Tap { get; set; }
     readonly SemaphoreSlim mutations = new(1, 1);
     readonly ProxyPlan.DomainAddresses domainAddresses = new();
     readonly SemaphoreSlim sessions = new(256, 256);
@@ -121,11 +121,11 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             throw new ArgumentException("Правило для этого назначения уже есть.");
         var rules = settings.Rules.Where(rule => rule.Destination != destination).Append(new(destination, exit))
             .OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
-        _ = new ProxyPlan(rules, ProxyPlan.ProtectedAddresses(db));
+        _ = new ProxyPlan(rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort));
         return settings with { Rules = rules };
     }
 
-    ProxyPlan Plan(ProxySettings settings) => new(settings.Rules, ProxyPlan.ProtectedAddresses(db), Socket.OSSupportsIPv6);
+    ProxyPlan Plan(ProxySettings settings) => new(settings.Rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort), Socket.OSSupportsIPv6);
 
     async Task Apply(ProxySettings settings, CancellationToken token)
     {
@@ -138,7 +138,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         {
             if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
                 throw new IOException("Для проксирования требуется активное участие в кластере.");
-            var plan = new ProxyPlan(settings.Rules, ProxyPlan.ProtectedAddresses(db), Socket.OSSupportsIPv6, domainAddresses);
+            var plan = new ProxyPlan(settings.Rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort), Socket.OSSupportsIPv6, domainAddresses);
             runtime = await (testRuntime?.Start(plan, token) ?? ProxyRuntime.Start(this, plan, token));
         }
         applied = settings;
@@ -156,7 +156,13 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             else if (testRuntime is null)
             {
                 try { await ProxyDnsPolicy.Cleanup(CancellationToken.None); }
-                finally { await ProxyCapture.CleanupWindows(CancellationToken.None); }
+                finally
+                {
+                    await ProxyTapRoutes.CleanupWindows(CancellationToken.None);
+                    try { await ProxyCapture.CleanupWindows(CancellationToken.None); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    { Console.Error.WriteLine("pnt: proxy legacy adapter: " + e.Message); }
+                }
             }
         }
     }
@@ -312,7 +318,8 @@ sealed class ProxyRuntime : IAsyncDisposable
         {
             runtime.socks.Start(64);
             runtime.accept = runtime.Accept();
-            runtime.capture = await ProxyCapture.Start(plan, ((IPEndPoint)runtime.socks.LocalEndpoint).Port, runtime.password, service.Components, token);
+            var tap = service.Tap?.ProxyPort ?? throw new IOException("Адаптер PNT TAP не готов. Проверьте pnt tap status.");
+            runtime.capture = await ProxyCapture.Start(plan, tap, (IPEndPoint)runtime.socks.LocalEndpoint, runtime.password, token);
             return runtime;
         }
         catch

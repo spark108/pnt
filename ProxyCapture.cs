@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
@@ -137,68 +138,66 @@ sealed class ProxyPlan
         return null;
     }
 
-    internal static IPAddress[] ProtectedAddresses(Store db)
+    internal static IPAddress[] ProtectedAddresses(Store db, TapProxyPort? tap = null)
     {
         var self = db.Get("self") ?? "";
         return [IPAddress.Loopback, IPAddress.IPv6Loopback, IPAddress.Any, IPAddress.IPv6Any,
             .. db.Nodes().Where(node => !node.Removed)
                 .SelectMany(node => new[] { node.Ip, MultiplexPool.Address(self, node.Cert, node.Ip) })
                 .Select(address => IPAddress.TryParse(address, out var ip) ? ip : null).OfType<IPAddress>(),
-            .. NetworkInterface.GetAllNetworkInterfaces().Where(n => n.Name != ProxyCapture.Device)
+            .. NetworkInterface.GetAllNetworkInterfaces()
                 .SelectMany(n =>
                 {
                     var properties = n.GetIPProperties();
                     return properties.UnicastAddresses.Select(item => item.Address)
-                        .Concat(properties.GatewayAddresses.Select(item => item.Address));
+                        .Concat(properties.GatewayAddresses.Select(item => item.Address))
+                        .Where(address => tap?.IsInterface(n) != true || !ProxyTapRoutes.IsServiceAddress(address));
                 })];
     }
 }
 
-sealed class ProxyCapture(Process process) : IAsyncDisposable
+sealed class ProxyCapture(Process process, ProxyPlan plan, TapProxyPort tap, ProxyTapRoutes routes) : IAsyncDisposable
 {
-    internal const string Device = "pnt-proxy";
+    internal const string Device = "pnt-proxy"; // Legacy Windows adapter checkpoint.
     static string WindowsAdapterState => Path.Combine(App.ConfigDir, "proxy", "adapter-guid");
+    readonly CancellationTokenSource stop = new();
+    readonly Channel<byte[]> packets = Channel.CreateBounded<byte[]>(128);
+    Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask>? receiver;
+    Task read = Task.CompletedTask;
+    Task write = Task.CompletedTask;
     SafeFileHandle? job;
     ProxyDnsPolicy? dns;
-    internal bool Running => !process.HasExited && (dns?.Running ?? true);
+    internal bool Running => tap.Active && !process.HasExited && !read.IsCompleted && !write.IsCompleted && (dns?.Running ?? true);
 
-    internal static async Task<ProxyCapture> Start(ProxyPlan plan, int port, string password, ComponentCache cache, CancellationToken token)
+    internal static async Task<ProxyCapture> Start(ProxyPlan plan, TapProxyPort tap, IPEndPoint socks, string password, CancellationToken token)
     {
-        if (OperatingSystem.IsWindows()) await CleanupWindows(token);
-        await CheckRoutes(plan, token);
-        var executable = await ProxyDependency.Ensure(cache, token);
+        var routes = new ProxyTapRoutes(tap, plan);
+        var executable = await ProxyPacketHelper.Ensure(token);
         var info = new ProcessStartInfo(executable)
         {
-            WorkingDirectory = Path.GetDirectoryName(executable)!,
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
-        foreach (var argument in new[] { "-device", "tun://" + Device, "-proxy", $"socks5://pnt:{password}@127.0.0.1:{port}",
-            "-mtu", "1400", "-loglevel", "warn" }) info.ArgumentList.Add(argument);
-        if (NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.Name == Device))
-            throw new IOException($"Интерфейс {Device} уже существует.");
-        var child = Process.Start(info) ?? throw new IOException("Не удалось запустить tun2socks.");
-        var capture = new ProxyCapture(child);
+        info.ArgumentList.Add(socks.ToString());
+        info.ArgumentList.Add(password);
+        var child = Process.Start(info) ?? throw new IOException("Не удалось запустить обработчик пакетов прокси PNT.");
+        var capture = new ProxyCapture(child, plan, tap, routes);
         try
         {
             if (OperatingSystem.IsWindows()) capture.job = WindowsJob.Bind(child);
-            child.OutputDataReceived += (_, e) => { if (e.Data is { } line) Console.Error.WriteLine("pnt: proxy adapter: " + line.Replace(password, "***")); };
-            child.ErrorDataReceived += (_, e) => { if (e.Data is { } line) Console.Error.WriteLine("pnt: proxy adapter: " + line.Replace(password, "***")); };
-            child.BeginOutputReadLine();
+            child.ErrorDataReceived += (_, e) => { if (e.Data is { } line) Console.Error.WriteLine("pnt: proxy packets: " + line.Replace(password, "***")); };
             child.BeginErrorReadLine();
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            while (!NetworkInterface.GetAllNetworkInterfaces().Any(adapter => adapter.Name == Device))
-            {
-                if (!capture.Running) throw new IOException($"tun2socks завершился с кодом {child.ExitCode}.");
-                try { await Task.Delay(150, timeout.Token); }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                { throw new IOException($"Интерфейс {Device} не появился."); }
-            }
-            if (OperatingSystem.IsWindows()) await ConfigureWindows(plan, token);
-            else if (OperatingSystem.IsLinux()) await ConfigureLinux(plan, token);
-            else throw new PlatformNotSupportedException("Проксирование поддерживается на Linux и Windows.");
-            if (plan.DnsSuffixes.Length != 0) capture.dns = await ProxyDnsPolicy.Start(plan, token);
+            using var ready = CancellationTokenSource.CreateLinkedTokenSource(token);
+            ready.CancelAfter(TimeSpan.FromSeconds(10));
+            var greeting = new byte[2];
+            await child.StandardOutput.BaseStream.ReadExactlyAsync(greeting, ready.Token);
+            if (greeting[0] != 0 || greeting[1] != 0) throw new IOException("Обработчик пакетов прокси вернул неверный ответ.");
+            capture.receiver = capture.Receive;
+            tap.Attach(capture.receiver);
+            capture.read = capture.ReadPackets();
+            capture.write = capture.WritePackets();
+            await routes.Install(token);
+            if (plan.DnsSuffixes.Length != 0) capture.dns = await ProxyDnsPolicy.Start(plan, tap, token);
             ProxyHosts.Apply(plan.Hosts);
             return capture;
         }
@@ -209,101 +208,119 @@ sealed class ProxyCapture(Process process) : IAsyncDisposable
         }
     }
 
-    static async Task CheckRoutes(ProxyPlan plan, CancellationToken token)
+    ValueTask Receive(ReadOnlyMemory<byte> packet, CancellationToken token)
     {
-        IEnumerable<string?> existing;
-        if (OperatingSystem.IsWindows())
+        var span = packet.Span;
+        var destination = span.Length >= 20 && span[0] >> 4 == 4 ? new IPAddress(span.Slice(16, 4)) :
+            span.Length >= 40 && span[0] >> 4 == 6 ? new IPAddress(span.Slice(24, 16)) : null;
+        if (!stop.IsCancellationRequested && destination is not null && plan.Match(destination) is not null)
+            packets.Writer.TryWrite(packet.ToArray());
+        return ValueTask.CompletedTask;
+    }
+
+    async Task ReadPackets()
+    {
+        var stream = process.StandardOutput.BaseStream;
+        var length = new byte[2];
+        try
         {
-            var output = await TapAdapter.Run(token, TimeSpan.FromSeconds(15), "powershell.exe", "-NoProfile", "-NonInteractive",
-                "-Command", "$ErrorActionPreference='Stop'; Get-NetRoute -PolicyStore ActiveStore | ForEach-Object DestinationPrefix");
-            existing = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        }
-        else
-        {
-            var prefixes = new List<string?>();
-            foreach (var family in plan.Routes.Select(route => route.BaseAddress.AddressFamily).Distinct())
+            while (!stop.IsCancellationRequested && tap.Active)
             {
-                var output = await TapAdapter.Run(token, TimeSpan.FromSeconds(10), "ip", family == AddressFamily.InterNetwork ? "-4" : "-6",
-                    "-j", "route", "show", "table", "all");
-                using var routes = JsonDocument.Parse(output);
-                foreach (var entry in routes.RootElement.EnumerateArray())
-                    if (entry.TryGetProperty("dst", out var address)) prefixes.Add(address.GetString());
+                await stream.ReadExactlyAsync(length, stop.Token);
+                var size = BinaryPrimitives.ReadUInt16BigEndian(length);
+                if (size == 0 || size > TapProxyPort.Mtu) throw new IOException("Неверная длина пакета прокси PNT.");
+                var packet = new byte[size];
+                await stream.ReadExactlyAsync(packet, stop.Token);
+                if (packet[0] >> 4 is 4 or 6) await tap.Inject(packet, stop.Token);
             }
-            existing = prefixes;
         }
-        var networks = existing.OfType<string>().Select(ProxyControl.Network).OfType<IPNetwork>().ToArray();
-        foreach (var route in plan.Routes)
-            if (networks.Any(network => network.BaseAddress.AddressFamily == route.BaseAddress.AddressFamily &&
-                network.PrefixLength >= route.PrefixLength && route.Contains(network.BaseAddress)))
-                throw new IOException($"Маршрут прокси {route} пересекается с действующим системным маршрутом.");
+        catch (Exception e) when (e is IOException or OperationCanceledException)
+        {
+            if (!stop.IsCancellationRequested && tap.Active) Console.Error.WriteLine("pnt: proxy packets: " + e.Message);
+        }
     }
 
-    static async Task ConfigureLinux(ProxyPlan plan, CancellationToken token)
+    async Task WritePackets()
     {
-        Task<string> Ip(params string[] args) => TapAdapter.Run(token, TimeSpan.FromSeconds(10), "ip", args);
-        await Ip("link", "set", "dev", Device, "up");
-        if (plan.Routes.Any(route => route.BaseAddress.AddressFamily == AddressFamily.InterNetwork))
-            await Ip("-4", "address", "add", ProxyPlan.LocalV4 + "/32", "dev", Device);
-        if (plan.Routes.Any(route => route.BaseAddress.AddressFamily == AddressFamily.InterNetworkV6))
-            await Ip("-6", "address", "add", ProxyPlan.LocalV6 + "/128", "dev", Device, "nodad");
-        foreach (var route in plan.Routes)
-            await Ip(route.BaseAddress.AddressFamily == AddressFamily.InterNetwork ? "-4" : "-6", "route", "add",
-                route.ToString(), "dev", Device);
-    }
-
-    static async Task ConfigureWindows(ProxyPlan plan, CancellationToken token)
-    {
-        var adapter = NetworkInterface.GetAllNetworkInterfaces().Single(item => item.Name == Device);
-        await File.WriteAllTextAsync(WindowsAdapterState, Guid.Parse(adapter.Id).ToString("D"), token);
-        var commands = new List<string>
+        var stream = process.StandardInput.BaseStream;
+        var buffer = new byte[2 + TapProxyPort.Mtu];
+        try
         {
-            "$ErrorActionPreference='Stop'",
-            $"$index=(Get-NetAdapter -Name '{Device}' | Where-Object InterfaceGuid -eq '{{{Guid.Parse(adapter.Id):D}}}').ifIndex"
-        };
-        foreach (var family in plan.Routes.GroupBy(route => route.BaseAddress.AddressFamily))
-        {
-            var v4 = family.Key == AddressFamily.InterNetwork;
-            commands.Add($"New-NetIPAddress -InterfaceIndex $index -IPAddress '{(v4 ? ProxyPlan.LocalV4 : ProxyPlan.LocalV6)}' -PrefixLength {(v4 ? 32 : 128)} -PolicyStore ActiveStore | Out-Null");
-            commands.Add($"foreach ($route in '{string.Join(',', family)}'.Split(',')) {{ " +
-                "if (Get-NetRoute -DestinationPrefix $route -PolicyStore ActiveStore -ErrorAction SilentlyContinue) { throw ('Маршрут уже существует: '+$route) }; " +
-                $"New-NetRoute -DestinationPrefix $route -InterfaceIndex $index -NextHop '{(v4 ? "0.0.0.0" : "::")}' -RouteMetric 1 -PolicyStore ActiveStore | Out-Null }}");
+            await foreach (var packet in packets.Reader.ReadAllAsync(stop.Token))
+            {
+                BinaryPrimitives.WriteUInt16BigEndian(buffer, (ushort)packet.Length);
+                packet.CopyTo(buffer, 2);
+                await stream.WriteAsync(buffer.AsMemory(0, packet.Length + 2), stop.Token);
+                await stream.FlushAsync(stop.Token);
+            }
         }
-        await TapAdapter.Run(token, TimeSpan.FromSeconds(35), "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", string.Join(';', commands));
+        catch (Exception e) when (e is IOException or OperationCanceledException)
+        {
+            if (!stop.IsCancellationRequested && tap.Active) Console.Error.WriteLine("pnt: proxy packets: " + e.Message);
+        }
     }
 
     internal static async Task CleanupWindows(CancellationToken token)
     {
         if (!OperatingSystem.IsWindows() || !File.Exists(WindowsAdapterState)) return;
         ProxyDependency.PrepareWindowsDirectory(Path.GetDirectoryName(WindowsAdapterState)!);
-        if (!Guid.TryParse(await File.ReadAllTextAsync(WindowsAdapterState, token), out var id))
-            throw new IOException("Повреждена запись об интерфейсе прокси PNT.");
-        var script = $"$ErrorActionPreference='Stop';$a=Get-NetAdapter -IncludeHidden | Where-Object InterfaceGuid -eq '{{{id:D}}}';" +
-            "$a | ForEach-Object { if ($_.Name -ne 'pnt-proxy' -or !$_.PnPDeviceID) { throw 'Не удалось подтвердить принадлежность интерфейса PNT' }; " +
-            "pnputil.exe /remove-device $_.PnPDeviceID; if ($LASTEXITCODE -ne 0) { throw 'Не удалось удалить интерфейс PNT' } }";
-        await TapAdapter.Run(token, TimeSpan.FromSeconds(20), "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script);
+        var state = await File.ReadAllLinesAsync(WindowsAdapterState, token);
+        var device = state.Length == 2 ? state[1] : Device;
+        if (state.Length is not (1 or 2) || !Guid.TryParse(state[0], out var id) ||
+            (device != Device && (!device.StartsWith(Device + "-", StringComparison.Ordinal) ||
+                !int.TryParse(device.AsSpan(Device.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out _))))
+            throw new IOException("Повреждена запись об устаревшем интерфейсе прокси PNT.");
+        await TapAdapter.Run(token, TimeSpan.FromSeconds(20), "powershell.exe", "-NoProfile", "-NonInteractive",
+            "-Command", WindowsRemovalScript(id, device, onlyDisconnected: false));
         File.Delete(WindowsAdapterState);
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        try { if (dns is not null) await dns.DisposeAsync(); }
-        finally { await DisposeAdapter(); }
-    }
+    internal static string WindowsRemovalScript(Guid id, string device, bool onlyDisconnected) => $$"""
+        $ErrorActionPreference = 'Stop'
+        $networkClass = '{4d36e972-e325-11ce-bfc1-08002be10318}'
+        $connection = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Network\$networkClass\{{id:B}}\Connection" -ErrorAction SilentlyContinue
+        if (!$connection) { return }
+        $instance = $connection.PnpInstanceID
+        if ($connection.Name -ne '{{device}}' -or $instance -notmatch '^SWD\\Wintun\\\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}$') {
+            throw 'Не удалось подтвердить принадлежность интерфейса PNT.'
+        }
+        $devices = @(Get-PnpDevice -Class Net | Where-Object InstanceId -eq $instance)
+        if ($devices.Count -eq 0) { return }
+        if ($devices.Count -ne 1 -or $devices[0].FriendlyName -ne 'tun2socks Tunnel') {
+            throw 'Не удалось подтвердить, что устройство Wintun принадлежит прокси PNT.'
+        }
+        if ({{(onlyDisconnected ? "$true" : "$false")}} -and $devices[0].Present -ne $false) {
+            throw 'Интерфейс {{device}} уже занят подключённым устройством Wintun.'
+        }
+        pnputil.exe /remove-device $instance
+        if ($LASTEXITCODE -ne 0) { throw "Не удалось удалить интерфейс PNT (код pnputil $LASTEXITCODE)." }
+        """;
 
-    async Task DisposeAdapter()
+    public async ValueTask DisposeAsync()
     {
         try
         {
+            try { if (dns is not null) await dns.DisposeAsync(); }
+            finally { await routes.DisposeAsync(); }
+        }
+        finally
+        {
+            if (receiver is not null) tap.Detach(receiver);
+            packets.Writer.TryComplete();
+            stop.Cancel();
             if (job is not null) job.Dispose();
             else if (!process.HasExited)
             {
                 try { process.Kill(entireProcessTree: true); }
                 catch (InvalidOperationException) when (process.HasExited) { }
             }
-            await process.WaitForExitAsync();
-            await CleanupWindows(CancellationToken.None);
+            try
+            {
+                await process.WaitForExitAsync();
+                await Task.WhenAll(read, write);
+            }
+            finally { process.Dispose(); stop.Dispose(); }
         }
-        finally { process.Dispose(); }
     }
 }
 
