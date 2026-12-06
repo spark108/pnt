@@ -65,11 +65,25 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             return;
         }
         Message response;
+        try
+        {
+            var status = await Command(request, token);
+            response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
+        }
+        catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
+        {
+            response = new Message("proxy-result", RequestId: request.RequestId, Error: e.Message);
+        }
+        await Peer.Send(stream, response, token);
+    }
+
+    internal async Task<ProxyStatus> Command(Message request, CancellationToken token, bool allowReplace = true)
+    {
         await mutations.WaitAsync(token);
         try
         {
             var settings = ProxyControl.Read(db);
-            var next = Change(settings, request);
+            var next = Change(settings, request, allowReplace);
             if (next != settings)
             {
                 if (next.Enabled) _ = Plan(next);
@@ -80,18 +94,12 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 try { await Apply(next, token); }
                 catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
             }
-            var status = new ProxyStatus(next.Enabled, runtime is { Running: true } ? applied!.Rules.Length : 0, next.Rules, failure);
-            response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
-        }
-        catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
-        {
-            response = new Message("proxy-result", RequestId: request.RequestId, Error: e.Message);
+            return new ProxyStatus(next.Enabled, runtime is { Running: true } ? applied!.Rules.Length : 0, next.Rules, failure);
         }
         finally { mutations.Release(); }
-        await Peer.Send(stream, response, token);
     }
 
-    ProxySettings Change(ProxySettings settings, Message request)
+    ProxySettings Change(ProxySettings settings, Message request, bool allowReplace)
     {
         if (request.Command is "status" or "list") return settings;
         if (request.Command == "disable") return settings with { Enabled = false };
@@ -109,6 +117,8 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 throw new ArgumentException("Такое правило проксирования не найдено.");
             return settings with { Rules = settings.Rules.Where(rule => rule.Destination != destination).ToArray() };
         }
+        if (!allowReplace && settings.Rules.Any(rule => rule.Destination == destination))
+            throw new ArgumentException("Правило для этого назначения уже есть.");
         var rules = settings.Rules.Where(rule => rule.Destination != destination).Append(new(destination, exit))
             .OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
         _ = new ProxyPlan(rules, ProxyPlan.ProtectedAddresses(db));
