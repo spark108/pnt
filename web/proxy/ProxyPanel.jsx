@@ -28,7 +28,7 @@ function RuleDialog({ dialog, exits, busy, error, onClose, onSave }) {
 
   function submit(event) {
     event.preventDefault();
-    onSave(removing ? dialog.rule : { destination: destination.trim(), exit });
+    onSave(removing ? { destination: dialog.rule.destination, exit: dialog.rule.exit } : { destination: destination.trim(), exit });
   }
 
   return (
@@ -39,7 +39,7 @@ function RuleDialog({ dialog, exits, busy, error, onClose, onSave }) {
       <form onSubmit={submit} aria-busy={busy}>
         <h2 id="rule-title">{removing ? 'Удалить правило?' : 'Новое правило'}</h2>
         {removing ? (
-          <p className="dialog-copy">Правило для <strong className="destination">{dialog.rule.destination}</strong> будет удалено.</p>
+          <p className="dialog-copy">Для <strong className="destination">{dialog.rule.destination}</strong> будет удалён выход через {exits.find(node => node.id === dialog.rule.exit)?.name ?? dialog.rule.exit}.</p>
         ) : (
           <div className="form-fields">
             <label htmlFor="destination">Назначение</label>
@@ -153,6 +153,7 @@ function ProxyPanel() {
     : <p className="muted" role="status">Загрузка настроек…</p>;
 
   const { status, exits, node } = data;
+  const destinationCount = new Set(status.rules.map(rule => rule.destination)).size;
   const stateLabel = status.enabled ? (status.error ? 'Ошибка запуска' : 'Включено') : 'Выключено';
   return (
     <>
@@ -164,7 +165,7 @@ function ProxyPanel() {
             <p className="status-detail" role="status">
               <span className={'dot ' + (status.error ? 'warning' : status.enabled ? 'on' : '')} aria-hidden="true" />
               {pending && !dialog ? 'Применяем настройки…' : stateLabel}
-              {status.enabled && <span className="active-count">· Активно {status.active} из {status.rules.length}</span>}
+              {status.enabled && <span className="active-count">· Активно {status.active} из {destinationCount}</span>}
             </p>
           </div>
           <button type="button" className="switch" role="switch" aria-label="Проксирование"
@@ -189,13 +190,14 @@ function ProxyPanel() {
           <ul className="rules">
             {status.rules.map(rule => {
               const exit = exits.find(node => node.id === rule.exit);
+              const exitName = exit?.name ?? rule.exit;
               return (
-                <li key={rule.destination}>
+                <li key={`${rule.destination}/${rule.exit}`}>
                   <div className="rule-details">
                     <strong className="destination">{rule.destination}</strong>
-                    <p className="muted" title={rule.exit}>Через {exit?.name ?? rule.exit}</p>
+                    <p className="muted" title={rule.exit}>Через {exitName} · Приоритет {rule.priority}</p>
                   </div>
-                  <button className="remove" disabled={pending} aria-label={'Удалить правило ' + rule.destination}
+                  <button className="remove" disabled={pending} aria-label={`Удалить выход для ${rule.destination} через ${exitName}`}
                     onClick={() => openDialog({ mode: 'remove', rule })}>Удалить</button>
                 </li>
               );
