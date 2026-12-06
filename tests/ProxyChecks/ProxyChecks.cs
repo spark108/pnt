@@ -75,7 +75,7 @@ static class ProxyChecks
                 await CheckWindowsHostsSharing(directory.FullName);
             }
             await CheckTransport(directory.FullName);
-            Console.WriteLine("PASS: shared TAP UDP bridge, proxy CLI, DNS, legacy hosts migration, signed remote rules, exit priorities and TCP/UDP failover, trace and cluster cache");
+            Console.WriteLine("PASS: proxy CLI, DNS, exit priorities, TCP/UDP failover, replicated proxy groups, trace and cluster cache");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -507,11 +507,15 @@ static class ProxyChecks
                 var rejected = await Peer.Read(unsigned.Stream, token);
                 Check(rejected?.Type == "error", "Unsigned proxy command accepted");
             }
-            async Task<ProxyStatus> Remote(Message message)
+            async Task<Message> RemoteReply(Message message)
             {
                 using var peer = await route.Connect(exit.Id, cancellation: token);
                 var sent = await ProxyControl.Send(peer, message, a, token);
-                var result = await RouteTransport.ReadResult(peer, sent.RequestId, TimeSpan.FromSeconds(3), token);
+                return await RouteTransport.ReadResult(peer, sent.RequestId, TimeSpan.FromSeconds(3), token);
+            }
+            async Task<ProxyStatus> Remote(Message message)
+            {
+                var result = await RemoteReply(message);
                 Check(result.Type == "proxy-result" && result.Error is null, result.Error ?? "Remote proxy operation failed");
                 return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
             }
@@ -561,6 +565,21 @@ static class ProxyChecks
             }
             await Remote(request with { Command = "remove", Via = backup.Id });
             Check((await Remote(request with { Command = "remove", Via = third.Id })).Rules.Length == 0, "Remote rule not removed");
+            const string destinations = "92.12.21.47/24, Godish.RU., *.adm.ru, godish.ru";
+            await ProxyControl.Command(exitDb, b, ["add", destinations, original.Id], port);
+            var bulk = await Remote(request with { Name = destinations });
+            Check(bulk.Rules.Select(rule => rule.Destination).SequenceEqual(["*.adm.ru", "92.12.21.0/24", "godish.ru"]) &&
+                bulk.Rules.All(rule => rule.Exit == original.Id && rule.Priority == 1), "Comma-separated proxy rules were not normalized or deduplicated");
+            var withBackup = await Remote(request with { Name = "godish.ru, extra.example", Via = backup.Id });
+            Check(withBackup.Rules.Any(rule => rule is { Destination: "godish.ru", Exit: "aaaaaaaaaaaaaaaa", Priority: 2 }) &&
+                withBackup.Rules.Any(rule => rule is { Destination: "extra.example", Priority: 1 }), "Batch add assigned incorrect priorities");
+            foreach (var invalid in new[] { "new.example,,unused.example", "new.example,127.0.0.1" })
+            {
+                Check((await RemoteReply(request with { Name = invalid })).Error is not null, "Invalid proxy batch was accepted");
+                Check((await Remote(request with { Command = "list" })).Rules.SequenceEqual(withBackup.Rules), "Invalid proxy batch saved partial rules");
+            }
+            foreach (var rule in withBackup.Rules)
+                await Remote(request with { Command = "remove", Name = rule.Destination, Via = rule.Exit });
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
             {
                 await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "enable"), token);
@@ -571,6 +590,7 @@ static class ProxyChecks
             await CheckTcp(source, exit.Id, token);
             await CheckUdp(source, exit.Id, token);
             await CheckComponentCache(sourceDb, exitDb, a, b, root, token);
+            await CheckGroups(sourceDb, exitDb, a, b, route, backup.Id, port, hosts, token);
             await CheckActivationTimeout(sourceDb, a, exit.Id, root, token);
         }
         finally
@@ -579,6 +599,95 @@ static class ProxyChecks
             MultiplexPool.CloseLocal(original.Id);
             await Task.WhenAll(serviceWork, adopted).WaitAsync(TimeSpan.FromSeconds(10));
         }
+    }
+
+    static async Task CheckGroups(Store source, Store receiver, System.Security.Cryptography.X509Certificates.X509Certificate2 sourceCert,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 receiverCert, RouteTransport route,
+        string backup, int port, string hosts, CancellationToken token)
+    {
+        const string name = "Test Group";
+        var sourceId = Certificate.Id(sourceCert);
+        var receiverId = Certificate.Id(receiverCert);
+        var commands = new string[][]
+        {
+            ["proxy", "group", "create", name],
+            ["proxy", "group", name, "address", "add", "*.group.example, 203.0.113.7/28, *.GROUP.EXAMPLE."],
+            ["proxy", "group", name, "node", "add", receiverId, sourceId],
+            ["proxy", "group", name, "node", "add", backup, sourceId],
+            ["proxy", "group", name, "node", "add", backup],
+            ["proxy", "group", name, "node", "priority", "up", backup, sourceId],
+            ["proxy", "group", name, "node", "priority", "up", backup, sourceId],
+            ["proxy", "group", name, "node", "priority", "down", receiverId, sourceId],
+            ["proxy", "priority", "down", "Group: Test Group", backup],
+        };
+        var output = new StringWriter();
+        var console = Console.Out;
+        Console.SetOut(output);
+        try
+        {
+            foreach (var command in commands)
+                Check(await CommandLine.Run(command, async args =>
+                {
+                    await ProxyControl.Command(receiver, receiverCert, args[1..], port);
+                    return 0;
+                }, true) == 0, "Group CLI failed: " + string.Join(' ', command));
+            await ProxyControl.Command(receiver, receiverCert, ["group", name, "address", "list"], port);
+            await ProxyControl.Command(receiver, receiverCert, ["group", name, "node", "list"], port);
+            await ProxyControl.Command(receiver, receiverCert, ["list"], port);
+        }
+        finally { Console.SetOut(console); }
+        Check(output.ToString().Contains("*.group.example") && output.ToString().Contains(sourceId) &&
+            output.ToString().Contains("Group: Test Group"), "Groups missing from CLI tables");
+        var savedGroups = receiver.Get("proxy_groups");
+        try
+        {
+            await ProxyControl.Command(receiver, receiverCert, ["group", name, "address", "add", "new.example,127.0.0.1"], port);
+            throw new InvalidOperationException("Invalid group batch was accepted");
+        }
+        catch (IOException) { }
+        Check(receiver.Get("proxy_groups") == savedGroups, "Invalid group batch saved partial addresses");
+
+        async Task Sync()
+        {
+            using var peer = await route.Connect(receiverId, cancellation: token);
+            var request = await RouteTransport.SendTask(peer, new Message("sync", sourceId, ProxyGroups: source.ProxyGroupSnapshot()));
+            var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(3), token);
+            Check(reply.Type == "sync" && reply.ProxyGroups is { Length: 1 }, "Group state missing from PNT sync");
+            source.MergeProxyGroups(reply.ProxyGroups);
+        }
+        await Sync();
+        var initial = source.ProxyGroupSnapshot().Single();
+        Check(initial.Targets.Single(target => target.Node == sourceId).Exits.SequenceEqual([backup, receiverId]) &&
+            initial.Targets.Single(target => target.Node == receiverId).Exits.SequenceEqual([backup]), "Targets shared priorities unexpectedly");
+        ProxyPlan? plan = null;
+        var local = new ProxyService(source, sourceCert, new((candidate, _) =>
+        {
+            plan = candidate;
+            return Task.FromException<ProxyRuntime>(new IOException("Group plan fixture"));
+        }, hosts, TimeSpan.FromSeconds(15), () => []));
+        var status = await local.Command(new(ProxyControl.Local, Command: "enable"), token);
+        Check(status.Rules is [{ Destination: "Group: Test Group", Priority: 1 }, { Group: name, Priority: 2 }] &&
+            status.Destinations == 2 && plan is not null && plan.TryResolve("api.group.example", false, out _) &&
+            plan.ExitsFor("203.0.113.0/28").Select(rule => rule.Exit).SequenceEqual([backup, receiverId]),
+            "Group did not build DNS and CIDR routes with ordered exits");
+
+        await local.GroupCommand(new(ProxyControl.Local, Name: name, Host: "parallel.example", Command: "group-address-add"), token);
+        await ProxyControl.Command(receiver, receiverCert, ["group", name, "address", "remove", "*.group.example"], port);
+        await Sync();
+        await local.Command(new(ProxyControl.Local, Command: "enable"), token);
+        Check(plan is not null && !plan.TryResolve("api.group.example", false, out _) &&
+            plan.TryResolve("parallel.example", false, out _), "Concurrent edits to different group addresses did not merge");
+
+        await ProxyControl.Command(receiver, receiverCert, ["group", name, "node", "remove", backup, sourceId], port);
+        await Sync();
+        Check(ProxyGroups.Rows(source.ProxyGroupSnapshot(), sourceId) is [{ Priority: 1 } remaining] && remaining.Exit == receiverId &&
+            ProxyGroups.Rows(source.ProxyGroupSnapshot(), receiverId) is [{ Priority: 1 } other] && other.Exit == backup,
+            "Removing an exit changed another target or left a gap in the priorities");
+        await ProxyControl.Command(receiver, receiverCert, ["group", "remove", name], port);
+        await Sync();
+        Check(!source.MergeProxyGroups([initial]) &&
+            (await local.Command(new(ProxyControl.Local, Command: "disable"), token)).Rules.Length == 0,
+            "A stale group snapshot restored deleted assignments");
     }
 
     static async Task CheckComponentCache(Store source, Store exit,
