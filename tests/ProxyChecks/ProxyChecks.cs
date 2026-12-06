@@ -38,11 +38,9 @@ static class ProxyChecks
             Check(plan.Match(IPAddress.Parse("10.20.30.40"))?.Rule.Exit == "specific", "Longest prefix selection");
             Check(plan.Match(IPAddress.Parse("2001:db8::1"))?.Rule.Exit == "ipv6", "IPv6 matching");
             Check(plan.Match(IPAddress.Parse("10.21.30.40")) is null, "Unmatched address");
-            Check(plan.Hosts.Count() == 2 && plan.Hosts.All(host => plan.Match(host.Address)?.Host == "www.spark108.ru"),
+            Check(plan.TryResolve("www.spark108.ru", assignAddress: true, out var resolved) &&
+                resolved.Length == 2 && resolved.All(address => plan.Match(address)?.Host == "www.spark108.ru"),
                 "Domain mapping for both address families");
-            var original = "127.0.0.1 localhost\r\n# untouched\r\n";
-            var updated = ProxyHosts.Update(original, plan.Hosts.ToArray());
-            Check(ProxyHosts.Update(updated, []) == original, "Restoring the original hosts entries");
             try
             {
                 _ = new ProxyPlan(rules, [IPAddress.Parse("10.20.30.40")]);
@@ -282,8 +280,10 @@ static class ProxyChecks
         var addresses = new ProxyPlan.DomainAddresses();
         var plan = new ProxyPlan([new(mask, "wildcard"), new("*.internal.spark108.ru", "specific"),
             new("www.internal.spark108.ru", "exact")], [], domains: addresses);
-        Check(plan.Hosts.Length == 2, "Wildcard added a static hosts entry");
-        Check(plan.DnsSuffixes.SequenceEqual(["internal.spark108.ru", "spark108.ru"]), "DNS suffix order");
+        Check(ProxyDnsPolicy.Namespaces(plan, windows: true).SequenceEqual(
+            ["www.internal.spark108.ru", ".internal.spark108.ru", ".spark108.ru"]), "NRPT must distinguish exact names and suffixes");
+        Check(ProxyDnsPolicy.Namespaces(plan, windows: false).SequenceEqual(
+            ["~www.internal.spark108.ru", "~internal.spark108.ru", "~spark108.ru"]), "systemd-resolved must route DNS for exact names and suffixes");
         using var upstream = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = timeout.Token;

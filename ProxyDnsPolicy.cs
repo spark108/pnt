@@ -31,7 +31,7 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
         if (!windows && !resolved && upstreams.Length == 0)
             throw new IOException("Не найден исходный DNS-сервер в /etc/resolv.conf для запросов вне правил PNT.");
         var localClients = interfaces.SelectMany(adapter => adapter.UnicastAddresses).Select(item => item.Address)
-            .Append(IPAddress.Loopback).Append(local).ToHashSet();
+            .Append(IPAddress.Loopback).Append(tap.Address).Append(local).ToHashSet();
         var dns = new ProxyDns(plan, new IPEndPoint(local, 53), upstreams, localClients);
         var policy = new ProxyDnsPolicy(dns, tap, resolved ? tap.Name : null);
         try
@@ -40,13 +40,13 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
             {
                 ProxyDependency.PrepareWindowsDirectory(Path.GetDirectoryName(WindowsState)!);
                 File.WriteAllText(WindowsState, WindowsTag);
-                foreach (var suffixes in plan.DnsSuffixes.Chunk(64))
+                foreach (var names in Namespaces(plan, windows: true).Chunk(64))
                 {
-                    var namespaces = string.Join(',', suffixes.Select(suffix => $"'.{suffix}'"));
+                    var namespaces = string.Join(',', names.Select(name => $"'{name}'"));
                     await Windows(token, $"$names=@({namespaces});$previous=Get-DnsClientNrptRule;" +
                         "foreach ($name in $names) { if ($previous | Where-Object { $_.Namespace -contains $name -and $_.Comment -ne '" +
                         WindowsTag + "' }) { throw ('В NRPT уже существует правило для '+$name) } };" +
-                        $"Add-DnsClientNrptRule -Namespace $names -NameServers '{ProxyPlan.LocalV4}' -Comment '{WindowsTag}';" +
+                        $"Add-DnsClientNrptRule -Namespace $names -NameServers '{ProxyPlan.LocalV4}' -NameEncoding Punycode -Comment '{WindowsTag}';" +
                         "$effective=Get-DnsClientNrptPolicy -Effective;" +
                         $"foreach ($name in $names) {{ if (!($effective | Where-Object {{ $_.Namespace -contains $name -and $_.NameServers -contains '{ProxyPlan.LocalV4}' }})) " +
                         "{ throw ('Политика DNS PNT не применяется для '+$name) } };");
@@ -59,7 +59,7 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
                 await ResolveCtl(token, "dnssec", tap.Name, "no");
                 await ResolveCtl(token, "dnsovertls", tap.Name, "no");
                 await ResolveCtl(token, "dns", tap.Name, ProxyPlan.LocalV4);
-                await ResolveCtl(token, ["domain", tap.Name, .. plan.DnsSuffixes.Select(suffix => "~" + suffix)]);
+                await ResolveCtl(token, ["domain", tap.Name, .. Namespaces(plan, windows: false)]);
                 await ResolveCtl(token, "flush-caches");
             }
             else if (OperatingSystem.IsLinux()) ConfigureResolvConf(install: true);
@@ -71,6 +71,11 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
             throw;
         }
     }
+
+    internal static IEnumerable<string> Namespaces(ProxyPlan plan, bool windows) =>
+        plan.DnsRules.Select(rule => windows
+            ? rule.StartsWith("*.", StringComparison.Ordinal) ? rule[1..] : rule
+            : "~" + (rule.StartsWith("*.", StringComparison.Ordinal) ? rule[2..] : rule)).Distinct(StringComparer.Ordinal);
 
     static Task<string> Windows(CancellationToken token, string script) =>
         TapAdapter.Run(token, TimeSpan.FromSeconds(20), "powershell.exe", "-NoProfile", "-NonInteractive",

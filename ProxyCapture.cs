@@ -31,8 +31,7 @@ sealed class ProxyPlan
     readonly DomainAddresses domains;
     readonly bool ipv6;
     internal IPNetwork[] Routes { get; }
-    internal (IPAddress Address, string Name)[] Hosts { get; }
-    internal string[] DnsSuffixes { get; }
+    internal string[] DnsRules { get; }
     internal const string LocalV4 = "198.18.0.1";
     internal const string LocalV6 = "fd86:706e:7470::1";
     static readonly IPNetwork DomainV4 = IPNetwork.Parse("198.18.0.0/15");
@@ -45,7 +44,7 @@ sealed class ProxyPlan
         this.protectedAddresses = protectedAddresses.ToHashSet();
         this.domains = domains ?? new DomainAddresses();
         var prefixes = new List<(IPNetwork Network, ProxyRule Rule)>();
-        var exact = new List<(IPAddress Address, string Name)>();
+        var exact = new List<IPAddress>();
         var masks = new List<ProxyRule>();
         foreach (var rule in rules)
         {
@@ -67,17 +66,16 @@ sealed class ProxyPlan
         }
         networks = prefixes.OrderByDescending(pair => pair.Network.PrefixLength).ToArray();
         wildcards = masks.OrderByDescending(rule => rule.Destination.Length).ToArray();
-        DnsSuffixes = wildcards.Select(rule => rule.Destination[2..]).ToArray();
+        DnsRules = [.. exactRules.Keys, .. wildcards.Select(rule => rule.Destination)];
         if (wildcards.Length != 0 && this.protectedAddresses.Any(address => DomainV4.Contains(address) || ipv6 && DomainV6.Contains(address)))
             throw new ArgumentException("Служебная подсеть для масок доменов пересекается с адресом узла PNT.");
         lock (this.domains)
         {
             foreach (var name in exactRules.Keys)
-                exact.AddRange(Bind(name).Select(address => (address, name)));
+                exact.AddRange(Bind(name));
         }
-        Hosts = exact.ToArray();
         var domainRoutes = wildcards.Length == 0
-            ? Hosts.Select(host => new IPNetwork(host.Address, host.Address.GetAddressBytes().Length * 8))
+            ? exact.Select(address => new IPNetwork(address, address.GetAddressBytes().Length * 8))
             : ipv6 ? [DomainV4, DomainV6] : new[] { DomainV4 };
         Routes = [.. networks.Select(pair => pair.Network), .. domainRoutes];
     }
@@ -197,8 +195,7 @@ sealed class ProxyCapture(Process process, ProxyPlan plan, TapProxyPort tap, Pro
             capture.read = capture.ReadPackets();
             capture.write = capture.WritePackets();
             await routes.Install(token);
-            if (plan.DnsSuffixes.Length != 0) capture.dns = await ProxyDnsPolicy.Start(plan, tap, token);
-            ProxyHosts.Apply(plan.Hosts);
+            if (plan.DnsRules.Length != 0) capture.dns = await ProxyDnsPolicy.Start(plan, tap, token);
             return capture;
         }
         catch
