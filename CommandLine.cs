@@ -55,7 +55,11 @@ static class CommandLine
             }).ToArray();
             var named = (options ?? []).Select(o => new Option<string>(o.Name)
                 { Description = o.Description, Required = o.Required }).ToArray();
-            var switches = (flags ?? []).Select(f => new Option<bool>(f)
+            var switches = (flags ?? []).Select(f => new Option<bool>(f, f switch
+            {
+                "--tap" => ["-t"],
+                _ => []
+            })
             {
                 Description = f switch
                 {
