@@ -6,6 +6,7 @@ using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
 
@@ -18,8 +19,14 @@ static class ProxyChecks
         if (!success) throw new Exception(message);
     }
 
-    public static async Task Main()
+    public static async Task Main(string[] arguments)
     {
+        if (arguments is ["--process-trace"])
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            await CheckWindowsProcessTrace();
+            return;
+        }
         var directory = Directory.CreateTempSubdirectory("pnt-proxy-check-");
         Environment.SetEnvironmentVariable("PNT_DATA_DIR", directory.FullName);
         Environment.SetEnvironmentVariable("PNT_CONFIG_DIR", directory.FullName);
@@ -68,6 +75,9 @@ static class ProxyChecks
             }
             Check(await CommandLine.Run(["proxy", "list", "--out", "exit", "target"], parsed =>
                 Task.FromResult(parsed is ["proxy", "list", "target", "--out", "exit"] ? 0 : 1), true) == 0, "CLI exit filter parsing");
+            Check(await CommandLine.Run(["proxy", "tracetest", "1234"], parsed =>
+                Task.FromResult(parsed is ["proxy", "tracetest", "1234"] ? 0 : 1), true) == 0, "Process trace CLI parsing");
+            CheckStraceDestinations();
             CheckReleaseKits(directory.FullName);
             if (OperatingSystem.IsWindows())
             {
@@ -78,6 +88,59 @@ static class ProxyChecks
             Console.WriteLine("PASS: proxy CLI, DNS, exit priorities, TCP/UDP failover, replicated proxy groups, trace and cluster cache");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    static void CheckStraceDestinations()
+    {
+        var parser = new ProcessNetworkTrace.StraceDestinations();
+        var destinations = new List<(string Protocol, string EndPoint)>();
+        void Read(string line) => parser.Read(line, thread => thread == 101,
+            (protocol, endpoint) => destinations.Add((protocol, endpoint.ToString())));
+        Read("""[pid 101] sendto(3<UDP:[0.0.0.0:59399]>, ""..., 74, 0, {sa_family=AF_INET, sin_port=htons(19328), sin_addr=inet_addr("104.29.150.168")}, 16) = 74""");
+        Read("""[pid 102] sendto(3<UDP:[0.0.0.0:59399]>, ""..., 74, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("192.0.2.1")}, 16) = 74""");
+        Read("""[pid 101] socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = 4<socket:[1134]>""");
+        Read("""[pid 101] connect(4<socket:[1134]>, {sa_family=AF_INET, sin_port=htons(8443), sin_addr=inet_addr("192.0.2.25")}, 16) = -1 EINPROGRESS (Operation now in progress)""");
+        Read("""write(4<TCPv6:[[::1]:57980->[2001:db8::2]:443]>, ""..., 74) = 74""");
+        Read("""sendmsg(5<UDPv6:[[::1]:57984]>, {msg_name={sa_family=AF_INET6, sin6_port=htons(53), sin6_flowinfo=htonl(0), inet_pton(AF_INET6, "2001:db8::3", &sin6_addr), sin6_scope_id=0}, msg_namelen=28}, 0) = 12""");
+        Read("""write(6<UDP:[10.0.0.1:57984->192.0.2.53:53]>, ""..., 12) = 12""");
+        Check(destinations.SequenceEqual([("UDP", "104.29.150.168:19328"), ("TCP", "192.0.2.25:8443"),
+            ("TCP", "[2001:db8::2]:443"), ("UDP", "[2001:db8::3]:53"), ("UDP", "192.0.2.53:53")]),
+            "Process trace decoded unexpected endpoints: " + string.Join(", ", destinations));
+    }
+
+    [SupportedOSPlatform("windows")]
+    static async Task CheckWindowsProcessTrace()
+    {
+        using var current = Process.GetCurrentProcess();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var sender = new UdpClient(AddressFamily.InterNetwork);
+        var tcpTarget = (IPEndPoint)listener.LocalEndpoint;
+        var udpTarget = (IPEndPoint)receiver.Client.LocalEndPoint!;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var udp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var trace = ProcessNetworkTrace.Windows(current, () => ready.TrySetResult(), (protocol, endpoint) =>
+        {
+            if (protocol == "TCP" && endpoint.Equals(tcpTarget)) tcp.TrySetResult();
+            if (protocol == "UDP" && endpoint.Equals(udpTarget)) udp.TrySetResult();
+        }, stop.Token);
+        try
+        {
+            if (await Task.WhenAny(trace, ready.Task.WaitAsync(stop.Token)) == trace) await trace;
+            using var client = new TcpClient(AddressFamily.InterNetwork);
+            await client.ConnectAsync(tcpTarget, stop.Token);
+            await sender.SendAsync(new byte[] { 1 }, udpTarget, stop.Token);
+            await Task.WhenAll(tcp.Task, udp.Task).WaitAsync(stop.Token);
+            Console.WriteLine("PASS: Windows ETW observed real TCP and UDP destinations for the selected PID.");
+        }
+        finally
+        {
+            stop.Cancel();
+            await trace;
+        }
     }
 
     sealed class PacketAdapter : TapAdapter
