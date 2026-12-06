@@ -65,7 +65,8 @@ pnt node reject <new-node-id>
 
 pnt node list
 pnt node list <source-node>
-pnt node list --interactive
+pnt node list --tap
+pnt node list -t -i
 pnt node routes [node]
 pnt node relay enable [node]
 pnt node relay disable [node]
@@ -81,7 +82,7 @@ Verify identities/certificates before approval. Bootstrap uses trust on first us
 
 A NAT node needs outbound access to a known member, without inbound port mapping. There is no public rendezvous service or UDP hole punching. Confirmed direct paths take priority; alternatives consider NAT transit, latency and stability.
 
-Inter-node latency uses short PNT requests, not ICMP; relays are named. `node list <source-node>` shows that node's measurements. `--interactive` refreshes the table until Ctrl+C. `kick` requests voluntary departure and propagates removal after acknowledgement; `remove` excludes without the target's response. Reboot restarts the OS after five seconds: one-target reboot requires entering its ID; `-f` requests forced reboot without bypassing confirmation.
+The default node list shows transport IPs, PNT RTT, and intermediate hops. The `[NAT]` marker appears next to the IP address. `--tap` (`-t`) shows TAP MAC addresses, IPs, and ICMP RTT. `node list <source-node>` uses that node's measurements for either view. `--interactive` (`-i`) refreshes either table until Ctrl+C. `kick` requests voluntary departure and propagates removal after acknowledgement; `remove` excludes without the target's response. Reboot restarts the OS after five seconds: one-target reboot requires entering its ID; `-f` requests forced reboot without bypassing confirmation.
 
 All nodes, including existing members, default to ordinary transit. `node relay disable [node]` makes the selected node an **emergency relay**: new routes use it as an intermediate only when no ordinary route can be established. Its own commands and incoming endpoint connections remain available. Without `[node]`, the current node is selected; `*` supports confirmed bulk changes. The setting is persisted and synchronized across the cluster. Cached/discovered routes prefer ordinary relays even if emergency routes have lower latency. Ordinary paths are searched before emergency fallback, and regain preference after recovery. Discovery and synchronization still reach emergency relays; this is a routing preference, not a firewall ban. Existing streams are allowed to finish. `node list` shows a relay column; `node routes` marks emergency transit. Update all members so older software does not ignore the policy.
 
@@ -90,7 +91,7 @@ All nodes, including existing members, default to ordinary transit. `node relay 
 ```sh
 pnt sh <node> 'hostname'
 pnt sh <linux-node> --interactive bash
-pnt sh <windows-node> --interactive cmd
+pnt sh <windows-node> -i cmd
 pnt ping example.com
 ```
 
@@ -124,7 +125,7 @@ PNT shows selected objects and operation count, then requires interactive **Y/N*
 - General selectors include active members, including temporarily unreachable ones. Removed nodes/revoked clients are excluded. VPN-server operations select registered VPN nodes; `vpn status '*'` and `vpn server install '*'` select Linux nodes.
 - `node kick '*'`, `node remove '*'` and `node routes '*'` exclude the current node. `node accept '*'` / `reject '*'` select pending requests. Reboot handles the current node last with the common Y/N confirmation.
 - Selection is fixed before confirmation. Tasks/output run sequentially; failures are reported, remaining tasks continue, and any failure produces a nonzero exit code.
-- `node list` and `vpn client get` do **not** accept selectors. Use `node list [--interactive]` for a list and one client for export. **`--interactive` cannot be combined with a selector**, including in `pnt sh`.
+- `node list` and `vpn client get` do **not** accept selectors. Use `node list [--tap] [--interactive]` for a list and one client for export. **`--interactive` cannot be combined with a selector**, including in `pnt sh`.
 - Forwarding accepts `--listen '*:8080'`, `--to '*:80'` and `--via '*'` only when resulting rules have distinct input ports. Conflicts are rejected before creation.
 
 Client names must remain unique: `vpn client rename '*' NewName` is rejected if more than one client is selected.
