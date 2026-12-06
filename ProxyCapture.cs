@@ -27,11 +27,14 @@ sealed class ProxyPlan
     readonly (IPNetwork Network, ProxyRule Rule)[] networks;
     readonly Dictionary<string, ProxyRule> exactRules = new(StringComparer.Ordinal);
     readonly ProxyRule[] wildcards;
+    readonly Dictionary<string, ProxyRule[]> exits;
     readonly HashSet<IPAddress> protectedAddresses;
     readonly DomainAddresses domains;
     readonly bool ipv6;
     internal IPNetwork[] Routes { get; }
     internal string[] DnsRules { get; }
+    internal int DestinationCount => exits.Count;
+    internal ProxyRule[] ExitsFor(string destination) => exits[destination];
     internal const string LocalV4 = "198.18.0.1";
     internal const string LocalV6 = "fd86:706e:7470::1";
     static readonly IPNetwork DomainV4 = IPNetwork.Parse("198.18.0.0/15");
@@ -46,8 +49,11 @@ sealed class ProxyPlan
         var prefixes = new List<(IPNetwork Network, ProxyRule Rule)>();
         var exact = new List<IPAddress>();
         var masks = new List<ProxyRule>();
-        foreach (var rule in rules)
+        exits = rules.GroupBy(rule => rule.Destination, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.OrderBy(rule => rule.Priority).ToArray(), StringComparer.Ordinal);
+        foreach (var candidates in exits.Values)
         {
+            var rule = candidates[0];
             if (ProxyControl.Network(rule.Destination) is { } network)
             {
                 if (!ipv6 && network.BaseAddress.AddressFamily == AddressFamily.InterNetworkV6)

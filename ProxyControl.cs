@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace Pnt;
 
-record ProxyRule(string Destination, string Exit);
+record ProxyRule(string Destination, string Exit, int Priority = 1);
 record ProxySettings(bool Enabled, ProxyRule[] Rules);
 record ProxyStatus(bool Enabled, int Active, ProxyRule[] Rules, string? Error);
 record ProxyProof(byte[] Certificate, byte[] Signature);

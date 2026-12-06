@@ -225,7 +225,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
 
     async Task<IResult> ChangeProxy(Message request, CancellationToken token)
     {
-        try { return Results.Json(await proxy.Command(request, token, allowReplace: false)); }
+        try { return Results.Json(await proxy.Command(request, token, ignoreExisting: false)); }
         catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
         catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }

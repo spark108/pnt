@@ -78,13 +78,13 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         await Peer.Send(stream, response, token);
     }
 
-    internal async Task<ProxyStatus> Command(Message request, CancellationToken token, bool allowReplace = true)
+    internal async Task<ProxyStatus> Command(Message request, CancellationToken token, bool ignoreExisting = true)
     {
         await mutations.WaitAsync(token);
         try
         {
             var settings = ProxyControl.Read(db);
-            var next = Change(settings, request, allowReplace);
+            var next = Change(settings, request, ignoreExisting);
             if (next != settings)
             {
                 if (next.Enabled) _ = Plan(next);
@@ -95,12 +95,12 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 try { await Apply(next, token); }
                 catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
             }
-            return new ProxyStatus(next.Enabled, runtime is { Running: true } ? applied!.Rules.Length : 0, next.Rules, failure);
+            return new ProxyStatus(next.Enabled, runtime is { Running: true } activeRuntime ? activeRuntime.Plan.DestinationCount : 0, next.Rules, failure);
         }
         finally { mutations.Release(); }
     }
 
-    ProxySettings Change(ProxySettings settings, Message request, bool allowReplace)
+    ProxySettings Change(ProxySettings settings, Message request, bool ignoreExisting)
     {
         if (request.Command is "status" or "list") return settings;
         if (request.Command == "disable") return settings with { Enabled = false };
@@ -110,20 +110,27 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         if (request.Command is not ("add" or "remove") || request.Name is null || request.Via is null)
             throw new ArgumentException("Неверное правило проксирования.");
         var destination = ProxyControl.Normalize(request.Name);
-        var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "remove" ? request.Via : null);
+        var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "add" ? null : request.Via);
         if (exit is null || exit == self) throw new ArgumentException("Выберите другой узел PNT в качестве выхода.");
-        if (request.Command == "remove")
+        var rules = settings.Rules;
+        var index = Array.FindIndex(rules, rule => rule.Destination == destination && rule.Exit == exit);
+        if (request.Command == "add")
         {
-            if (!settings.Rules.Any(rule => rule.Destination == destination && rule.Exit == exit))
-                throw new ArgumentException("Такое правило проксирования не найдено.");
-            return settings with { Rules = settings.Rules.Where(rule => rule.Destination != destination).ToArray() };
+            if (index >= 0)
+            {
+                if (ignoreExisting) return settings;
+                throw new ArgumentException("Этот узел выхода уже добавлен для указанного назначения.");
+            }
+            var priority = rules.Count(rule => rule.Destination == destination) + 1;
+            var added = rules.Append(new(destination, exit, priority)).OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
+            if (!settings.Enabled) _ = new ProxyPlan(added, ProtectedAddresses());
+            return settings with { Rules = added };
         }
-        if (!allowReplace && settings.Rules.Any(rule => rule.Destination == destination))
-            throw new ArgumentException("Правило для этого назначения уже есть.");
-        var rules = settings.Rules.Where(rule => rule.Destination != destination).Append(new(destination, exit))
-            .OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
-        _ = new ProxyPlan(rules, ProtectedAddresses());
-        return settings with { Rules = rules };
+        if (index < 0) throw new ArgumentException("Такое правило проксирования не найдено.");
+        var selected = rules[index];
+        var remaining = rules.Where(rule => rule != selected).Select(rule => rule.Destination == destination && rule.Priority > selected.Priority
+            ? rule with { Priority = rule.Priority - 1 } : rule).ToArray();
+        return settings with { Rules = remaining };
     }
 
     IPAddress[] ProtectedAddresses() => testRuntime?.ProtectedAddresses?.Invoke() ?? ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort);
@@ -134,6 +141,15 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     {
         if (initialized && applied is not null && applied.Enabled == settings.Enabled && applied.Rules.SequenceEqual(settings.Rules) &&
             (runtime is { Running: true } || (!settings.Enabled || settings.Rules.Length == 0) && runtime is null)) return;
+        if (settings.Enabled && applied is not null && runtime is { Running: true } activeRuntime &&
+            applied.Rules.Select(rule => rule.Destination).ToHashSet(StringComparer.Ordinal).SetEquals(settings.Rules.Select(rule => rule.Destination)))
+        {
+            // The installed routes and DNS policy depend only on the destinations.
+            activeRuntime.UpdatePlan(new ProxyPlan(settings.Rules, ProtectedAddresses(), Socket.OSSupportsIPv6, domainAddresses));
+            applied = settings;
+            failure = null;
+            return;
+        }
         applied = null;
         await Stop();
         if (!initialized && db.Get(ProxyControl.StateKey) is not null)
@@ -302,13 +318,15 @@ sealed class ProxyRuntime : IAsyncDisposable
     ProxyCapture? capture;
     Task accept = Task.CompletedTask;
     long sequence;
-    internal ProxyPlan Plan { get; }
+    volatile ProxyPlan plan;
+    internal ProxyPlan Plan => plan;
+    internal void UpdatePlan(ProxyPlan updated) => plan = updated;
     internal bool Running => capture is { Running: true };
 
     ProxyRuntime(ProxyService service, ProxyPlan plan, CancellationToken token)
     {
         this.service = service;
-        Plan = plan;
+        this.plan = plan;
         stop = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
 
