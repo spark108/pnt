@@ -152,6 +152,9 @@ static class CommandLine
             Leaf("proxy " + action, action == "add" ? "Добавить выход после существующих выходов для назначения." : "Удалить выход для назначения.",
                 [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода."),
                     ("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
+        Group("proxy priority", "Настроить порядок узлов выхода.");
+        Leaf("proxy priority up", "Поднять выход на одну позицию для указанного назначения.",
+            [("destination", "Домен, маска *.example.com, IP или подсеть CIDR."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-up");
         Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")]);
         Leaf("proxy enable", "Включить проксирование на текущем узле.");
         Leaf("proxy disable", "Выключить проксирование, сохранив правила.");

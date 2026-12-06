@@ -90,7 +90,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
                 if (next.Enabled) _ = Plan(next);
                 db.Set(ProxyControl.StateKey, JsonSerializer.Serialize(next, App.Json));
             }
-            if (request.Command is "enable" or "disable" or "add" or "remove")
+            if (request.Command is "enable" or "disable" or "add" or "remove" || next != settings)
             {
                 try { await Apply(next, token); }
                 catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested) { RecordFailure(e); }
@@ -107,7 +107,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
             throw new IOException("Узел не состоит в активном кластере.");
         if (request.Command == "enable") return settings with { Enabled = true };
-        if (request.Command is not ("add" or "remove") || request.Name is null || request.Via is null)
+        if (request.Command is not ("add" or "remove" or "priority-up") || request.Name is null || request.Via is null)
             throw new ArgumentException("Неверное правило проксирования.");
         var destination = ProxyControl.Normalize(request.Name);
         var exit = db.Resolve(request.Via)?.Id ?? (request.Command == "add" ? null : request.Via);
@@ -128,9 +128,19 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         }
         if (index < 0) throw new ArgumentException("Такое правило проксирования не найдено.");
         var selected = rules[index];
-        var remaining = rules.Where(rule => rule != selected).Select(rule => rule.Destination == destination && rule.Priority > selected.Priority
-            ? rule with { Priority = rule.Priority - 1 } : rule).ToArray();
-        return settings with { Rules = remaining };
+        if (request.Command == "remove")
+        {
+            var remaining = rules.Where(rule => rule != selected).Select(rule => rule.Destination == destination && rule.Priority > selected.Priority
+                ? rule with { Priority = rule.Priority - 1 } : rule).ToArray();
+            return settings with { Rules = remaining };
+        }
+        var priorityToSwap = selected.Priority - 1;
+        var adjacent = Array.FindIndex(rules, rule => rule.Destination == destination && rule.Priority == priorityToSwap);
+        if (adjacent < 0) return settings;
+        var updated = rules.ToArray();
+        updated[adjacent] = selected with { Priority = priorityToSwap };
+        updated[index] = rules[adjacent] with { Priority = selected.Priority };
+        return settings with { Rules = updated };
     }
 
     IPAddress[] ProtectedAddresses() => testRuntime?.ProtectedAddresses?.Invoke() ?? ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort);

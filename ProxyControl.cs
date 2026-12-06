@@ -86,8 +86,8 @@ static class ProxyControl
         var action = args[0];
         var target = action is "add" or "remove" && args.Length == 4 ? args[3] :
             action == "list" && args.Length == 2 ? args[1] : self;
-        var destination = action is "add" or "remove" ? Normalize(args[1]) : null;
-        var exit = action is "add" or "remove" ? args[2] : null;
+        var destination = action is "add" or "remove" or "priority-up" ? Normalize(args[1]) : null;
+        var exit = destination is not null ? args[2] : null;
         var recipient = target == self ? self : db.Resolve(target)?.Id ?? throw new ArgumentException("Узел применения правила не найден.");
         var request = new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
         using var cancel = new CancellationTokenSource();
@@ -121,7 +121,7 @@ static class ProxyControl
             Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");
             if (status.Error is not null)
             {
-                if (action is "add" or "remove" or "enable" or "disable") throw new IOException(status.Error);
+                if (action is "add" or "remove" or "priority-up" or "enable" or "disable") throw new IOException(status.Error);
                 Console.WriteLine(status.Error);
             }
         }
