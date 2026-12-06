@@ -42,7 +42,26 @@ async function checkProxyPanel(url) {
     await save.click();
     await dialog.waitFor({ state: 'hidden' });
 
-    const remove = page.getByRole('button', { name: 'Удалить правило *.example.org' });
+    const rules = page.locator('.rules li');
+    const frankfurt = rules.filter({ hasText: 'Через Frankfurt' });
+    const london = rules.filter({ hasText: 'Через London' });
+    const up = row => row.getByRole('button', { name: /^Поднять приоритет/ });
+    const down = row => row.getByRole('button', { name: /^Опустить приоритет/ });
+    await frankfurt.getByText('Через Frankfurt · Приоритет 1').waitFor();
+    assert(await up(frankfurt).isDisabled() && await down(frankfurt).isDisabled());
+
+    await add.click();
+    await destination.fill('*.example.org');
+    await dialog.getByLabel('Узел выхода').selectOption('cccccccccccccccc');
+    await save.click();
+    await london.getByText('Через London · Приоритет 2').waitFor();
+    assert(await up(frankfurt).isDisabled() && await down(london).isDisabled());
+    await up(london).click();
+    await rules.first().getByText('Через London · Приоритет 1').waitFor();
+    await frankfurt.getByText('Через Frankfurt · Приоритет 2').waitFor();
+    assert(await up(london).isDisabled() && await down(frankfurt).isDisabled());
+
+    const remove = frankfurt.getByRole('button', { name: /^Удалить выход/ });
     await remove.waitFor();
     await page.screenshot({ path: '.test-data/proxy-desktop.png' });
     await toggle.click();
@@ -56,6 +75,9 @@ async function checkProxyPanel(url) {
 
     await page.setViewportSize({ width: 360, height: 780 });
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await down(london).click();
+    await rules.first().getByText('Через Frankfurt · Приоритет 1').waitFor();
+    await london.getByText('Через London · Приоритет 2').waitFor();
     await add.click();
     await dialog.getByRole('heading', { name: 'Новое правило' }).waitFor();
     await page.screenshot({ path: '.test-data/proxy-mobile-dialog.png' });
@@ -65,11 +87,14 @@ async function checkProxyPanel(url) {
     await dialog.getByRole('heading', { name: 'Удалить правило?' }).waitFor();
     assert(await dialog.evaluate(element => element.getBoundingClientRect().width <= innerWidth));
     await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+    await london.getByText('Через London · Приоритет 1').waitFor();
+    await london.getByRole('button', { name: /^Удалить выход/ }).click();
+    await dialog.getByRole('button', { name: 'Удалить', exact: true }).click();
     await page.getByText('Правил пока нет.').waitFor();
     await page.getByRole('link', { name: 'К глобусу' }).click();
     await page.locator('#graph').waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS: proxy navigation, status, rule validation, add, disable, confirmed removal and mobile layout.');
+    console.log('PASS: proxy navigation, status, rule validation, add, priority controls, disable, confirmed removal and mobile layout.');
   } finally {
     await browser.close();
   }
