@@ -222,6 +222,25 @@ static class WebChecks
                 Assert(remove.IsSuccessStatusCode && ProxyControl.Read(db).Rules is [{ Exit: backup, Priority: 1 }], "Removal did not preserve the backup exit");
             using (var remove = await client.DeleteAsync(proxyRules + "?destination=%2A.example.org&exit=" + backup))
                 Assert(remove.IsSuccessStatusCode && ProxyControl.Read(db).Rules.Length == 0, "Proxy rule not removed");
+            using (var bulk = await client.PostAsJsonAsync(proxyRules, new { destination = "*.example.org, godish.ru", rule.exit }))
+                Assert(bulk.IsSuccessStatusCode && (await bulk.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Destination: "*.example.org" }, { Destination: "godish.ru" }], "Batch web add did not store both rules");
+            foreach (var destination in new[] { "%2A.example.org", "godish.ru" })
+            {
+                using var remove = await client.DeleteAsync(proxyRules + "?destination=" + destination + "&exit=" + rule.exit);
+                Assert(remove.IsSuccessStatusCode, "Batch web rule could not be removed");
+            }
+            const string group = "Example";
+            await proxy.GroupCommand(new(ProxyControl.Local, Name: group, Command: "group-create"), CancellationToken.None);
+            foreach (var exit in new[] { rule.exit, backup })
+                await proxy.GroupCommand(new(ProxyControl.Local, Name: group, Via: exit, Command: "group-node-add"), CancellationToken.None);
+            using (var up = await client.PostAsJsonAsync(proxyPriority + "up", new { destination = "Group: Example", exit = backup, group }))
+                Assert(up.IsSuccessStatusCode && (await up.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Group: group, Exit: backup, Priority: 1 }, { Group: group, Priority: 2 }], "Group priority was not updated from the web");
+            using (var remove = await client.DeleteAsync(proxyRules + "?destination=Group%3A%20Example&exit=" + backup + "&group=" + group))
+                Assert(remove.IsSuccessStatusCode && (await remove.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Group: group, Exit: "bbbbbbbbbbbbbbbb", Priority: 1 }], "Web removal did not detach a group exit");
+            await proxy.GroupCommand(new(ProxyControl.Local, Name: group, Command: "group-remove"), CancellationToken.None);
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=91,longitude=0})).StatusCode==HttpStatusCode.BadRequest,"Invalid coordinate accepted");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=50.2,longitude=8.7})).IsSuccessStatusCode,"Manual location failed");
             using(var reopened=new Store(Path.Combine(folder,"pnt.db")))Assert(reopened.Resolve("bbbbbbbbbbbbbbbb")?.Location is {Manual:true,Latitude:50.2},"Manual location not persisted");
