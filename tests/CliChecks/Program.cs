@@ -52,7 +52,8 @@ await Invoke("node","status");Require(executed!.SequenceEqual(new[]{"node","stat
 await Invoke("node","invite","accept","token");Require(executed!.SequenceEqual(new[]{"accept","cluster","token"}),"Invite acceptance dispatch failed");
 Require((await Invoke("node","init")).Code!=0&&executed is null,"Init accepted a missing key");
 var freshRoot=root;
-root=CommandLine.Build(args=>{executed=args;return Task.FromResult(17);},clustered:true);
+var memberRoot=CommandLine.Build(args=>{executed=args;return Task.FromResult(17);},clustered:true);
+root=memberRoot;
 foreach(var action in new[]{"enable","disable","status"}){await Invoke("node","relay",action);Require(executed!.SequenceEqual(new[]{"node","relay",action}),"Local relay mode command failed");await Invoke("node","relay",action,"target");Require(executed!.Last()=="target","Relay target missing");}
 await Invoke("vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*");Require(executed!.SequenceEqual(new[]{"vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*"}),"Client exclusion changed in CLI parser");
 await Invoke("vpn","client","allow","aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb","*,-2222222222222222,-3333333333333333");Require(executed![3].Contains(',')&&executed[4].Contains("-3333333333333333"),"List/exclusion arguments lost");
@@ -151,6 +152,25 @@ Require(executed!.SequenceEqual(new[] { "nodes" }), "Omitted optional arguments 
 await Invoke("node","list","--interactive");Require(executed!.SequenceEqual(new[]{"nodes","--interactive"}),"Interactive node-list flag became a source selector");
 await Invoke("node","list","source","--interactive");Require(executed!.SequenceEqual(new[]{"nodes","source","--interactive"}),"Interactive node-list source binding failed");
 await Invoke("node","list","--interactive","source");Require(executed!.SequenceEqual(new[]{"nodes","source","--interactive"}),"Flag-first interactive node list lost its source");
+foreach (var (input, expected) in new (string[], string[])[]
+{
+    (["node", "list", "--tap"], ["nodes", "--tap"]),
+    (["node", "list", "-t"], ["nodes", "--tap"]),
+    (["node", "list", "-i"], ["nodes", "--interactive"]),
+    (["node", "list", "-i", "source", "-t"], ["nodes", "source", "--tap", "--interactive"]),
+    (["node", "list", "--tap", "--interactive", "source"], ["nodes", "source", "--tap", "--interactive"])
+})
+{
+    await Invoke(input);
+    Require(executed!.SequenceEqual(expected), "Option alias dispatch failed: " + string.Join(' ', input));
+}
+root = memberRoot;
+var listHelp = await Invoke("node", "list", "--help");
+Require(listHelp.Output.Contains("-t") && listHelp.Output.Contains("--tap") &&
+    listHelp.Output.Contains("-i") && listHelp.Output.Contains("--interactive"), "Node list help is missing option aliases: " + listHelp.Output);
+var shellHelp = await Invoke("sh", "--help");
+Require(shellHelp.Output.Contains("-i") && shellHelp.Output.Contains("--interactive"), "Shell help is missing the interactive alias: " + shellHelp.Output);
+root = freshRoot;
 await Invoke("node","identity", "--fingerprint");
 Require(executed!.SequenceEqual(new[] { "identity", "--fingerprint" }), "Boolean option binding failed");
 await Invoke("update", "--check");
@@ -160,6 +180,10 @@ Require(executed!.SequenceEqual(new[] { "install", "-r", "root@192.0.2.1" }), "R
 
 await CommandLine.Run(["sh", "node", "ping", "--help", "-c", "3"], args => { executed = args; return Task.FromResult(0); });
 Require(executed!.SequenceEqual(new[] { "sh", "node", "ping", "--help", "-c", "3" }), "Remote command arguments must pass through unchanged");
+await CommandLine.Run(["sh", "node", "-i", "bash"], args => { executed = args; return Task.FromResult(0); });
+Require(executed is ["sh", "node", "--interactive", "bash"], "Interactive shell alias was not normalized before dispatch");
+await CommandLine.Run(["sh", "node", "grep", "-i", "pattern"], args => { executed = args; return Task.FromResult(0); });
+Require(executed is ["sh", "node", "grep", "-i", "pattern"], "Remote command option was changed to a local shell flag");
 var originalOutput = Console.Out;
 try
 {
