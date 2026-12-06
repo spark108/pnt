@@ -1,3 +1,12 @@
+# Proxy panel
+
+The `/proxy` page is built from `proxy/ProxyPanel.jsx`. After changing the React source, run
+`npm ci` and `npm run build` in `web/proxy`, then include the updated `proxy.js`.
+PNT embeds the production bundle, HTML and CSS. A normal .NET build and the running service
+use those assets without Node.js.
+For a browser check, run the WebChecks server described below and use
+`node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright available.
+
 # Globe assets
 
 `cesium.zip` contains the unmodified `Build/Cesium/` files from the official
