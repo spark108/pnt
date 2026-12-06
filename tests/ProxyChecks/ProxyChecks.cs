@@ -89,7 +89,11 @@ static class ProxyChecks
             throw new IOException($"Packet helper missing for {rid}");
         using var gzip = new GZipStream(bundle, CompressionMode.Decompress);
         var executable = Path.Combine(root, OperatingSystem.IsWindows() ? "packets.exe" : "packets");
-        using (var extracted = File.Create(executable)) await gzip.CopyToAsync(extracted);
+        if (!File.Exists(executable))
+        {
+            using var extracted = File.Create(executable);
+            await gzip.CopyToAsync(extracted);
+        }
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -399,7 +403,12 @@ static class ProxyChecks
         }
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = stop.Token;
-        var service = new Service(exitDb, b, 0);
+        var hosts = Path.Combine(root, "routed-proxy.hosts");
+        File.WriteAllText(hosts, "127.0.0.1 localhost\n");
+        var runtime = new ProxyService.Runtime(
+            (_, _) => throw new InvalidOperationException("The routed proxy fixture must not capture host traffic"),
+            hosts, TimeSpan.FromSeconds(15), () => [IPAddress.Loopback, IPAddress.Parse(original.Ip), IPAddress.Parse(exit.Ip)]);
+        var service = new Service(exitDb, b, new ProxyService(exitDb, b, runtime), 0);
         var serviceWork = service.Run();
         var port = service.ControlPort;
         MultiplexPool.Register(original.Id, (_, _, _) => Task.CompletedTask);

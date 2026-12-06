@@ -138,7 +138,7 @@ static class WebChecks
         File.WriteAllText(proxyHosts, "127.0.0.1 localhost\n");
         const string activationError = "Тестовая ошибка запуска прокси.";
         var proxy = new ProxyService(db, cert, new((_, _) => Task.FromException<ProxyRuntime>(new IOException(activationError)),
-            proxyHosts, TimeSpan.FromSeconds(15)));
+            proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
         var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         try

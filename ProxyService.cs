@@ -13,7 +13,8 @@ namespace Pnt;
 
 sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.Runtime? testRuntime = null)
 {
-    internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval);
+    internal sealed record Runtime(Func<ProxyPlan, CancellationToken, Task<ProxyRuntime>> Start, string HostsFile, TimeSpan RetryInterval,
+        Func<IPAddress[]>? ProtectedAddresses = null);
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
     internal TapService? Tap { get; set; }
@@ -121,11 +122,13 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             throw new ArgumentException("Правило для этого назначения уже есть.");
         var rules = settings.Rules.Where(rule => rule.Destination != destination).Append(new(destination, exit))
             .OrderBy(rule => rule.Destination, StringComparer.Ordinal).ToArray();
-        _ = new ProxyPlan(rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort));
+        _ = new ProxyPlan(rules, ProtectedAddresses());
         return settings with { Rules = rules };
     }
 
-    ProxyPlan Plan(ProxySettings settings) => new(settings.Rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort), Socket.OSSupportsIPv6);
+    IPAddress[] ProtectedAddresses() => testRuntime?.ProtectedAddresses?.Invoke() ?? ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort);
+
+    ProxyPlan Plan(ProxySettings settings) => new(settings.Rules, ProtectedAddresses(), Socket.OSSupportsIPv6);
 
     async Task Apply(ProxySettings settings, CancellationToken token)
     {
@@ -138,7 +141,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         {
             if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self()?.Removed != false)
                 throw new IOException("Для проксирования требуется активное участие в кластере.");
-            var plan = new ProxyPlan(settings.Rules, ProxyPlan.ProtectedAddresses(db, Tap?.ProxyPort), Socket.OSSupportsIPv6, domainAddresses);
+            var plan = new ProxyPlan(settings.Rules, ProtectedAddresses(), Socket.OSSupportsIPv6, domainAddresses);
             runtime = await (testRuntime?.Start(plan, token) ?? ProxyRuntime.Start(this, plan, token));
         }
         applied = settings;
