@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Runtime.Versioning;
+using System.Text.RegularExpressions;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Session;
 
@@ -31,8 +33,9 @@ static class ProcessNetworkTrace
         try
         {
             var exited = process.WaitForExitAsync(stop.Token);
-            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-            var trace = Windows(process, Ready, Report, stop.Token);
+            var trace = OperatingSystem.IsWindows()
+                ? Windows(process, Ready, Report, stop.Token)
+                : Linux(process.Id, Ready, Report, stop.Token);
             if (await Task.WhenAny(exited, trace) == exited) stop.Cancel();
             await trace;
         }
@@ -79,5 +82,93 @@ static class ProcessNetworkTrace
         if (token.IsCancellationRequested) return;
         ready();
         await Task.Run(() => source.Process(), token);
+    }
+
+    static async Task Linux(int pid, Action ready, Action<string, IPEndPoint> report, CancellationToken token)
+    {
+        var path = new[] { "/usr/bin/strace", "/bin/strace" }.FirstOrDefault(File.Exists)
+            ?? throw new IOException("Для трассировки процесса на Linux установите пакет strace.");
+        var start = new ProcessStartInfo(path) { UseShellExecute = false, RedirectStandardError = true };
+        foreach (var argument in new[] { "-f", "-yy", "-s", "0", "-e", "signal=none", "-e",
+            "trace=socket,connect,sendto,sendmsg,sendmmsg,write,writev", "-p", pid.ToString(CultureInfo.InvariantCulture) })
+            start.ArgumentList.Add(argument);
+        using var trace = Process.Start(start) ?? throw new IOException("Не удалось запустить strace.");
+        var parser = new StraceDestinations();
+        string? error = null;
+        var attached = false;
+        try
+        {
+            while (await trace.StandardError.ReadLineAsync(token) is { } line)
+            {
+                if (line.StartsWith("strace: ", StringComparison.Ordinal))
+                {
+                    if (line.Contains(" attached", StringComparison.Ordinal))
+                    {
+                        if (!attached) ready();
+                        attached = true;
+                    }
+                    else error = line;
+                    continue;
+                }
+                parser.Read(line, thread => thread == pid || Directory.Exists($"/proc/{pid}/task/{thread}"), report);
+            }
+            await trace.WaitForExitAsync(token);
+            if (trace.ExitCode != 0)
+                throw new IOException(error is not null ? CliOutput.Clean(error) : $"strace завершился с кодом {trace.ExitCode}.");
+        }
+        finally
+        {
+            if (!trace.HasExited)
+            {
+                try { trace.Kill(); }
+                catch (InvalidOperationException) when (trace.HasExited) { }
+                catch (Win32Exception) when (trace.HasExited) { }
+                await trace.WaitForExitAsync();
+            }
+        }
+    }
+
+    internal sealed class StraceDestinations
+    {
+        const string ThreadPrefix = @"^(?:\[pid\s+(?<thread>\d+)\]\s+)?";
+        static readonly Regex Socket = new(ThreadPrefix + @"socket\(AF_INET6?, SOCK_(?<type>STREAM|DGRAM)[^,]*, (?:IPPROTO_IP|IPPROTO_TCP|IPPROTO_UDP)\)\s+=\s+\d+<socket:\[(?<inode>\d+)\]>", RegexOptions.Compiled);
+        static readonly Regex Call = new(ThreadPrefix + @"\w+\(\d+<(?<type>TCP(?:v6)?|UDP(?:v6)?|socket):\[(?<socket>.*?)\]>", RegexOptions.Compiled);
+        static readonly Regex Destination = new(@"(?:sin_port=htons\((?<port>\d+)\), sin_addr=inet_addr\(""(?<ip>[^""]+)""\)|sin6_port=htons\((?<port>\d+)\)[^}]*?inet_pton\(AF_INET6, ""(?<ip>[^""]+)"")", RegexOptions.Compiled);
+        readonly Dictionary<string, string> socketTypes = new(StringComparer.Ordinal);
+
+        internal void Read(string line, Func<int, bool> ownThread, Action<string, IPEndPoint> report)
+        {
+            var match = Call.Match(line);
+            if (!match.Success)
+            {
+                var socket = Socket.Match(line);
+                if (socket.Success && Owned(socket, ownThread))
+                    socketTypes[socket.Groups["inode"].Value] = socket.Groups["type"].Value == "STREAM" ? "TCP" : "UDP";
+                return;
+            }
+            if (!Owned(match, ownThread)) return;
+            var descriptor = match.Groups["socket"].Value;
+            var protocol = match.Groups["type"].Value switch
+            {
+                "TCP" or "TCPv6" => "TCP",
+                "UDP" or "UDPv6" => "UDP",
+                _ => socketTypes.GetValueOrDefault(descriptor) ?? "IP",
+            };
+            var destinations = Destination.Matches(line, match.Length);
+            if (destinations.Count != 0)
+            {
+                foreach (Match destination in destinations)
+                    if (IPAddress.TryParse(destination.Groups["ip"].Value, out var address) &&
+                        ushort.TryParse(destination.Groups["port"].Value, CultureInfo.InvariantCulture, out var port))
+                        report(protocol, new IPEndPoint(address, port));
+                return;
+            }
+            var arrow = descriptor.LastIndexOf("->", StringComparison.Ordinal);
+            if (arrow >= 0 && IPEndPoint.TryParse(descriptor[(arrow + 2)..], out var endpoint))
+                report(protocol, endpoint);
+        }
+
+        static bool Owned(Match match, Func<int, bool> ownThread) =>
+            !match.Groups["thread"].Success || (int.TryParse(match.Groups["thread"].Value, out var thread) && ownThread(thread));
     }
 }
