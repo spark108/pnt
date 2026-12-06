@@ -134,11 +134,17 @@ static class WebChecks
             Assert(replica.Cesium()!.Token.Length==0,"Stale gossip resurrected a removed token");
         }
         finally{Console.SetOut(originalOut);}
-        var panel=new WebPanel(db,cert,new ProxyService(db,cert),0,ionHttp);await panel.Refresh();
+        var proxyHosts = Path.Combine(folder, "proxy.hosts");
+        File.WriteAllText(proxyHosts, "127.0.0.1 localhost\n");
+        const string activationError = "Тестовая ошибка запуска прокси.";
+        var proxy = new ProxyService(db, cert, new((_, _) => Task.FromException<ProxyRuntime>(new IOException(activationError)),
+            proxyHosts, TimeSpan.FromSeconds(15)));
+        var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         try
         {
             Assert((await client.GetAsync("/api/state")).StatusCode==HttpStatusCode.Unauthorized,"Web authentication bypassed");
+            Assert((await client.GetAsync("/api/proxy")).StatusCode==HttpStatusCode.Unauthorized,"Proxy API bypassed web authentication");
             Assert((await client.GetAsync("/api/imagery/nasa/0/0/0.jpg")).StatusCode==HttpStatusCode.Unauthorized,"Tile proxy bypassed authentication");
             Assert((await client.GetAsync("/api/cesium/ion/v1/assets/11/endpoint")).StatusCode==HttpStatusCode.Unauthorized,"Ion endpoint bypassed authentication");
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:web-test-password")));
@@ -162,7 +168,37 @@ static class WebChecks
             Assert((await client.GetAsync("/api/imagery/nasa/9/0/0.jpg")).StatusCode==HttpStatusCode.BadRequest,"Tile endpoint did not validate coordinates");
             var endpoint="/api/nodes/bbbbbbbbbbbbbbbb/location";
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=90,longitude=180})).StatusCode==HttpStatusCode.Forbidden,"Location CSRF bypassed");
+            const string proxyRules = "/api/proxy/rules";
+            const string proxyToggle = "/api/proxy/enabled";
+            var rule = new { destination = "*.example.org", exit = "bbbbbbbbbbbbbbbb" };
+            Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.Forbidden, "Proxy API bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
+            var proxyPage = await client.GetStringAsync("/proxy");
+            Assert(proxyPage.Contains("/assets/proxy.js") && proxyPage.Contains("proxy-root"), "Proxy page missing");
+            Assert((await client.GetAsync("/assets/proxy.js")).Content.Headers.ContentType?.MediaType == "text/javascript",
+                "Proxy bundle unavailable");
+            Assert((await client.GetAsync("/assets/proxy.css")).Content.Headers.ContentType?.MediaType == "text/css",
+                "Proxy stylesheet unavailable");
+            var proxyState = await client.GetFromJsonAsync<JsonElement>("/api/proxy");
+            Assert(proxyState.GetProperty("node").GetProperty("id").GetString() == self &&
+                proxyState.GetProperty("exits").EnumerateArray().All(node => node.GetProperty("id").GetString() != self) &&
+                !proxyState.GetProperty("status").GetProperty("enabled").GetBoolean(), "Wrong proxy node or initial status");
+            Assert((await client.PostAsJsonAsync(proxyRules, new { destination = "www.*.example.org", rule.exit })).StatusCode ==
+                HttpStatusCode.BadRequest, "Invalid wildcard accepted by web");
+            Assert((await client.PostAsJsonAsync(proxyRules, new { rule.destination, exit = self })).StatusCode ==
+                HttpStatusCode.BadRequest, "Self accepted as proxy exit");
+            using (var add = await client.PostAsJsonAsync(proxyRules, rule))
+                Assert(add.IsSuccessStatusCode && (await add.Content.ReadFromJsonAsync<ProxyStatus>())?.Rules
+                    is [{ Destination: "*.example.org", Exit: "bbbbbbbbbbbbbbbb" }], "Proxy rule not saved");
+            Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.BadRequest, "Duplicate rule accepted");
+            using (var enable = await client.PutAsJsonAsync(proxyToggle, new { enabled = true }))
+                Assert(enable.IsSuccessStatusCode && (await enable.Content.ReadFromJsonAsync<ProxyStatus>()) is
+                    { Enabled: true, Active: 0, Error: activationError }, "Activation error missing from proxy status");
+            using (var disable = await client.PutAsJsonAsync(proxyToggle, new { enabled = false }))
+                Assert(disable.IsSuccessStatusCode && (await disable.Content.ReadFromJsonAsync<ProxyStatus>()) is
+                    { Enabled: false, Rules.Length: 1, Error: null }, "Disabling proxy did not retain the rule");
+            using (var remove = await client.DeleteAsync(proxyRules + "?destination=%2A.example.org&exit=" + rule.exit))
+                Assert(remove.IsSuccessStatusCode && ProxyControl.Read(db).Rules.Length == 0, "Proxy rule not removed");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=91,longitude=0})).StatusCode==HttpStatusCode.BadRequest,"Invalid coordinate accepted");
             Assert((await client.PutAsJsonAsync(endpoint,new{latitude=50.2,longitude=8.7})).IsSuccessStatusCode,"Manual location failed");
             using(var reopened=new Store(Path.Combine(folder,"pnt.db")))Assert(reopened.Resolve("bbbbbbbbbbbbbbbb")?.Location is {Manual:true,Latitude:50.2},"Manual location not persisted");
@@ -189,7 +225,7 @@ static class WebChecks
                     await Task.Delay(5000);
                 }
             }
-            Console.WriteLine("PASS: geolocation cache, manual precedence and persistence, in-flight override, web auth/CSRF, coordinates, local Cesium/map assets, SSE live ping.");
+            Console.WriteLine("PASS: geolocation, web auth/CSRF, local Cesium assets, SSE live ping and proxy rule management.");
         }
         finally{await panel.Stop();}
     }
