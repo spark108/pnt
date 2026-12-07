@@ -15,6 +15,7 @@ sealed class ProxyDns : IAsyncDisposable
     readonly ProxyPlan plan;
     readonly IPEndPoint[] upstreams;
     readonly IReadOnlySet<IPAddress> localClients;
+    readonly bool refuseUnmatched;
     readonly TcpListener tcp;
     readonly UdpClient udp;
     readonly CancellationTokenSource stop = new();
@@ -27,11 +28,13 @@ sealed class ProxyDns : IAsyncDisposable
     internal IPEndPoint Endpoint => (IPEndPoint)tcp.LocalEndpoint;
     internal bool Running => !udpLoop.IsCompleted && !tcpLoop.IsCompleted;
 
-    internal ProxyDns(ProxyPlan plan, IPEndPoint endpoint, IPEndPoint[] upstreams, IReadOnlySet<IPAddress> localClients)
+    internal ProxyDns(ProxyPlan plan, IPEndPoint endpoint, IPEndPoint[] upstreams, IReadOnlySet<IPAddress> localClients,
+        bool refuseUnmatched = false)
     {
         this.plan = plan;
         this.upstreams = upstreams;
         this.localClients = localClients;
+        this.refuseUnmatched = refuseUnmatched;
         tcp = new TcpListener(endpoint) { ExclusiveAddressUse = true };
         udp = new UdpClient(endpoint.AddressFamily) { ExclusiveAddressUse = true };
         try
@@ -168,7 +171,7 @@ sealed class ProxyDns : IAsyncDisposable
             }
             catch (Exception e) when (!token.IsCancellationRequested && e is (IOException or SocketException or OperationCanceledException)) { }
         }
-        return Reply(query, end, 2, []);
+        return Reply(query, end, refuseUnmatched && upstreams.Length == 0 ? 5 : 2, []);
     }
 
     static bool TryQuestion(byte[] query, out int end, out string? name, out ushort type)

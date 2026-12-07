@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -5,7 +6,7 @@ using System.Text;
 
 namespace Pnt;
 
-sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink) : IAsyncDisposable
+sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink, bool external) : IAsyncDisposable
 {
     const string ResolvConf = "/etc/resolv.conf";
     const string ResolvedServers = "/run/systemd/resolve/resolv.conf";
@@ -14,26 +15,63 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
     const string SavedPrefix = "# PNT proxy original DNS: ";
     static string WindowsState => Path.Combine(App.ConfigDir, "proxy", "dns-policy");
 
-    internal bool Running => dns.Running && (!OperatingSystem.IsLinux() || resolvedLink is not null || ResolverConfigured());
+    internal bool Running => dns.Running && (external || !OperatingSystem.IsLinux() || resolvedLink is not null || ResolverConfigured());
+
+    internal sealed record ExternalSettings(int Port, IPAddress[] Upstreams);
+
+    internal static ExternalSettings? ReadExternalSettings() => OperatingSystem.IsLinux()
+        ? ParseExternalSettings(Environment.GetEnvironmentVariable("PNT_PROXY_DNS_PORT"),
+            Environment.GetEnvironmentVariable("PNT_PROXY_DNS_UPSTREAMS"))
+        : null;
+
+    internal static ExternalSettings? ParseExternalSettings(string? port, string? upstreams)
+    {
+        if (string.IsNullOrWhiteSpace(port)) return null;
+        if (!ushort.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number == 0)
+            throw new ArgumentException("Укажите порт PNT_PROXY_DNS_PORT от 1 до 65535.");
+        var addresses = new List<IPAddress>();
+        if (!string.IsNullOrWhiteSpace(upstreams))
+        {
+            foreach (var value in upstreams.Split(',', StringSplitOptions.TrimEntries))
+            {
+                if (!IPAddress.TryParse(value, out var address) || address.IsIPv4MappedToIPv6 ||
+                    IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any))
+                    throw new ArgumentException("Укажите независимые IP-адреса DNS-серверов через запятую в PNT_PROXY_DNS_UPSTREAMS.");
+                addresses.Add(address);
+            }
+        }
+        return new(number, addresses.Distinct().ToArray());
+    }
 
     internal static async Task<ProxyDnsPolicy> Start(ProxyPlan plan, TapProxyPort tap, CancellationToken token)
     {
         var windows = OperatingSystem.IsWindows();
-        var resolved = OperatingSystem.IsLinux() && await IsResolved(token);
+        var external = ReadExternalSettings();
+        var resolved = OperatingSystem.IsLinux() && external is null && await IsResolved(token);
         var interfaces = NetworkInterface.GetAllNetworkInterfaces().Where(adapter => !tap.IsInterface(adapter) &&
             adapter.OperationalStatus == OperationalStatus.Up).Select(adapter => adapter.GetIPProperties()).ToArray();
-        IEnumerable<IPAddress> servers = windows ? interfaces.SelectMany(adapter => adapter.DnsAddresses) :
-            ReadServers(resolved && File.Exists(ResolvedServers) ? ResolvedServers : ResolvConf);
         var local = IPAddress.Parse(ProxyPlan.LocalV4);
+        var localClients = interfaces.SelectMany(adapter => adapter.UnicastAddresses).Select(item => item.Address)
+            .Append(IPAddress.Loopback).Append(tap.Address).Append(local).ToHashSet();
+        IEnumerable<IPAddress> servers = external is not null ? external.Upstreams : windows
+            ? interfaces.SelectMany(adapter => adapter.DnsAddresses)
+            : ReadServers(resolved && File.Exists(ResolvedServers) ? ResolvedServers : ResolvConf);
+        if (external is not null && external.Upstreams.Any(address => localClients.Contains(address) || plan.Match(address) is not null))
+            throw new IOException("PNT_PROXY_DNS_UPSTREAMS содержит локальный или проксируемый DNS-адрес.");
         var upstreams = servers.Where(address => !address.Equals(local) && !address.Equals(IPAddress.Any) &&
                 !address.Equals(IPAddress.IPv6Any) && (!resolved || !IPAddress.IsLoopback(address)) && plan.Match(address) is null)
             .Distinct().Select(address => new IPEndPoint(address, 53)).ToArray();
-        if (!windows && !resolved && upstreams.Length == 0)
+        if (external is null && !windows && !resolved && upstreams.Length == 0)
             throw new IOException("Не найден исходный DNS-сервер в /etc/resolv.conf для запросов вне правил PNT.");
-        var localClients = interfaces.SelectMany(adapter => adapter.UnicastAddresses).Select(item => item.Address)
-            .Append(IPAddress.Loopback).Append(tap.Address).Append(local).ToHashSet();
-        var dns = new ProxyDns(plan, new IPEndPoint(local, 53), upstreams, localClients);
-        var policy = new ProxyDnsPolicy(dns, tap, resolved ? tap.Name : null);
+        var endpoint = new IPEndPoint(local, external?.Port ?? 53);
+        ProxyDns dns;
+        try { dns = new ProxyDns(plan, endpoint, upstreams, localClients, refuseUnmatched: external is not null); }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            throw new IOException($"DNS PNT не может занять {endpoint} (TCP/UDP): адрес уже используется.", e);
+        }
+        var policy = new ProxyDnsPolicy(dns, tap, resolved ? tap.Name : null, external is not null);
+        if (external is not null) return policy;
         try
         {
             if (windows)
@@ -152,7 +190,7 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
         {
             if (resolvedLink is not null && tap.Active)
                 await ResolveCtl(CancellationToken.None, "revert", resolvedLink);
-            await Cleanup(CancellationToken.None);
+            if (!external) await Cleanup(CancellationToken.None);
         }
         finally { await dns.DisposeAsync(); }
     }
