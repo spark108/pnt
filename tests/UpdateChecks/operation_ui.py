@@ -13,16 +13,18 @@ import termios
 import time
 
 repo = Path(__file__).resolve().parents[2]
-watch = re.search(r'(?ms)^watch_operation\(\) \{.*?^\}', (repo / 'pnt.sh').read_text()).group()
+watch = re.search(r'(?ms)^watch_operation\(\) \{.*?^\}', (repo / 'pnt.sh').read_text(encoding='utf-8')).group()
 with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
     folder = Path(folder)
     runner = folder / 'watch.sh'
-    runner.write_text(f"SCRIPT_DIR='{repo}'\nOPERATIONS='{folder}'\nsystemctl() {{ return 0; }}\n" + watch + '\nwatch_operation test\n')
+    runner.write_text(f"set -eu\nSCRIPT_DIR='{repo}'\nOPERATIONS='{folder}'\nsystemctl() {{ return 0; }}\n" + watch + '\nwatch_operation test update\n', encoding='utf-8')
     writer = folder / 'writer.sh'
     writer.write_text(f"cd '{folder}'\nprintf '10\\nInstalling packages\\n' > test.stage\n"
                       "i=0;while [ $i -lt 55 ]; do echo package-$i >> test.log;i=$((i+1));done\n"
-                      "sleep 0.4\nprintf '60\\nBuilding PNT\\n' > test.stage\necho compiler-live >> test.log\n"
-                      "sleep 0.8\necho 7 > test.result\n")
+                      "sleep 0.5\nprintf '60\\nBuilding PNT\\n' > test.stage\n"
+                      "printf '\\033]0;hidden-title\\007\\033[31mcompiler-live\\033[0m\\n' >> test.log\n"
+                      "sleep 0.8\necho 7 > test.result\n", encoding='utf-8')
+    restore = '\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l'
     for terminal in (False, True):
         for name in ('test.stage', 'test.log', 'test.result'):
             (folder / name).unlink(missing_ok=True)
@@ -44,7 +46,8 @@ with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
                     if not chunk:
                         break
                     output.extend(chunk)
-                    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+                    if b'\x1b[16;1H' in output:
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
             else:
                 os.kill(pid, signal.SIGKILL)
                 raise AssertionError('Watcher hung')
@@ -52,17 +55,22 @@ with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
             os.close(master)
             assert os.waitstatus_to_exitcode(status) == 7
             text = output.decode()
-            assert '\x1b[?1049h' in text and '\x1b[1;28r' in text, 'No full screen / resize support'
-            assert '\x1b[29;1H' in text and '\x1b[30;1H' in text, 'Footer not pinned'
-            assert '\x1b[r\x1b[?25h\x1b[?1049l' in text, 'Terminal not restored'
+            assert '\x1b[?1049h' in text and '\x1b[37;44m\x1b[2J' in text, 'No blue full screen'
+            assert 'Обновление PNT' in text and '\x1b[30;47m' in text and '60%' in text, 'Progress dialog missing'
+            assert '\x1b[16;1H' in text and '\x1b[20;1H' in text and 'Журнал' in text, 'Log panel did not resize'
+            assert restore in text and 'compiler-live' in text.split(restore, 1)[1], 'No restoration or error summary'
+            final_frame = text.split(restore, 1)[0].rsplit('\x1b[37;44m\x1b[2J', 1)[-1]
+            assert 'package-0' not in final_frame and 'compiler-live' in final_frame, 'Wrong log tail'
         else:
             result = subprocess.run(['sh', str(runner)], capture_output=True, timeout=8)
             assert result.returncode == 7
             text = result.stdout.decode()
             assert not result.stderr, result.stderr.decode()
             assert '\x1b' not in text
+            assert 'package-0' in text
         producer.wait(timeout=3)
-        assert 'package-0' in text and 'package-54' in text and 'compiler-live' in text, f'Missing live log output (terminal={terminal}): {text!r}'
+        assert 'package-54' in text and 'compiler-live' in text, f'Missing live log output (terminal={terminal}): {text!r}'
+        assert 'hidden-title' not in text
         assert 'Building PNT' in text
     for name in ('test.stage', 'test.log', 'test.result'):
         (folder / name).unlink(missing_ok=True)
@@ -84,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
             if not chunk:
                 break
             output.extend(chunk)
-            if not interrupted and b'package-0' in output:
+            if not interrupted and b'package-54' in output:
                 os.write(master, b'\x03')
                 interrupted = True
     else:
@@ -93,7 +101,7 @@ with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
     _, status = os.waitpid(pid, 0)
     os.close(master)
     assert interrupted and os.waitstatus_to_exitcode(status) == 130
-    assert b'\x1b[r\x1b[?25h\x1b[?1049l' in output
+    assert restore.encode() in output
     producer.wait(timeout=3)
     assert (folder / 'test.result').read_text().strip() == '7', 'Viewer cancellation killed the worker'
-print('PASS: PTY full screen, live logs, fixed footer, resize/restoration, Ctrl+C detaches without cancelling worker, plain output and worker exit code.')
+print('PASS: full-screen progress dialog, bounded live log, resize/restoration, Ctrl+C detaches viewer, plain output and worker exit code.')

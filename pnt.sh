@@ -25,8 +25,8 @@ Usage: sudo ./pnt.sh <command>
   restart                 Restart pnt.service
   status                  Show service and recent operation status
 
-Install and update run in a background systemd unit. Live logs and a fixed
-progress footer are shown here; closing the terminal does not stop the operation.
+Install and update run in a background systemd unit. The terminal shows a
+progress dialog and live log; closing it does not stop the operation.
 Repository: https://github.com/spark108/pnt.git
 EOF
 }
@@ -465,39 +465,65 @@ worker() {
 
 watch_operation() {
     op_id=$1
+    case "$2" in
+        install) title='Установка PNT' ;;
+        remote) title='Удалённая установка PNT' ;;
+        update) title='Обновление PNT' ;;
+    esac
     result_file=$OPERATIONS/$op_id.result
     log_file=$OPERATIONS/$op_id.log
     stage_file=$OPERATIONS/$op_id.stage
     . "$SCRIPT_DIR/deploy/operation-ui.sh"
     pnt_ui_start
-    shown_bytes=0;last_stage='';stage='Подготовка';percent=0
+    shown_bytes=0; last_stage=''; last_frame=''; stage='Подготовка'; percent=0
     while :; do
+        # Read completion first so the final refresh includes all worker output.
+        result=''
+        if [ -s "$result_file" ]; then result=$(cat "$result_file"); fi
+        bytes=0
         if [ -f "$log_file" ]; then
             bytes=$(wc -c < "$log_file")
-            if [ "$bytes" -gt "$shown_bytes" ]; then
-                # Strip terminal controls produced by subprocesses; the viewer owns cursor positioning.
-                count=$((bytes - shown_bytes))
-                tail -c +"$((shown_bytes + 1))" "$log_file" | head -c "$count" | LC_ALL=C sed -E 's/\x1B\[[0-?]*[ -/]*[@-~]//g'
-                shown_bytes=$bytes
-            fi
         fi
         if [ -f "$stage_file" ]; then
-            percent=$(sed -n '1p' "$stage_file");stage=$(sed -n '2p' "$stage_file")
-            case "$percent" in ''|*[!0-9]*) percent=0 ;; esac
+            {
+                IFS= read -r next_percent && IFS= read -r next_stage
+            } < "$stage_file" && {
+                case "$next_percent" in 100|[1-9][0-9]|[0-9]) percent=$next_percent ;; esac
+                stage=$next_stage
+            }
         fi
-        pnt_ui_footer "$percent" "$stage"
-        if [ "$PNT_TUI" -eq 0 ] && [ "$stage" != "$last_stage" ]; then printf '\n--- %s ---\n' "$stage";last_stage=$stage;fi
-        if [ -f "$result_file" ]; then
-            # Result is written only after the worker has flushed its output; drain the last chunk.
-            bytes=$(wc -c < "$log_file")
-            if [ "$bytes" -gt "$shown_bytes" ]; then tail -c +"$((shown_bytes + 1))" "$log_file";fi
-            result=$(cat "$result_file")
+        if [ "$PNT_TUI" -eq 1 ]; then
+            pnt_ui_size
+            frame="$ui_rows:$ui_cols:$bytes:$percent:$stage"
+            if [ "$frame" != "$last_frame" ]; then
+                label=$(printf '%s' "$stage" | pnt_ui_plain | tr '\n' ' ')
+                printf '%s' "$(pnt_ui_render "$title" "$percent" "$label" "$log_file")"
+                last_frame=$frame
+            fi
+        else
+            if [ "$stage" != "$last_stage" ]; then
+                printf '\n--- %s ---\n' "$stage" | pnt_ui_plain
+                last_stage=$stage
+            fi
+            if [ "$bytes" -gt "$shown_bytes" ]; then
+                tail -c +"$((shown_bytes + 1))" -- "$log_file" | head -c "$((bytes - shown_bytes))" | pnt_ui_plain
+            fi
+        fi
+        shown_bytes=$bytes
+        if [ -n "$result" ]; then
+            if [ "$PNT_TUI" -eq 1 ] && [ "$result" != 0 ]; then
+                pnt_ui_stop
+                pnt_ui_recent "$log_file" 8 >&2
+            fi
             pnt_ui_stop
             printf 'PNT: результат %s. Журнал: %s\n' "$result" "$log_file"
             return "$result"
         fi
         if ! systemctl is-active --quiet "pnt-operation-$op_id"; then
+            if [ -s "$result_file" ]; then continue; fi
+            terminal=$PNT_TUI
             pnt_ui_stop
+            if [ "$terminal" -eq 1 ]; then pnt_ui_recent "$log_file" 8 >&2; fi
             printf 'Фоновый процесс завершился без результата. Журнал: %s\n' "$log_file" >&2
             return 1
         fi
@@ -518,7 +544,7 @@ launch_operation() {
         if [ "$action" = remote ]; then ssh -S "$2" -O exit "$1" >/dev/null 2>&1 || true; fi
         die 'Could not launch background worker.'
     fi
-    watch_operation "$op_id"
+    watch_operation "$op_id" "$action"
 }
 
 start_remote_install() {
