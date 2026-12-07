@@ -52,7 +52,11 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         finally
         {
             await mutations.WaitAsync();
-            try { await Stop(); }
+            try
+            {
+                await Stop();
+                if (testRuntime is null) await ProxyBindConfiguration.Clear(CancellationToken.None);
+            }
             catch (Exception e) { RecordFailure(e); }
             finally { mutations.Release(); }
         }
@@ -93,8 +97,11 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     async Task<string> BindConfiguration(CancellationToken token)
     {
         if (!OperatingSystem.IsLinux()) throw new IOException("Интеграция с BIND доступна только на Linux.");
-        var external = ProxyDnsPolicy.ReadExternalSettings() ??
-            throw new IOException("Задайте PNT_PROXY_DNS_PORT в /etc/default/pnt и перезапустите службу PNT.");
+        var external = ProxyDnsPolicy.ReadExternalSettings();
+        if (external is null && await ProxyBindConfiguration.Detect(explicitPort: false, token) is not null)
+            external = ProxyDnsPolicy.DefaultBindSettings();
+        if (external is null)
+            throw new IOException("BIND не обнаружен. Для ручной настройки задайте PNT_PROXY_DNS_PORT в /etc/default/pnt.");
         await mutations.WaitAsync(token);
         try
         {
@@ -273,6 +280,8 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         }
         applied = null;
         await Stop();
+        if (testRuntime is null && (!settings.Enabled || settings.Rules.All(rule => ProxyControl.Network(rule.Destination) is not null)))
+            await ProxyBindConfiguration.Clear(token);
         if (!initialized && db.Get(ProxyControl.StateKey) is not null)
             await ProxyLegacyHosts.Remove(testRuntime?.LegacyHostsFile, token);
         initialized = true;

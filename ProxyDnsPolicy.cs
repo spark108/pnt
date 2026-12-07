@@ -24,6 +24,9 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
             Environment.GetEnvironmentVariable("PNT_PROXY_DNS_UPSTREAMS"))
         : null;
 
+    internal static ExternalSettings DefaultBindSettings() =>
+        ParseExternalSettings("5353", Environment.GetEnvironmentVariable("PNT_PROXY_DNS_UPSTREAMS"))!;
+
     internal static ExternalSettings? ParseExternalSettings(string? port, string? upstreams)
     {
         if (string.IsNullOrWhiteSpace(port)) return null;
@@ -47,6 +50,8 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
     {
         var windows = OperatingSystem.IsWindows();
         var external = ReadExternalSettings();
+        var bind = await ProxyBindConfiguration.Detect(external is not null, token);
+        if (bind is not null) external ??= DefaultBindSettings();
         var resolved = OperatingSystem.IsLinux() && external is null && await IsResolved(token);
         var interfaces = NetworkInterface.GetAllNetworkInterfaces().Where(adapter => !tap.IsInterface(adapter) &&
             adapter.OperationalStatus == OperationalStatus.Up).Select(adapter => adapter.GetIPProperties()).ToArray();
@@ -71,9 +76,15 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
             throw new IOException($"DNS PNT не может занять {endpoint} (TCP/UDP): адрес уже используется.", e);
         }
         var policy = new ProxyDnsPolicy(dns, tap, resolved ? tap.Name : null, external is not null);
-        if (external is not null) return policy;
         try
         {
+            if (bind is not null)
+            {
+                await bind.Synchronize(BindNames(plan), endpoint.Port, token);
+                return policy;
+            }
+            if (OperatingSystem.IsLinux()) await ProxyBindConfiguration.Clear(token);
+            if (external is not null) return policy;
             if (windows)
             {
                 ProxyDependency.PrepareWindowsDirectory(Path.GetDirectoryName(WindowsState)!);
@@ -117,18 +128,26 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
 
     internal static string BindConfiguration(ProxyPlan plan, ExternalSettings external)
     {
-        var port = external.Port.ToString(CultureInfo.InvariantCulture);
-        var zones = Namespaces(plan, windows: false).Select(name => name[1..]).Order(StringComparer.Ordinal).ToArray();
+        var zones = BindNames(plan);
         if (zones.Length == 0) return "// В PNT нет доменных правил для пересылки.";
+        return "// Если BIND проверяет DNSSEC, добавьте следующие имена в validate-except в options или view:\n" +
+            "// validate-except { " + string.Join(' ', zones.Select(zone => $"\"{zone}\";")) + " };\n" +
+            BindZones(zones, external.Port);
+    }
+
+    static string[] BindNames(ProxyPlan plan) =>
+        Namespaces(plan, windows: false).Select(name => name[1..]).Order(StringComparer.Ordinal).ToArray();
+
+    internal static string BindZones(string[] zones, int port)
+    {
+        var portText = port.ToString(CultureInfo.InvariantCulture);
         var output = new StringBuilder();
-        output.AppendLine("// Если BIND проверяет DNSSEC, добавьте следующие имена в validate-except в options или view:");
-        output.AppendLine("// validate-except { " + string.Join(' ', zones.Select(zone => $"\"{zone}\";")) + " };");
         foreach (var zone in zones)
         {
             output.AppendLine($"zone \"{zone}\" {{");
             output.AppendLine("    type forward;");
             output.AppendLine("    forward only;");
-            output.AppendLine($"    forwarders {{ {ProxyPlan.LocalV4} port {port}; }};");
+            output.AppendLine($"    forwarders {{ {ProxyPlan.LocalV4} port {portText}; }};");
             output.AppendLine("};");
         }
         return output.ToString();
