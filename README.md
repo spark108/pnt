@@ -34,7 +34,7 @@ pnt.bat status
 
 The installer prepares Git/.NET, registers the automatic `PNT` service under LocalSystem and adds `pnt.cmd` to the machine PATH. Open a new terminal afterward. `npt.bat` is a compatibility script name. For old SQLite permission errors, update the checkout and run `pnt.bat repair` as administrator; identity/data are preserved.
 
-The installed CLI also provides `pnt install`, `pnt update` and `pnt update --check`. Install/update uses a background worker with live logs and a progress footer; closing the viewer does not cancel it. Updates fetch sources first, reload the new installer, apply its dependencies, rebuild and restart. Failed installation stages attempt rollback.
+The installed CLI also provides `pnt install`, `pnt update` and `pnt update --check`. Interactive installation and updates on Debian and Windows show a full-screen progress dialog with a live log at the bottom. Redirected output streams plain text. The worker runs in the background, so closing the viewer does not cancel it. Updates fetch sources first, reload the new installer, apply its dependencies, rebuild and restart. Failed installation stages attempt rollback.
 
 A manual update announces an event to the cluster, even for an already installed commit. Peers apply it without a loop; offline peers receive it after reconnecting. Updating nodes display `update`. Old installations need an initial local update to gain this behavior.
 
