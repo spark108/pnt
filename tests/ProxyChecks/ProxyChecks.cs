@@ -58,6 +58,7 @@ static class ProxyChecks
             catch (ArgumentException) { }
             await CheckWildcardDns();
             await CheckExternalDns();
+            await CheckAutomaticBind(directory.FullName);
             await CheckTapPacketBridge(directory.FullName, ipv6: false);
             await CheckTapPacketBridge(directory.FullName, ipv6: true);
             var commands = new[] { "add", "remove", "list", "enable", "disable", "status", "trace" };
@@ -527,6 +528,112 @@ static class ProxyChecks
         await client.SendAsync(DnsQuery("sub.exact.example.net", 1).AsMemory(), timeout.Token);
         answer = (await client.ReceiveAsync(timeout.Token)).Buffer;
         Check((answer[3] & 0xf) == 5 && answer[7] == 0, "Unmatched queries were not refused in external mode without a resolver");
+    }
+
+    static async Task CheckAutomaticBind(string root)
+    {
+        var folder = Path.Combine(root, "bind");
+        Directory.CreateDirectory(folder);
+        var main = Path.Combine(folder, "named.conf");
+        var options = Path.Combine(folder, "named.conf.options");
+        var local = Path.Combine(folder, "named.conf.local");
+        var zones = Path.Combine(folder, "pnt-proxy-zones.conf");
+        var mainText = $"include \"{options.Replace('\\', '/')}\";\ninclude \"{local.Replace('\\', '/')}\";\n";
+        const string optionsText = "options { /* { }} */ recursion yes; validate-except { \"existing.example\"; }; };\n";
+        const string localText = "zone \"hosted.example\" { type primary; file \"hosted.db\"; };\n";
+        File.WriteAllText(main, mainText);
+        File.WriteAllText(options, optionsText);
+        File.WriteAllText(local, localText);
+        var reconfigurations = 0;
+        var flushed = new List<string>();
+        var reject = false;
+        var rejectReload = false;
+        var offline = false;
+        Task<string> Run(CancellationToken token, string program, string[] args)
+        {
+            token.ThrowIfCancellationRequested();
+            if (offline && program is ("rndc" or "systemctl")) throw new IOException("BIND is stopped");
+            if (program == "cp") File.Copy(args[^2], args[^1]);
+            if (program == "named-checkconf" && args[0] == "-p")
+                return Task.FromResult(File.ReadAllText(options) + File.ReadAllText(local) +
+                    (File.Exists(zones) ? File.ReadAllText(zones) : ""));
+            if (program == "named-checkconf" && reject) throw new IOException("rejected test config");
+            if (program == "rndc" && args is ["-s", "127.0.0.1", "reconfig"])
+            {
+                reconfigurations++;
+                if (rejectReload)
+                {
+                    rejectReload = false;
+                    throw new IOException("rejected test reload");
+                }
+            }
+            if (program == "rndc" && args is ["-s", "127.0.0.1", "flushtree", var address, ..])
+                flushed.Add(address);
+            return Task.FromResult("");
+        }
+        var bind = new ProxyBindConfiguration(main, null, Run);
+        var token = CancellationToken.None;
+        ProxyBindConfiguration.VerifyConfigPath(main, "configuration file: " + main);
+        try
+        {
+            ProxyBindConfiguration.VerifyConfigPath(main, "configuration file: /etc/bind/other.conf");
+            throw new InvalidOperationException("PNT accepted an unrelated running BIND configuration");
+        }
+        catch (IOException) { }
+        await bind.Synchronize(["proxy.example.net"], 5353, token);
+        Check(File.ReadAllText(main) == mainText && File.ReadAllText(local).Contains(localText) &&
+            File.ReadAllText(local).Contains("pnt-proxy-zones.conf") && File.ReadAllText(options).Contains("\"existing.example\";") &&
+            File.ReadAllText(options).Contains("\"proxy.example.net\";") && File.ReadAllText(zones).Contains("198.18.0.1 port 5353;") &&
+            reconfigurations == 1 && flushed.SequenceEqual(["proxy.example.net"]),
+            "Automatic BIND setup changed the host zones, lost DNSSEC exceptions or retained stale cache");
+        await bind.Synchronize(["proxy.example.net"], 5353, token);
+        Check(reconfigurations == 1, "The same set of rules reloaded BIND");
+        var saved = new[] { main, options, local, zones }.Select(File.ReadAllText).ToArray();
+        async Task Reject(string[] next)
+        {
+            try
+            {
+                await bind.Synchronize(next, 5353, token);
+                throw new InvalidOperationException("BIND change was accepted unexpectedly");
+            }
+            catch (IOException) { }
+            Check(new[] { main, options, local, zones }.Select(File.ReadAllText).SequenceEqual(saved),
+                "A rejected BIND change was not rolled back");
+        }
+        await Reject(["sub.hosted.example"]);
+        reject = true;
+        await Reject(["new.example.net"]);
+        reject = false;
+        rejectReload = true;
+        await Reject(["new.example.net"]);
+        await bind.Synchronize(["new.example.net"], 5353, token);
+        Check(!File.ReadAllText(options).Contains("\"proxy.example.net\";") && File.ReadAllText(zones).Contains("new.example.net"),
+            "Removing a domain left it in BIND");
+        await bind.Synchronize([], 0, token);
+        Check(File.ReadAllText(main) == mainText && File.ReadAllText(options) == optionsText && File.ReadAllText(local) == localText &&
+            !File.ReadAllText(zones).Contains("zone \""), "Disabling automatic forwarding changed existing BIND settings");
+
+        const string views = "view \"local\" { match-clients { localhost; }; };\n" +
+            "view \"public\" { recursion no; zone \"hosted.example\" { type primary; file \"hosted.db\"; }; };\n";
+        File.WriteAllText(local, views);
+        try
+        {
+            await bind.Synchronize(["proxy.example.net"], 5353, token);
+            throw new InvalidOperationException("PNT chose a BIND view without an explicit selection");
+        }
+        catch (IOException) { }
+        var view = new ProxyBindConfiguration(main, "local", Run);
+        await view.Synchronize(["proxy.example.net"], 5353, token);
+        var patched = File.ReadAllText(local);
+        var publicView = patched.IndexOf("view \"public\"", StringComparison.Ordinal);
+        Check(publicView > 0 && patched[..publicView].Contains("\"existing.example\";") &&
+            patched[..publicView].Contains("pnt-proxy-zones.conf") && patched[publicView..] == views[views.IndexOf("view \"public\"", StringComparison.Ordinal)..] &&
+            File.ReadAllText(options) == optionsText, "The chosen BIND view lost inherited exceptions or modified other views");
+        offline = true;
+        var reloads = reconfigurations;
+        await view.Synchronize([], 0, token);
+        Check(File.ReadAllText(local) == views, "Clearing a view did not restore the original configuration");
+        Check(reloads == reconfigurations, "PNT tried to reload BIND while it was stopped");
     }
 
     static byte[] DnsQuery(string name, ushort type)
