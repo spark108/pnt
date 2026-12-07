@@ -177,6 +177,8 @@ static class CommandLine
         Leaf("proxy disable", "Выключить проксирование, сохранив правила.");
         Leaf("proxy status", "Показать состояние проксирования на текущем узле.");
         Leaf("proxy trace", "Показать события проксирования в реальном времени.");
+        Group("proxy dns", "Интеграция DNS прокси с локальным резолвером.");
+        Leaf("proxy dns bind", "Вывести зоны пересылки для BIND9 на текущем Linux-узле.", dispatch: "proxy dns-bind");
         Leaf("proxy tracetest", "Показать исходящие TCP- и UDP-адреса локального процесса.",
             [("pid", "Числовой ID процесса.")]);
         Group("proxy group", "Общие для кластера группы проксирования.");

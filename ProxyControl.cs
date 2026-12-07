@@ -135,6 +135,11 @@ static class ProxyControl
             if (reply.Type != "proxy-result" || reply.RequestId != request.RequestId)
                 throw new IOException($"Узел PNT {recipient} вернул неожиданный ответ на команду прокси.");
 
+            if (action == "dns-bind")
+            {
+                Console.Write(reply.StoreData?.GetString() ?? throw new IOException("Нет конфигурации DNS для BIND."));
+                return;
+            }
             if (groupRequest is not null)
             {
                 var group = reply.StoreData?.Deserialize<ProxyGroup>(App.Json) ?? throw new IOException("Нет данных группы прокси.");

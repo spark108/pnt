@@ -75,8 +75,12 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
         Message response;
         try
         {
-            object status = request.Command?.StartsWith("group-", StringComparison.Ordinal) == true
-                ? await GroupCommand(request, token) : await Command(request, token);
+            object status = request.Command switch
+            {
+                "dns-bind" => await BindConfiguration(token),
+                { } command when command.StartsWith("group-", StringComparison.Ordinal) => await GroupCommand(request, token),
+                _ => await Command(request, token)
+            };
             response = new Message("proxy-result", RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(status, App.Json));
         }
         catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
@@ -84,6 +88,20 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
             response = new Message("proxy-result", RequestId: request.RequestId, Error: e.Message);
         }
         await Peer.Send(stream, response, token);
+    }
+
+    async Task<string> BindConfiguration(CancellationToken token)
+    {
+        if (!OperatingSystem.IsLinux()) throw new IOException("Интеграция с BIND доступна только на Linux.");
+        var external = ProxyDnsPolicy.ReadExternalSettings() ??
+            throw new IOException("Задайте PNT_PROXY_DNS_PORT в /etc/default/pnt и перезапустите службу PNT.");
+        await mutations.WaitAsync(token);
+        try
+        {
+            var settings = Effective(ProxyControl.Read(db), db.ProxyGroupSnapshot());
+            return ProxyDnsPolicy.BindConfiguration(Plan(settings), external);
+        }
+        finally { mutations.Release(); }
     }
 
     internal async Task<ProxyStatus> Command(Message request, CancellationToken token, bool ignoreExisting = true)

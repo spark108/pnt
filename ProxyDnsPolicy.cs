@@ -115,6 +115,25 @@ sealed class ProxyDnsPolicy(ProxyDns dns, TapProxyPort tap, string? resolvedLink
             ? rule.StartsWith("*.", StringComparison.Ordinal) ? rule[1..] : rule
             : "~" + (rule.StartsWith("*.", StringComparison.Ordinal) ? rule[2..] : rule)).Distinct(StringComparer.Ordinal);
 
+    internal static string BindConfiguration(ProxyPlan plan, ExternalSettings external)
+    {
+        var port = external.Port.ToString(CultureInfo.InvariantCulture);
+        var zones = Namespaces(plan, windows: false).Select(name => name[1..]).Order(StringComparer.Ordinal).ToArray();
+        if (zones.Length == 0) return "// В PNT нет доменных правил для пересылки.";
+        var output = new StringBuilder();
+        output.AppendLine("// Если BIND проверяет DNSSEC, добавьте следующие имена в validate-except в options или view:");
+        output.AppendLine("// validate-except { " + string.Join(' ', zones.Select(zone => $"\"{zone}\";")) + " };");
+        foreach (var zone in zones)
+        {
+            output.AppendLine($"zone \"{zone}\" {{");
+            output.AppendLine("    type forward;");
+            output.AppendLine("    forward only;");
+            output.AppendLine($"    forwarders {{ {ProxyPlan.LocalV4} port {port}; }};");
+            output.AppendLine("};");
+        }
+        return output.ToString();
+    }
+
     static Task<string> Windows(CancellationToken token, string script) =>
         TapAdapter.Run(token, TimeSpan.FromSeconds(20), "powershell.exe", "-NoProfile", "-NonInteractive",
             "-Command", "$ErrorActionPreference='Stop';" + script);
