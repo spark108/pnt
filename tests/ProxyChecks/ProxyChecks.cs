@@ -57,6 +57,7 @@ static class ProxyChecks
             }
             catch (ArgumentException) { }
             await CheckWildcardDns();
+            await CheckExternalDns();
             await CheckTapPacketBridge(directory.FullName, ipv6: false);
             await CheckTapPacketBridge(directory.FullName, ipv6: true);
             var commands = new[] { "add", "remove", "list", "enable", "disable", "status", "trace" };
@@ -75,6 +76,8 @@ static class ProxyChecks
             }
             Check(await CommandLine.Run(["proxy", "list", "--out", "exit", "target"], parsed =>
                 Task.FromResult(parsed is ["proxy", "list", "target", "--out", "exit"] ? 0 : 1), true) == 0, "CLI exit filter parsing");
+            Check(await CommandLine.Run(["proxy", "dns", "bind"], parsed =>
+                Task.FromResult(parsed is ["proxy", "dns-bind"] ? 0 : 1), true) == 0, "BIND configuration CLI parsing");
             Check(await CommandLine.Run(["proxy", "tracetest", "1234"], parsed =>
                 Task.FromResult(parsed is ["proxy", "tracetest", "1234"] ? 0 : 1), true) == 0, "Process trace CLI parsing");
             CheckStraceDestinations();
@@ -484,6 +487,46 @@ static class ProxyChecks
         var configured = ProxyDnsPolicy.UpdateResolvConf(resolver, install: true);
         Check(ProxyDnsPolicy.UpdateResolvConf(configured, install: true) == configured, "Resolver configuration is not idempotent");
         Check(ProxyDnsPolicy.UpdateResolvConf(configured, install: false) == resolver, "Original resolver was not restored");
+    }
+
+    static async Task CheckExternalDns()
+    {
+        var external = ProxyDnsPolicy.ParseExternalSettings("5353", "192.0.2.53, 192.0.2.53,2001:db8::53");
+        Check(external is { Port: 5353, Upstreams.Length: 2 } && ProxyDnsPolicy.ParseExternalSettings(null, null) is null,
+            "External DNS settings did not preserve the port or normalize upstreams");
+        foreach (var (port, upstream) in new[] { ("0", ""), ("65536", ""), ("5353", "127.0.0.1"), ("5353", "192.0.2.53,") })
+        {
+            try
+            {
+                _ = ProxyDnsPolicy.ParseExternalSettings(port, upstream);
+                throw new InvalidOperationException("Invalid external DNS settings were accepted");
+            }
+            catch (ArgumentException) { }
+        }
+        var plan = new ProxyPlan([new("chat.example.org", "exit"), new("*.chat.example.org", "exit"),
+            new("exact.example.net", "exit"), new("192.0.2.0/24", "exit")], []);
+        var bind = ProxyDnsPolicy.BindConfiguration(plan, external!);
+        Check(bind.Split("zone \"chat.example.org\"").Length == 2 &&
+            bind.Contains("zone \"exact.example.net\"") && !bind.Contains("192.0.2.0/24") &&
+            bind.Contains("forward only;") && bind.Contains("198.18.0.1 port 5353;") && bind.Contains("validate-except"),
+            "BIND configuration did not deduplicate zones or use the configured port");
+
+        using var front = new TcpListener(IPAddress.Loopback, 0);
+        front.Start();
+        using var frontUdp = new UdpClient((IPEndPoint)front.LocalEndpoint);
+        await using var dns = new ProxyDns(plan, new IPEndPoint(IPAddress.Loopback, 0), [],
+            new HashSet<IPAddress> { IPAddress.Loopback }, refuseUnmatched: true);
+        Check(dns.Endpoint.Port != ((IPEndPoint)front.LocalEndpoint).Port, "External DNS took the existing listener's port");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = new UdpClient(AddressFamily.InterNetwork);
+        client.Connect(dns.Endpoint);
+        await client.SendAsync(DnsQuery("sub.chat.example.org", 1).AsMemory(), timeout.Token);
+        var answer = (await client.ReceiveAsync(timeout.Token)).Buffer;
+        Check(answer[7] == 1 && plan.Match(new IPAddress(answer.AsSpan(answer.Length - 4))) is { Host: "sub.chat.example.org" },
+            "The external-port listener did not return a PNT address for a matched name");
+        await client.SendAsync(DnsQuery("sub.exact.example.net", 1).AsMemory(), timeout.Token);
+        answer = (await client.ReceiveAsync(timeout.Token)).Buffer;
+        Check((answer[3] & 0xf) == 5 && answer[7] == 0, "Unmatched queries were not refused in external mode without a resolver");
     }
 
     static byte[] DnsQuery(string name, ushort type)
