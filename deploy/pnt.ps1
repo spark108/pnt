@@ -93,7 +93,7 @@ try {
         $child=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $operations "$Operation.log") -RedirectStandardError (Join-Path $operations "$Operation.err")
         Write-Output "Background operation: $Action"
         . (Join-Path $PSScriptRoot 'operation-ui.ps1')
-        $code=Watch-PntOperation -Directory $operations -Operation $Operation -Process $child
+        $code=Watch-PntOperation -Directory $operations -Operation $Operation -Process $child -Action $Action
         Write-Output ("PNT operation result: $code")
         exit $code
     }
