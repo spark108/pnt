@@ -1,6 +1,6 @@
 [Unit]
 Description=PNT decentralized cluster node
-After=network-online.target
+After=network-online.target named.service bind9.service
 Wants=network-online.target
 
 [Service]
