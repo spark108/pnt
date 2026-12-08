@@ -12,8 +12,10 @@ namespace Pnt;
 
 internal sealed class StorageDisk : IDisposable
 {
-    const int OpenDirectory = 0x10000;
-    const int NoFollow = 0x20000;
+    // Linux ARM and ARM64 assign different bits to O_DIRECTORY and O_NOFOLLOW.
+    static readonly bool ArmDirectoryFlags = RuntimeInformation.ProcessArchitecture is Architecture.Arm or Architecture.Arm64;
+    static readonly int OpenDirectory = ArmDirectoryFlags ? 0x4000 : 0x10000;
+    static readonly int NoFollow = ArmDirectoryFlags ? 0x8000 : 0x20000;
     const int CloseOnExec = 0x80000;
     const int AtCurrentDirectory = -100;
     const UnixFileMode PrivateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
@@ -165,8 +167,11 @@ internal sealed class StorageDisk : IDisposable
     }
 
     static string Extended(string path) => path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + path;
-    static IOException NativeError(string path) => new("Ошибка файловой системы Storage: " + path,
-        new Win32Exception(Marshal.GetLastPInvokeError()));
+    static IOException NativeError(string path)
+    {
+        var error = new Win32Exception(Marshal.GetLastPInvokeError());
+        return new IOException($"Ошибка файловой системы Storage для {path}: {error.Message}", error);
+    }
 
     static SafeFileHandle OpenLinux(string path, bool noFollow)
     {
