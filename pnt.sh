@@ -149,7 +149,10 @@ prepare_cached_runtime() {
             installed=$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null || true)
             if [ -z "$installed" ] || dpkg --compare-versions "$installed" lt "$version"; then set -- "$@" "$archive"; fi
         done
-        if [ "$#" -gt 0 ] && DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y "$@" &&
+        # APT must be able to stage local .deb files even when repository access is disabled.
+        if [ "$#" -gt 0 ] && DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+            --no-install-recommends --no-remove install -y "$@" &&
             runtime_installed; then return 0; fi
     fi
     install_dependencies runtime

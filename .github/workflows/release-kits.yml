@@ -50,7 +50,8 @@ jobs:
             sh /source/pnt.sh _kit-dependencies /kit
           docker run --rm --network none -v "$work/apt:/packages:ro" -v "$RUNNER_TEMP/pnt-bin:/build:ro" "debian:$DEBIAN_VERSION" \
             sh -ec '
-              DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y /packages/*.deb
+              DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+                --no-install-recommends --no-remove install -y /packages/*.deb
               /build/pnt --help >/dev/null
             '
       - name: Test mounted Storage areas
@@ -63,7 +64,8 @@ jobs:
             -v "$RUNNER_TEMP/pnt-bin:/build:ro" -v "$RUNNER_TEMP/pnt-storage-check:/fixture" \
             -v "$RUNNER_TEMP/pnt-storage-check/install:/opt/pnt" "debian:$DEBIAN_VERSION" \
             sh -ec '
-              DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y /packages/*.deb
+              DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+                --no-install-recommends --no-remove install -y /packages/*.deb
               sh /tests/mount.sh /build/pnt /fixture
             '
       - name: Package the release
