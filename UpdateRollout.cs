@@ -30,10 +30,14 @@ internal static class UpdateRollout
     }
 
     internal static bool Pending(UpdateNotice rollout, IReadOnlyDictionary<string, Node> nodes) =>
-        rollout.Wave is { } wave && wave.Order.Any(id => !nodes.TryGetValue(id, out var node) || !node.Removed && !Ready(node, rollout));
+        rollout.Wave is { } wave && wave.Order.Any(id => !nodes.TryGetValue(id, out var node) || !node.Removed && !Confirmed(node, rollout));
+
+    // An acknowledgement survives a later installation. Live readiness for the
+    // next node in an active wave still requires the exact release to be running.
+    internal static bool Confirmed(Node node, UpdateNotice rollout) => !node.Updating && node.AppliedRollout == rollout.Id;
 
     static bool Ready(Node node, UpdateNotice rollout) =>
-        !node.Removed && !node.Updating && node.SoftwareRevision == rollout.Commit && node.AppliedRollout == rollout.Id;
+        !node.Removed && node.SoftwareRevision == rollout.Commit && Confirmed(node, rollout);
 
     internal static bool CanStart(UpdateNotice rollout, string self, Node[] members,
         IReadOnlyDictionary<string, UpdateObservation> observations, long now)

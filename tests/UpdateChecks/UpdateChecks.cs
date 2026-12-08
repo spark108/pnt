@@ -36,6 +36,7 @@ static class UpdateChecks
         try { source.AnnounceUpdate("invalid"); throw new Exception("Invalid commit accepted."); } catch (ArgumentException) { }
         Assert(source.Update()?.Id == latest.Id, "Invalid announcement changed state.");
         CheckWaves(commit);
+        CheckConsecutiveWaves(directory, commit);
         await CheckReleaseKits(directory, commit);
         Console.WriteLine("PASS: same-commit rollout, fresh event IDs, member reapplication, no automatic announcement loop, monotonic clocks and concurrent atomic announcements.");
     }
@@ -76,6 +77,33 @@ static class UpdateChecks
         Assert(UpdateRollout.CachedTarget(notice, edge.SoftwareRevision, null, notice.Id) == notice.Commit,
             "An active wave lost access to its cached release.");
         Console.WriteLine("PASS: sequential waves, fresh version confirmations, legacy isolation and maintenance blocking.");
+    }
+
+    static void CheckConsecutiveWaves(string directory, string commit)
+    {
+        using var store = new Store(Path.Combine(directory, "waves.db"));
+        var now = App.Now;
+        var initiator = new Node(new string('1', 16), "initiator", "192.0.2.1", "x", now, SoftwareRevision: commit);
+        var follower = new Node(new string('2', 16), "follower", "192.0.2.2", "x", now, SoftwareRevision: commit);
+        var first = store.AnnounceUpdate(commit, UpdateRollout.Plan(initiator.Id, [initiator, follower]));
+        var nextCommit = new string('b', 40);
+        initiator = initiator with { SoftwareRevision = nextCommit, AppliedRollout = first.Id };
+        store.Put(initiator);
+        store.Put(follower);
+        var blocked = false;
+        try { store.AnnounceUpdate(nextCommit, UpdateRollout.Plan(initiator.Id, store.Nodes())); }
+        catch (IOException) { blocked = true; }
+        Assert(blocked && store.Update()?.Id == first.Id, "A new release superseded an unfinished wave.");
+
+        var observed = new Dictionary<string, UpdateObservation> { [initiator.Id] = new(initiator, now) };
+        Assert(!UpdateRollout.CanStart(first, follower.Id, [initiator, follower], observed, now),
+            "A node running a different release was accepted as a ready predecessor.");
+
+        store.Put(follower with { AppliedRollout = first.Id, Version = now + 1 });
+        var next = store.AnnounceUpdate(nextCommit, UpdateRollout.Plan(initiator.Id, store.Nodes()));
+        Assert(next.Wave?.Previous == first.Id && store.Get("update_applied") == next.Id,
+            "Installing the next release on the initiator reopened a completed wave.");
+        Console.WriteLine("PASS: a completed wave stays complete after the initiator installs a different release.");
     }
 
     static async Task CheckReleaseKits(string directory, string revision)

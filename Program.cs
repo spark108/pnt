@@ -257,7 +257,7 @@ static class App
                 {
                     var member = waveMembers.GetValueOrDefault(nodeId);
                     var state = member is null ? "нет данных" : member.Removed ? "исключён" :
-                        member.Updating ? "обновляется" : member.SoftwareRevision == activeWave.Commit && member.AppliedRollout == activeWave.Id
+                        member.Updating ? "обновляется" : UpdateRollout.Confirmed(member, activeWave)
                             ? "подтверждён" : "ожидает";
                     return new CliCell[] { position.ToString(), member?.Name ?? nodeId, member?.SoftwareRevision ?? "—", state };
                 }));
