@@ -187,6 +187,9 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
 
     internal StorageVersion[] Versions(Guid file) => Read(VersionsSql + " WHERE entry=$id ORDER BY created DESC,id",
         VersionRow, ("$id", Id(file))).ToArray();
+    internal StorageVersion[] Versions(Guid file, int offset, int count) => Read(
+        VersionsSql + " WHERE entry=$id ORDER BY created DESC,id LIMIT $count OFFSET $offset", VersionRow,
+        ("$id", Id(file)), ("$count", count), ("$offset", offset)).ToArray();
     internal StorageVersion Version(Guid id) => Read(VersionsSql + " WHERE id=$id", VersionRow, ("$id", Id(id))).SingleOrDefault() ??
         throw new FileNotFoundException("Версия файла PNT Storage не найдена.");
 

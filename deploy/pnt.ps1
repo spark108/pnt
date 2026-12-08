@@ -194,7 +194,9 @@ try {
             }
             if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
             Begin-Stage 'Building PNT' 55
-            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true','-o',$build);Stage 'Binary built'
+            $shellExtension=Join-Path $temp 'pnt-storage-properties.dll'
+            & (Join-Path $source 'deploy/build-windows-properties.ps1') -Runtime $rid -Output $shellExtension
+            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true',"-p:PntWindowsProperties=$shellExtension",'-o',$build);Stage 'Binary built'
             $releaseRevision=& git -C $source rev-parse HEAD
         }
         # Previously published packages also serve as recovery packages for older nodes.
@@ -233,6 +235,11 @@ try {
         Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
         Begin-Stage 'Starting Windows service' 95
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
+        if((-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
+            (Select-String -LiteralPath $kitWorker -SimpleMatch "'_install-storage-shell'" -Quiet))){
+            Native $exe -Arguments @('_install-storage-shell')
+            Stage 'Explorer properties ready'
+        }
         if(-not $LocalOnly -and (!$kit -or $Action -eq 'install') -and $releaseRevision -match '^[a-f0-9]{40}$'){
             try{Native $exe -Arguments @('cache','release-publish',$releaseRevision,$rid,$exe,$source)}
             catch{Write-Output ("PNT release could not be cached: " + $_.Exception.Message)}

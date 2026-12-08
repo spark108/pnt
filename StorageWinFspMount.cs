@@ -1,5 +1,6 @@
 #if PNT_WINFSP
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using Fsp;
@@ -25,7 +26,8 @@ internal sealed class StorageWinFspMount : IDisposable
             MaxComponentLength = 255,
             CasePreservedNames = true,
             UnicodeOnDisk = true,
-            PersistentAcls = true
+            PersistentAcls = true,
+            DeviceControl = true
         };
         try
         {
@@ -45,7 +47,7 @@ internal sealed class StorageWinFspMount : IDisposable
     sealed class FileSystem(StorageControl core, StorageNetwork network, StorageArea area, CancellationToken token) : FileSystemBase
     {
         const uint WriteThrough = 0x2;
-        sealed record OpenFile(StorageFileInfo Entry, StorageMountedFile? File, bool Synchronous);
+        sealed record OpenFile(StorageFileInfo Entry, StorageMountedFile? File, bool Synchronous, uint Access);
         static readonly byte[] readOnly = Security(FileSystemRights.ReadAndExecute);
         static readonly byte[] readWrite = Security(FileSystemRights.Modify);
         readonly ConcurrentDictionary<OpenFile, byte> writableFiles = new();
@@ -130,7 +132,7 @@ internal sealed class StorageWinFspMount : IDisposable
             {
                 var value = files.Stat(area.Name, path);
                 var file = value.Entry.Directory ? null : new StorageMountedFile(core, network, area.Name, files.Open(area.Name, path), token);
-                return new OpenFile(value, file, (createOptions & WriteThrough) != 0);
+                return new OpenFile(value, file, (createOptions & WriteThrough) != 0, grantedAccess);
             }, token);
             if (handle.File is not null && (grantedAccess & (uint)(FileSystemRights.WriteData | FileSystemRights.AppendData)) != 0)
                 writableFiles.TryAdd(handle, 0);
@@ -157,6 +159,27 @@ internal sealed class StorageWinFspMount : IDisposable
         {
             var item = (OpenFile)fileNode;
             fileInfo = Info(item.Entry, item.File);
+            return STATUS_SUCCESS;
+        }
+
+        public override int Control(object fileNode, object fileDesc, uint code, IntPtr input, uint inputLength,
+            IntPtr output, uint outputLength, out uint transferred)
+        {
+            transferred = 0;
+            if (code is not (WindowsStorageProperties.QueryCode or WindowsStorageProperties.RestoreCode)) return STATUS_INVALID_DEVICE_REQUEST;
+            if (fileNode is not OpenFile { File: not null } item || inputLength is < 2 or > 256 || inputLength % 2 != 0)
+                return STATUS_INVALID_PARAMETER;
+            var write = code == WindowsStorageProperties.RestoreCode;
+            var required = write ? FileSystemRights.WriteData : FileSystemRights.ReadData;
+            if ((item.Access & (uint)required) == 0 || write && ReadOnly) return STATUS_ACCESS_DENIED;
+            if (write && outputLength < WindowsStorageProperties.BufferSize) return STATUS_BUFFER_TOO_SMALL;
+            var command = Marshal.PtrToStringUni(input, (int)inputLength / sizeof(char))!;
+            var payload = WindowsStorageProperties.Execute(core, network, area, item.Entry, command, write, token);
+            var chars = payload.ToCharArray();
+            var bytes = (uint)(chars.Length * sizeof(char));
+            if (bytes > outputLength) return STATUS_BUFFER_TOO_SMALL;
+            Marshal.Copy(chars, 0, output, chars.Length);
+            transferred = bytes;
             return STATUS_SUCCESS;
         }
 

@@ -68,6 +68,12 @@ static class App
                 await WindowsRuntime.Prepare(workspace);
                 return 0;
             }
+            if (a is ["_install-storage-shell"] && OperatingSystem.IsWindows())
+            {
+                LocalAccess.DemandAdministrator();
+                WindowsStorageShell.Install();
+                return 0;
+            }
             if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_vpn-server-setup" or "_node-provision") return await Execute(a);
             LocalAccess.Demand();
             var clustered = (a.Length == 0 || a[0] is "help" or "--help" or "-h" or "-?" ||

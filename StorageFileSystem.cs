@@ -428,7 +428,7 @@ internal sealed partial class StorageFileSystem
     }
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null)
+        StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null, bool requireLive = false)
     {
         var minimum = 1;
         StorageSyncTarget[] peers = [];
@@ -486,6 +486,7 @@ internal sealed partial class StorageFileSystem
                 var entry = draft.File is { } id ? meta.Entry(id) :
                     meta.Child(Folder(meta.Entry(draft.Parent)).Id, draft.Name) ??
                     NewFile(meta, draft.Area, draft.Parent, draft.Name);
+                if (requireLive && entry.Deleted) throw new FileNotFoundException("Файл PNT Storage был удалён.");
                 if (file is not null && Select(meta, entry.Id, null).Id != draft.Base) throw new StorageWriteConflictException();
                 if (component is null && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");

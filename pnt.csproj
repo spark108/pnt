@@ -33,6 +33,7 @@
     <EmbeddedResource Include="proxy-packets/licenses.txt" Condition="Exists('proxy-packets/licenses.txt')" />
     <EmbeddedResource Include="deploy/access.ps1" />
     <EmbeddedResource Include="$(PntFuseBridge)" LogicalName="pnt.storage.fuse3" Condition="'$(PntFuseBridge)' != ''" />
+    <EmbeddedResource Include="$(PntWindowsProperties)" LogicalName="pnt.storage.windows-properties" Condition="'$(PntWindowsProperties)' != ''" />
     <EmbeddedResource Include="deploy/vpn_adapter.py" />
     <EmbeddedResource Include="deploy/vpn_server.py" />
     <PackageReference Include="System.CommandLine" Version="2.0.0" />

@@ -1,0 +1,86 @@
+using System.Globalization;
+
+namespace Pnt;
+
+internal static class WindowsStorageProperties
+{
+    // WinFsp accepts vendor device controls with METHOD_BUFFERED. The I/O manager enforces the access bits.
+    internal const uint QueryCode = 0x8a976000;
+    internal const uint RestoreCode = 0x8a97a004;
+    internal const int BufferSize = 4096;
+    const int VersionsPerPage = 16;
+
+    internal static string Execute(StorageControl core, StorageNetwork network, StorageArea area, StorageFileInfo opened,
+        string command, bool write, CancellationToken token)
+    {
+        try
+        {
+            var file = opened.Entry.Id;
+            var virtualFile = opened.Heads.Any(version => version.Profile == "pnt-system-view");
+            if (write)
+            {
+                if (virtualFile || !Guid.TryParse(command, out var revision)) throw new ArgumentException("Укажите версию этого файла PNT.");
+                core.UseFilesAsync(files => files.RestoreInspected(area.Name, file, revision, network, token), token).GetAwaiter().GetResult();
+                return Reply();
+            }
+            if (command == "info")
+            {
+                var current = virtualFile ? opened : core.UseFiles(files => files.InspectFile(file), token);
+                var head = current.Heads.FirstOrDefault();
+                return Reply(rows:
+                [
+                    Row("Файл", current.Entry.Name), Row("Область", area.Name), Row("ID файла", file.ToString("D")),
+                    Row("Размер", head is null ? "—" : Number(head.Size) + " байт"),
+                    Row("Создан", Date(current.Created)), Row("Изменён", head is null ? "—" : Date(head.Created)),
+                    Row("Текущая версия", current.Heads.Length == 1 ? head!.Id.ToString("D") : current.Heads.Length > 1 ? "Конфликт версий" : "—"),
+                    Row("Запись", area.Id == StorageMetadata.SystemArea ? "Только чтение" : "Доступна")
+                ]);
+            }
+            if (command.Split('\t') is not [var view, var cursor] ||
+                !long.TryParse(cursor, NumberStyles.None, CultureInfo.InvariantCulture, out var offset))
+                throw new ArgumentException("Неизвестный запрос свойств PNT.");
+            if (virtualFile) return Reply();
+            if (view == "versions" && offset <= int.MaxValue - VersionsPerPage)
+            {
+                var versions = core.UseFiles(files => files.InspectVersions(file, (int)offset, VersionsPerPage + 1), token);
+                return Reply(versions.Length > VersionsPerPage ? offset + VersionsPerPage : -1, versions.Take(VersionsPerPage)
+                    .Select(v => Row(v.Id.ToString("D"), Date(v.Created), Number(v.Size), v.Author, v.Head ? "Текущая" : "")));
+            }
+            if (view == "blocks")
+            {
+                var info = core.UseFiles(files => files.InspectFile(file), token);
+                if (info.Heads.Length != 1) throw new IOException("Для просмотра блоков нужна одна текущая версия.");
+                var head = info.Heads[0];
+                var blocks = core.UseFiles(files => files.InspectBlocks(file, head.Id, offset), token);
+                var rows = new List<string>();
+                var capacity = BufferSize / sizeof(char) - 32;
+                var next = offset;
+                foreach (var block in blocks)
+                {
+                    var extent = block.Extent;
+                    var local = block.LocalVolumes.Length == 0 ? "—" : string.Join(", ", block.LocalVolumes.Take(8).Select(id => id.ToString("N")[..8]));
+                    var remote = string.Join(", ", block.RemoteNodes.Take(16));
+                    if (block.RemoteNodes.Length > 16) remote += " и ещё " + Number(block.RemoteNodes.Length - 16);
+                    var row = Row(Number(extent.Offset), Number(extent.Length), extent.Hash, local, remote.Length == 0 ? "—" : remote);
+                    if (row.Length > capacity) break;
+                    rows.Add(row);
+                    capacity -= row.Length;
+                    next = extent.Offset + extent.Length;
+                }
+                return Reply(rows.Count != 0 && next < head.Size ? next : -1, rows);
+            }
+            throw new ArgumentException("Неизвестный запрос свойств PNT.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
+        {
+            return "error\t" + Clean(error.Message);
+        }
+    }
+
+    static string Reply(long next = -1, IEnumerable<string>? rows = null) => "PNT1\t" + Number(next) + "\n" + string.Concat(rows ?? []);
+    static string Row(params string[] values) => string.Join('\t', values.Select(Clean)) + "\n";
+    static string Clean(string value) => new(value.Take(1024).Select(character => char.IsControl(character) ? ' ' : character).ToArray());
+    static string Number(long value) => value.ToString(CultureInfo.InvariantCulture);
+    static string Date(long value) => value is > 0 and <= 253402300799999
+        ? DateTimeOffset.FromUnixTimeMilliseconds(value).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.InvariantCulture) : "—";
+}
