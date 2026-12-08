@@ -11,6 +11,8 @@
 
   <PropertyGroup Condition="'$(PntWithWinFsp)' == 'true'">
     <DefineConstants>$(DefineConstants);PNT_WINFSP</DefineConstants>
+    <!-- WinFsp reads version metadata from the physical path of its managed assembly. -->
+    <IncludeAllContentForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeAllContentForSelfExtract>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(PntWithWinFsp)' == 'true'">
