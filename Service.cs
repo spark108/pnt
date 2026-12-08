@@ -13,7 +13,16 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         : this(db, cert, new ProxyService(db, cert), controlPort) { }
 
     public int ControlPort {get;private set;}=controlPort;
-    internal StorageControl? Storage { get; init; }
+    StorageControl? storageControl;
+    internal StorageControl? Storage
+    {
+        get => storageControl;
+        init
+        {
+            storageControl = value;
+            if (value is not null) ftp.Storage = new(value, storageNetwork);
+        }
+    }
     readonly string id = Certificate.Id(cert);
     readonly Dictionary<string, TcpListener> listeners = new();
     readonly CancellationTokenSource stop = new();

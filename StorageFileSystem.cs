@@ -184,11 +184,13 @@ internal sealed partial class StorageFileSystem
         return meta.Entry(source.Id);
     });
 
-    internal void Remove(string name, string path, bool recursive) => Change(meta =>
+    internal void Remove(string name, string path, bool recursive, bool? directory = null) => Change(meta =>
     {
         var area = Writable(meta, name);
         var entry = meta.Resolve(area.Id, StoragePath.Parse(path));
         if (entry.Parent is null) throw new IOException("Корень области PNT Storage защищён.");
+        if (directory is { } required && entry.Directory != required)
+            throw new IOException(required ? "Указанный путь не является каталогом." : "Указанный путь является каталогом.");
         var removed = identity is not null ? meta.Subtree(entry) : [];
         meta.Delete(entry, recursive);
         foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);

@@ -16,7 +16,13 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
     bool tls,authenticated,protectedData,pbsz,binary=true;
     string user="",cwd="/";
     long restart;
-    (Node Node,string Path)? rename;
+    sealed record FtpPath(Node? Node, string Path, string? Area = null)
+    {
+        internal bool Storage => Node is null;
+        internal string Canonical => "/" + (Node?.Id ?? FtpStorage.Folder) + (Area is null ? "" : "/" + Area) +
+            (Path == "/" ? "" : Path);
+    }
+    FtpPath? rename;
     static string Safe(string text)=>text.Replace('\r',' ').Replace('\n',' ').Replace('\0',' ');
     static string Folder(Node node)=>Safe(node.Name).Replace('/','_').Replace('\\','_')+" ["+node.Id+"]";
     Task Reply(int code,string text)=>control.WriteAsync(Encoding.UTF8.GetBytes(code+" "+Safe(text)+"\r\n"),stopped).AsTask();
@@ -33,19 +39,27 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
         var parts=new List<string>();foreach(var part in (path.StartsWith('/')?path:cwd.TrimEnd('/')+"/"+path).Split('/',StringSplitOptions.RemoveEmptyEntries)){if(part==".")continue;if(part==".."){if(parts.Count>0)parts.RemoveAt(parts.Count-1);}else parts.Add(part);}
         return "/"+string.Join('/',parts);
     }
-    (Node Node,string Path)? Resolve(string path)
+    FtpPath? Resolve(string path)
     {
         var full=Normalize(path);if(full=="/")return null;var split=full.IndexOf('/',1);var folder=split<0?full[1..]:full[1..split];
+        if (folder.Equals(FtpStorage.Folder, StringComparison.OrdinalIgnoreCase) && gateway.Storage is not null)
+        {
+            if (split < 0) return new(null, "/");
+            var areaEnd = full.IndexOf('/', split + 1);
+            var area = areaEnd < 0 ? full[(split + 1)..] : full[(split + 1)..areaEnd];
+            return new(null, areaEnd < 0 ? "/" : full[areaEnd..], area);
+        }
         var node=db.Nodes().FirstOrDefault(n=>!n.Removed&&(folder==n.Id||folder==Folder(n)||folder.EndsWith(" ["+n.Id+"]",StringComparison.Ordinal)))??throw new IOException("Узел не найден или исключён.");
-        return(node,split<0?"/":full[split..]);
+        return new(node,split<0?"/":full[split..]);
     }
     FileRemote Remote(Node node,CancellationToken token)=>new(db,cert,node.Id,settings,token);
-    async Task<FileEntry> Stat((Node Node,string Path)? path)
+    async Task<FileEntry> Stat(FtpPath? path)
     {
         if(path is null)return new("/",true,0,"19700101000000","root");
-        using var connection=Remote(path.Value.Node,stopped);return (await connection.Call(new("stat",path.Value.Path))).Reply.Entry??throw new IOException("Нет сведений о файле.");
+        if (path.Storage) return gateway.Storage!.Stat(path.Area, path.Path, stopped);
+        using var connection=Remote(path.Node!,stopped);return (await connection.Call(new("stat",path.Path))).Reply.Entry??throw new IOException("Нет сведений о файле.");
     }
-    string DisplayCwd(){if(cwd=="/")return cwd;var split=cwd.IndexOf('/',1);var id=split<0?cwd[1..]:cwd[1..split];return "/"+Folder(db.Resolve(id)??throw new IOException("Узел исключён."))+(split<0?"":cwd[split..]);}
+    string DisplayCwd(){if(cwd=="/")return cwd;var split=cwd.IndexOf('/',1);var id=split<0?cwd[1..]:cwd[1..split];if(id==FtpStorage.Folder)return cwd;return "/"+Folder(db.Resolve(id)??throw new IOException("Узел исключён."))+(split<0?"":cwd[split..]);}
     async Task Passive(bool extended)
     {
         gateway.Release(passive);passive=gateway.Passive();var port=((IPEndPoint)passive.LocalEndpoint).Port;
@@ -85,9 +99,19 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
         var path=Resolve(argument);await Data(async(stream,token)=>
         {
             async Task Write(FileEntry entry){var text=(mode=="MLSD"?Facts(entry):mode=="LIST"?Listing(entry):"")+Safe(entry.Name)+"\r\n";await stream.WriteAsync(Encoding.UTF8.GetBytes(text),token);}
-            if(path is null){foreach(var n in db.Nodes().Where(n=>!n.Removed).OrderBy(n=>n.Id))await Write(new(Folder(n),true,0,"19700101000000","node"));return;}
-            using var connection=Remote(path.Value.Node,token);long offset=0;string? version=null;
-            while(true){var reply=(await connection.Call(new("list",path.Value.Path,Offset:offset,Version:version))).Reply;foreach(var e in reply.Entries??[])await Write(e);offset+=reply.Entries?.Length??0;version??=reply.Version;if(!reply.More)break;}
+            if (path is null)
+            {
+                if (gateway.Storage is { } storage) await Write(storage.Stat(null, "/", token));
+                foreach(var n in db.Nodes().Where(n=>!n.Removed).OrderBy(n=>n.Id))await Write(new(Folder(n),true,0,"19700101000000","node"));
+                return;
+            }
+            if (path.Storage)
+            {
+                foreach (var entry in gateway.Storage!.List(path.Area, path.Path, token)) await Write(entry);
+                return;
+            }
+            using var connection=Remote(path.Node!,token);long offset=0;string? version=null;
+            while(true){var reply=(await connection.Call(new("list",path.Path,Offset:offset,Version:version))).Reply;foreach(var e in reply.Entries??[])await Write(e);offset+=reply.Entries?.Length??0;version??=reply.Version;if(!reply.More)break;}
         });
     }
     internal async Task Run()
@@ -126,7 +150,7 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
                     case "PWD":case "XPWD":await Reply(257,"\""+DisplayCwd().Replace("\"","\"\"")+"\" is the current directory.");break;
                     case "CWD":case "CDUP":
                     {
-                        var path=Resolve(command=="CDUP"?"..":argument);var info=await Stat(path);if(!info.Directory)throw new IOException("Это не каталог.");cwd=path is null?"/":"/"+path.Value.Node.Id+(path.Value.Path=="/"?"":path.Value.Path);await Reply(250,"Directory changed.");break;
+                        var path=Resolve(command=="CDUP"?"..":argument);var info=await Stat(path);if(!info.Directory)throw new IOException("Это не каталог.");cwd=path?.Canonical??"/";await Reply(250,"Directory changed.");break;
                     }
                     case "EPSV":if(argument.Length>0&&argument!="1"){await Reply(522,"Use IPv4 EPSV.");break;}await Passive(true);break;
                     case "PASV":await Passive(false);break;
@@ -141,17 +165,44 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
                     {
                         var offset=restart;restart=0;if(!binary){await Reply(504,"File transfers require binary mode: TYPE I.");break;}
                         var path=Resolve(argument)??throw new IOException("Выберите файл узла.");if(path.Path=="/")throw new IOException("Корень узла нельзя заменить файлом.");
-                        await Data(async(stream,token)=>{using var connection=Remote(path.Node,token);if(command=="RETR")await connection.Download(stream,path.Path,offset);else await connection.Upload(stream,path.Path,offset);});break;
+                        if (path.Storage)
+                            await Data((stream, token) => gateway.Storage!.Transfer(path.Area!, path.Path, stream, offset, command == "STOR", token));
+                        else await Data(async(stream,token)=>{using var connection=Remote(path.Node!,token);if(command=="RETR")await connection.Download(stream,path.Path,offset);else await connection.Upload(stream,path.Path,offset);});
+                        break;
                     }
                     case "MKD":case "XMKD":case "RMD":case "XRMD":case "DELE":
                     {
                         var path=Resolve(argument)??throw new IOException("Виртуальный корень нельзя изменять.");if(path.Path=="/")throw new IOException("Корень узла нельзя изменять.");
-                        using var connection=Remote(path.Node,stopped);await connection.Call(new(command is "MKD" or "XMKD"?"mkdir":command=="DELE"?"delete":"rmdir",path.Path));await Reply(250,"Operation complete.");break;
+                        if (path.Storage) gateway.Storage!.Modify(path.Area!, path.Path, command, stopped);
+                        else
+                        {
+                            using var connection=Remote(path.Node!,stopped);
+                            await connection.Call(new(command is "MKD" or "XMKD"?"mkdir":command=="DELE"?"delete":"rmdir",path.Path));
+                        }
+                        await Reply(250,"Operation complete.");break;
                     }
-                    case "RNFR":rename=Resolve(argument)??throw new IOException("Виртуальный корень нельзя переименовать.");if(rename.Value.Path=="/")throw new IOException("Корень узла нельзя переименовать.");await Stat(rename);await Reply(350,"Send RNTO.");break;
+                    case "RNFR":
+                    {
+                        rename = null;
+                        var source = Resolve(argument) ?? throw new IOException("Виртуальный корень нельзя переименовать.");
+                        if (source.Path == "/") throw new IOException("Корень узла или области защищён.");
+                        await Stat(source);
+                        rename = source;
+                        await Reply(350,"Send RNTO.");break;
+                    }
                     case "RNTO":
                     {
-                        var source=rename??throw new IOException("Сначала выполните RNFR.");rename=null;var target=Resolve(argument)??throw new IOException("Недопустимое назначение.");if(source.Node.Id!=target.Node.Id||target.Path=="/")throw new IOException("Перемещение между узлами не поддерживается.");using var connection=Remote(source.Node,stopped);await connection.Call(new("rename",source.Path,Destination:target.Path));await Reply(250,"Renamed.");break;
+                        var source=rename??throw new IOException("Сначала выполните RNFR.");rename=null;var target=Resolve(argument)??throw new IOException("Недопустимое назначение.");
+                        if (target.Path == "/" || source.Node?.Id != target.Node?.Id ||
+                            !string.Equals(source.Area, target.Area, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Перемещение допустимо только внутри одной области или узла.");
+                        if (source.Storage) gateway.Storage!.Rename(source.Area!, source.Path, target.Path, stopped);
+                        else
+                        {
+                            using var connection=Remote(source.Node!,stopped);
+                            await connection.Call(new("rename",source.Path,Destination:target.Path));
+                        }
+                        await Reply(250,"Renamed.");break;
                     }
                     case "ABOR":gateway.Release(passive);passive=null;restart=0;await Reply(225,"No transfer in progress.");break;
                     default:await Reply(502,"Command not implemented.");break;

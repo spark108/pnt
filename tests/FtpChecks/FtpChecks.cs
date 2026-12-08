@@ -96,6 +96,7 @@ static class FtpChecks
             }
 
             await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
+            gateway.Storage=new FtpStorage(otherStorage,caller);
             var repaired=await otherStorage.UseFilesAsync(files=>files.Replicate(caller,"general","/relay.bin",true,stop.Token),stop.Token);
             Assert(repaired is [{ Saved:1,Insufficient:0 }],"Storage failed to restore an independent replica");
             Assert((await caller.Sync(otherStorage,ids[2],stop.Token)).Single().Received==0,"Replication altered synchronized file metadata");
@@ -168,7 +169,7 @@ static class FtpChecks
             await gateway.Refresh();
             var script=Path.Combine(Directory.GetCurrentDirectory(),"tests","FtpChecks","client.py");
             var python=new ProcessStartInfo(OperatingSystem.IsWindows()?"python":"python3"){UseShellExecute=false,RedirectStandardError=true,RedirectStandardOutput=true,CreateNoWindow=true};
-            foreach(var arg in new[]{script,gateway.ListeningPort.ToString(),"Узел 2 ["+ids[2]+"]",Portable(directory)})python.ArgumentList.Add(arg);
+            foreach(var arg in new[]{script,gateway.ListeningPort.ToString(),"Узел 2 ["+ids[2]+"]",Portable(directory),gateway.Storage is null?"native":"storage"})python.ArgumentList.Add(arg);
             using(var process=Process.Start(python)!){var stdout=process.StandardOutput.ReadToEndAsync();var stderr=process.StandardError.ReadToEndAsync();await process.WaitForExitAsync(stop.Token);var output=await stdout+await stderr;Console.WriteLine(output);Assert(process.ExitCode==0,"Standard FTPS client failed");}
             Routes();var large=RandomNumberGenerator.GetBytes(5*FileService.BlockSize+73);var routedPath=Portable(Path.Combine(directory,"rerouted.bin"));
             using(var remote=new FileRemote(stores[0],certs[0],ids[2],config.Id,stop.Token))

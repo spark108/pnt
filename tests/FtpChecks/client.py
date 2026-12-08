@@ -62,5 +62,39 @@ try:
     raise AssertionError("FTP bounce/active mode accepted")
 except ftplib.error_perm:
     pass
+if len(sys.argv) > 4 and sys.argv[4] == "storage":
+    ftp.cwd("/")
+    assert "PNT Storage" in ftp.nlst()
+    ftp.cwd("/PNT Storage")
+    assert set(ftp.nlst()) == {"system", "general"}
+    ftp.cwd("general")
+    ftp.mkd("Общие отчёты")
+    ftp.cwd("Общие отчёты")
+    assert ftp.pwd() == "/PNT Storage/general/Общие отчёты"
+    ftp.storbinary("STOR отчёт.bin", io.BytesIO(data))
+    assert ftp.size("отчёт.bin") == len(data)
+    received = io.BytesIO()
+    ftp.retrbinary("RETR отчёт.bin", received.write, rest=123)
+    assert received.getvalue() == data[123:]
+    ftp.storbinary("STOR отчёт.bin", io.BytesIO(b"new"), rest=123)
+    received = io.BytesIO()
+    ftp.retrbinary("RETR отчёт.bin", received.write)
+    assert received.getvalue() == data[:123] + b"new"
+    for action in (
+        lambda: ftp.rename("отчёт.bin", "/" + node + directory + "/moved.bin"),
+        lambda: ftp.rmd("отчёт.bin"),
+        lambda: ftp.delete("/PNT Storage/system"),
+        lambda: ftp.mkd("/PNT Storage/system/forbidden"),
+    ):
+        try:
+            action()
+            raise AssertionError("FTP accepted a forbidden Storage mutation")
+        except ftplib.error_perm:
+            pass
+    ftp.rename("отчёт.bin", "renamed.bin")
+    ftp.delete("renamed.bin")
+    ftp.cwd("..")
+    ftp.rmd("Общие отчёты")
+    print("PASS: FTPS Storage root, Unicode, ranges, resumed write, protected roots and cross-volume rename rejection.")
 ftp.quit()
 print("PASS: Python ftplib.FTP_TLS interoperates through a routed PNT endpoint.")

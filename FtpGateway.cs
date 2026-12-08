@@ -22,6 +22,7 @@ sealed class FtpGateway(Store db,X509Certificate2 certificate,int port=440,int p
     long cleaned;
     bool shuttingDown;
     internal int ListeningPort {get;private set;}
+    internal FtpStorage? Storage { get; set; }
     internal bool Authenticate(string user,string password,IPAddress address)
     {
         var key=address.ToString();lock(attempts)
