@@ -16,6 +16,7 @@ internal sealed partial class StorageControl : IDisposable
     readonly string node;
     readonly X509Certificate2? identity;
     readonly string mountRoot;
+    readonly string? defaultVolume;
     readonly bool automaticMount;
     readonly object gate = new();
     readonly byte[]? authority;
@@ -25,12 +26,14 @@ internal sealed partial class StorageControl : IDisposable
     int active;
     bool stopped;
 
-    internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false)
+    internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
+        string? installationDirectory = null)
     {
         directory = Path.Combine(data, "storage");
         this.node = node;
         this.identity = identity;
         this.automaticMount = automaticMount;
+        defaultVolume = installationDirectory is null ? null : Path.GetFullPath(Path.Combine(installationDirectory, "blocks"));
         mountRoot = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT", "mount", "storage")
             : "/opt/pnt/storage";
@@ -51,6 +54,15 @@ internal sealed partial class StorageControl : IDisposable
     }
 
     StorageMounts? mounts;
+
+    internal void Start(CancellationToken token)
+    {
+        if (defaultVolume is null || authority is null) return;
+        try { UseFiles(_ => true, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+        { Console.Error.WriteLine("pnt: Storage: " + error.Message); }
+    }
 
     internal Task RunMounts(StorageNetwork network, CancellationToken token)
     {
@@ -93,6 +105,7 @@ internal sealed partial class StorageControl : IDisposable
             token.ThrowIfCancellationRequested();
             if (stopped || authority is null) throw new IOException(initializationError ?? "Служба PNT Storage недоступна.");
             var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
+            if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity);
             active++;
             return (localBlocks, localFiles);
@@ -141,7 +154,7 @@ internal sealed partial class StorageControl : IDisposable
     internal bool IsConfigured
     {
         get { lock (gate) return !stopped && authority is not null &&
-            (files is not null || File.Exists(Path.Combine(directory, "metadata", "storage.db"))); }
+            (defaultVolume is not null || files is not null || File.Exists(Path.Combine(directory, "metadata", "storage.db"))); }
     }
 
     internal async Task Serve(Stream stream, Message request, CancellationToken token, StorageNetwork? network = null)
@@ -429,6 +442,8 @@ internal sealed partial class StorageControl : IDisposable
                 status.Volumes.Select(volume => new CliCell[] { volume.Id.ToString("N"), volume.Path, volume.State.ToString(),
                     volume.Used.ToString(), volume.Reserve.ToString(), volume.SystemReserve.ToString(), volume.Writable.ToString(), volume.Error ?? "" }));
             Console.WriteLine($"Физические тома: доступно {status.Free} / {status.Capacity} байт. Резерв метаданных: {status.MetadataReserve} байт.");
+            if (status.DefaultVolumeError is { } defaultError)
+                Console.Error.WriteLine("pnt: том Storage по умолчанию: " + defaultError);
         }
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));
         return 0;

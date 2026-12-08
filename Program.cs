@@ -33,6 +33,9 @@ static class App
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public static readonly string Dir = Environment.GetEnvironmentVariable("PNT_DATA_DIR") ?? (OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"PNT","data") : "/var/lib/pnt");
+    internal static string InstallationDirectory => OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT")
+        : "/opt/pnt";
     public static string ConfigDir => Environment.GetEnvironmentVariable("PNT_CONFIG_DIR") ?? (OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"PNT","config") : "/etc/pnt");
     public static string Platform => OperatingSystem.IsWindows() ? "windows" : "linux";
     public static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -117,7 +120,8 @@ static class App
                 var identityPath = Path.Combine(Dir, "node.pfx");
                 using var identity = Certificate.Load(identityPath);
                 LocalAccess.AllowGroupRead(identityPath);
-                using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true);
+                using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
+                    installationDirectory: InstallationDirectory);
                 if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity, storage);
                 else await new Service(local, identity) { Storage = storage }.Run();
                 return 0;

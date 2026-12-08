@@ -6,7 +6,7 @@ namespace Pnt;
 internal record StorageVolumeStatus(Guid Id, string Node, string Path, string Disk, StorageVolumeMode Mode,
     StorageVolumeMode State, long Limit, long Reserve, int Priority, long Used, long Reserved,
     long Total, long Free, long Writable, string? Error, long SystemReserve);
-internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve);
+internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve, string? DefaultVolumeError = null);
 internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool Reused);
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
 internal record StorageDrain(Guid Volume, int Moved, int Remaining, string? Error);
@@ -26,6 +26,9 @@ internal sealed class StorageBlockStore : IDisposable
     readonly object[] blocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
     readonly Dictionary<Guid, Volume> volumes = [];
     long retryAt;
+    long defaultRetryAt;
+    volatile bool defaultVolumeInitialized;
+    string? defaultVolumeError;
 
     // A volume can be unavailable while its saved index and its quota remain known.
     sealed class Volume(StorageVolume config)
@@ -54,6 +57,7 @@ internal sealed class StorageBlockStore : IDisposable
         index = new StorageIndex(database);
         try
         {
+            defaultVolumeInitialized = index.DefaultVolumeInitialized();
             foreach (var config in index.Volumes())
             {
                 var volume = new Volume(config) { Used = index.Allocated(config.Id) };
@@ -72,34 +76,69 @@ internal sealed class StorageBlockStore : IDisposable
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Укажите абсолютный путь к каталогу.");
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         layout.EnterWriteLock();
+        try { return AddVolume(path, limit, reserve, priority, systemReserve); }
+        finally { layout.ExitWriteLock(); }
+    }
+
+    internal void EnsureDefaultVolume(string path)
+    {
+        if (defaultVolumeInitialized || Environment.TickCount64 < Volatile.Read(ref defaultRetryAt)) return;
+        layout.EnterWriteLock();
         try
         {
-            var existing = volumes.Values.FirstOrDefault(volume => SamePath(volume.Config.Path, path));
-            if (existing is not null) return existing.Config;
-            if (PathsOverlap(path, metadata) || PathsOverlap(path, mountRoot) ||
-                volumes.Values.Any(volume => PathsOverlap(volume.Config.Path, path)))
-                throw new ArgumentException("Каталог пересекается с другой областью, метаданными или точкой монтирования.");
-            using var disk = StorageDisk.Open(path);
-            if (!disk.SupportsBlocks) throw new IOException("Файловая система тома не поддерживает устойчивую запись PNT Storage.");
-            if (OverlapsOnDisk(disk, metadata) || OverlapsOnDisk(disk, mountRoot) ||
-                volumes.Values.Any(volume => disk.Identity == volume.Config.Disk && PathsOverlap(disk.Location, volume.Config.Location)))
-                throw new ArgumentException("Каталог пересекается с другой областью или защищённым путём через точку монтирования.");
-            var markerPath = Path.Combine(disk.Root, MarkerName);
-            if (!File.Exists(markerPath) && Directory.EnumerateFileSystemEntries(disk.Root).Any())
-                throw new IOException("Для новой области нужен пустой выделенный каталог.");
-            StorageDisk.ProtectDirectory(path);
-            var marker = File.Exists(markerPath) ? ReadMarker(markerPath) : CreateMarker(disk);
-            if (marker.Node != node || marker.Disk != disk.Identity || volumes.ContainsKey(marker.Id))
-                throw new IOException("Область принадлежит другому узлу, находится на другом диске или уже зарегистрирована.");
-            var config = new StorageVolume(marker.Id, path, marker.Disk, disk.Location, limit, reserve, priority,
-                StorageVolumeMode.ReadWrite, systemReserve);
-            var registered = new Volume(config);
-            index.Save(config);
-            volumes.Add(config.Id, registered);
-            TryRecover(registered, verify: false);
-            return config;
+            if (defaultVolumeInitialized || Environment.TickCount64 < defaultRetryAt) return;
+            // Persist the first registration so removing an empty volume also survives a restart.
+            if (!index.DefaultVolumeInitialized())
+                AddVolume(path, long.MaxValue, 0, int.MinValue, 0, initializeDefault: true);
+            defaultVolumeError = null;
+            defaultVolumeInitialized = true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
+            JsonException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            if (defaultVolumeError != error.Message)
+                Console.Error.WriteLine($"pnt: Storage: {path}: {error.Message}");
+            defaultVolumeError = error.Message;
+            Volatile.Write(ref defaultRetryAt, Environment.TickCount64 + 30_000);
         }
         finally { layout.ExitWriteLock(); }
+    }
+
+    StorageVolume AddVolume(string path, long limit, long reserve, int priority, long systemReserve, bool initializeDefault = false)
+    {
+        var existing = volumes.Values.FirstOrDefault(volume => SamePath(volume.Config.Path, path));
+        if (existing is not null)
+        {
+            if (initializeDefault) index.RememberDefaultVolume();
+            return existing.Config;
+        }
+        if (PathsOverlap(path, metadata) || PathsOverlap(path, mountRoot) ||
+            volumes.Values.Any(volume => PathsOverlap(volume.Config.Path, path)))
+            throw new ArgumentException("Каталог пересекается с другой областью, метаданными или точкой монтирования.");
+        if (initializeDefault)
+        {
+            StorageDisk.CheckPath(Path.GetDirectoryName(path)!);
+            Directory.CreateDirectory(path);
+        }
+        using var disk = StorageDisk.Open(path);
+        if (!disk.SupportsBlocks) throw new IOException("Файловая система тома не поддерживает устойчивую запись PNT Storage.");
+        if (OverlapsOnDisk(disk, metadata) || OverlapsOnDisk(disk, mountRoot) ||
+            volumes.Values.Any(volume => disk.Identity == volume.Config.Disk && PathsOverlap(disk.Location, volume.Config.Location)))
+            throw new ArgumentException("Каталог пересекается с другой областью или защищённым путём через точку монтирования.");
+        var markerPath = Path.Combine(disk.Root, MarkerName);
+        if (!File.Exists(markerPath) && Directory.EnumerateFileSystemEntries(disk.Root).Any())
+            throw new IOException("Для новой области нужен пустой выделенный каталог.");
+        StorageDisk.ProtectDirectory(path);
+        var marker = File.Exists(markerPath) ? ReadMarker(markerPath) : CreateMarker(disk);
+        if (marker.Node != node || marker.Disk != disk.Identity || volumes.ContainsKey(marker.Id))
+            throw new IOException("Область принадлежит другому узлу, находится на другом диске или уже зарегистрирована.");
+        var config = new StorageVolume(marker.Id, path, marker.Disk, disk.Location, limit, reserve, priority,
+            StorageVolumeMode.ReadWrite, systemReserve);
+        var registered = new Volume(config);
+        index.Save(config, initializeDefault);
+        volumes.Add(config.Id, registered);
+        TryRecover(registered, verify: false);
+        return config;
     }
 
     internal StorageVolume Configure(Guid id, long? limit = null, long? reserve = null, StorageVolumeMode? mode = null,
@@ -158,7 +197,7 @@ internal sealed class StorageBlockStore : IDisposable
                     .Select(volume => Report(volume, metadataDisk.Identity)).ToArray();
                 var disks = reports.Where(report => report.State != StorageVolumeMode.Offline && report.Total > 0)
                     .GroupBy(report => report.Disk).Select(group => group.First()).ToArray();
-                return new(reports, disks.Sum(disk => disk.Total), disks.Sum(disk => disk.Free), metadataReserve);
+                return new(reports, disks.Sum(disk => disk.Total), disks.Sum(disk => disk.Free), metadataReserve, defaultVolumeError);
             }
         }
         finally { layout.ExitReadLock(); }

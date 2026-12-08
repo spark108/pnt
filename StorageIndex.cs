@@ -35,6 +35,8 @@ internal sealed class StorageIndex : IDisposable
                 CREATE INDEX IF NOT EXISTS local_blocks_by_hash ON local_blocks(domain,hash);
                 CREATE TABLE IF NOT EXISTS local_system_reserves(
                   volume TEXT PRIMARY KEY REFERENCES local_volumes(id) ON DELETE CASCADE, bytes INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS local_default_volume(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1));
                 """);
             schema.ExecuteNonQuery();
         }
@@ -65,7 +67,20 @@ internal sealed class StorageIndex : IDisposable
         return volumes.ToArray();
     }
 
-    internal void Save(StorageVolume volume)
+    internal bool DefaultVolumeInitialized()
+    {
+        using var command = Command("SELECT 1 FROM local_default_volume WHERE singleton=1");
+        return command.ExecuteScalar() is not null;
+    }
+
+    internal void RememberDefaultVolume(SqliteTransaction? transaction = null)
+    {
+        using var command = Command("INSERT OR IGNORE INTO local_default_volume(singleton) VALUES(1)");
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+    }
+
+    internal void Save(StorageVolume volume, bool initializeDefault = false)
     {
         using var transaction = Begin();
         using var command = Command("""
@@ -79,6 +94,7 @@ internal sealed class StorageIndex : IDisposable
             ("$system", volume.SystemReserve));
         command.Transaction = transaction;
         command.ExecuteNonQuery();
+        if (initializeDefault) RememberDefaultVolume(transaction);
         transaction.Commit();
     }
 

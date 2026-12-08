@@ -93,6 +93,7 @@ static class StorageChecks
             Console.WriteLine("PASS: FastCDC. SKIP: set PNT_STORAGE_TEST_DIR to a local durable filesystem for block checks.");
             return;
         }
+        await CheckDefaultVolume(root);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -207,6 +208,79 @@ static class StorageChecks
             await CheckFileSystem(store);
         }
         Console.WriteLine("PASS: FastCDC, multi-volume accounting, quotas, concurrent reservations, CAS, durable publish, corruption, index recovery, offline volume");
+    }
+
+    static async Task CheckDefaultVolume(string root)
+    {
+        var installation = Directory.CreateDirectory(Path.Combine(root, "installed-pnt")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(root, "default-volume-data")).FullName;
+        var path = Path.Combine(installation, "blocks");
+        using var identity = Certificate.Load(Path.Combine(data, "node.pfx"));
+        var node = Certificate.Id(identity);
+        var mountRoot = Path.Combine(installation, "storage");
+        var metadata = Path.Combine(data, "storage", "metadata");
+        Guid id;
+        StorageRead read;
+        using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
+        {
+            using var db = new Store(Path.Combine(data, "pnt.db"));
+            var host = new Service(db, identity, 0) { Storage = service };
+            var running = host.Run();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                // No Storage command or native mount brings up this service's volume.
+                while (!File.Exists(Path.Combine(path, "volume.json")))
+                {
+                    if (running.IsCompleted) await running;
+                    await Task.Delay(50, timeout.Token);
+                }
+                var volume = service.VolumeStatus(timeout.Token).Volumes.Single();
+                Require(volume.Path == path && volume.Mode == StorageVolumeMode.ReadWrite && volume.Writable > 0,
+                    "The default volume is not writable.");
+                id = volume.Id;
+                read = await service.UseFilesAsync(async files =>
+                {
+                    await files.Write("general", "/boot.bin", new MemoryStream([17, 9, 34]), null, timeout.Token);
+                    return files.Open("general", "/boot.bin");
+                }, timeout.Token);
+            }
+            finally
+            {
+                host.Stop();
+                await running.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+        }
+        using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
+            blocks.Configure(id, mode: StorageVolumeMode.Offline);
+        using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
+        {
+            service.Start(default);
+            Require(service.VolumeStatus(default).Volumes.Single() is { Id: var restarted, Mode: StorageVolumeMode.Offline } && restarted == id,
+                "Restart reattached an offline default volume.");
+            Reject(() => service.UseFiles(files => files.Read(read, 0, null, default).ToArray(), default));
+        }
+        using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
+        {
+            // Reconnect the volume and verify that detaching it preserved the bytes.
+            blocks.Configure(id, mode: StorageVolumeMode.ReadWrite);
+            var files = new StorageFileSystem(blocks, node, identity);
+            var restored = files.Read(read, 0, null, default).Single().ToArray();
+            Require(restored.SequenceEqual(new byte[] { 17, 9, 34 }), "Reattaching the default volume lost existing data.");
+            var manualPath = Directory.CreateDirectory(Path.Combine(root, "configured-volume")).FullName;
+            var manual = blocks.Add(manualPath, 20_000_000, 0, 0);
+            Require(blocks.Put(StorageMetadata.General, [19, 25]).Volume == manual.Id,
+                "The default volume displaced a manually configured volume.");
+            Require(blocks.Drain(id, default).Remaining == 0, "Default volume could not be drained.");
+            blocks.Remove(id);
+        }
+        using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
+        {
+            service.Start(default);
+            Require(service.VolumeStatus(default).Volumes.All(volume => volume.Id != id),
+                "Restart recreated a removed default volume.");
+        }
+        Console.WriteLine("PASS: default Storage volume startup, write, detachment, restart, reattachment and permanent removal.");
     }
 
     static async Task CheckFileSystem(StorageBlockStore blocks)

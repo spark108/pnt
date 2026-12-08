@@ -57,10 +57,11 @@ jobs:
         run: |
           sudo modprobe fuse
           test -c /dev/fuse
-          mkdir -p "$RUNNER_TEMP/pnt-storage-check"
+          mkdir -p "$RUNNER_TEMP/pnt-storage-check/install"
           docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "$PWD/tests/StorageChecks:/tests:ro" -v "$RUNNER_TEMP/pnt-kit/apt:/packages:ro" \
-            -v "$RUNNER_TEMP/pnt-bin:/build:ro" -v "$RUNNER_TEMP/pnt-storage-check:/fixture" "debian:$DEBIAN_VERSION" \
+            -v "$RUNNER_TEMP/pnt-bin:/build:ro" -v "$RUNNER_TEMP/pnt-storage-check:/fixture" \
+            -v "$RUNNER_TEMP/pnt-storage-check/install:/opt/pnt" "debian:$DEBIAN_VERSION" \
             sh -ec '
               DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y /packages/*.deb
               sh /tests/mount.sh /build/pnt /fixture

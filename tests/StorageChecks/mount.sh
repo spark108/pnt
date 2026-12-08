@@ -4,7 +4,7 @@ set -eu
 binary=$1
 fixture=$2
 export PNT_DATA_DIR="$fixture/data" PNT_MANAGE_FIREWALL=0 PNT_DISABLE_QUIC=1
-mkdir -p /opt/pnt "$fixture/volume"
+mkdir -p /opt/pnt
 service=
 stop() {
     if [ -n "$service" ]; then kill -TERM "$service" 2>/dev/null || true; wait "$service" || true; fi
@@ -23,7 +23,7 @@ start() {
 }
 
 start
-"$binary" storage volume add "$fixture/volume"
+test -f /opt/pnt/blocks/volume.json
 "$binary" storage area create projects
 "$binary" storage mkdir /reports --area projects
 printf 'persistent Storage report\n' > "$fixture/input.txt"
