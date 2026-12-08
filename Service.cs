@@ -69,7 +69,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         using var term = OperatingSystem.IsLinux() ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, x => { x.Cancel = true; stop.Cancel(); }) : null;
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
         proxy.GroupChanged = WakeGroupSync;
-        _ = Task.Run(Maintain);
+        var maintenanceWork = Task.Run(Maintain);
         var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
         var componentWork = Storage is null ? Task.CompletedTask : components.MaintainStorage(stop.Token);
@@ -90,6 +90,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             stop.Cancel();
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
+            await FinishMaintenance(maintenanceWork);
             await tapWork;
             await proxyWork;
             await storageWork;
@@ -103,6 +104,20 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         }
     }
     public void Stop()=>stop.Cancel();
+
+    async Task FinishMaintenance(Task maintenance)
+    {
+        await Finish(maintenance);
+        await Finish(Task.WhenAll(checks.Values.Concat(synchronizations.Values).Concat(routeScans.Values.Select(value => value.Work))
+            .Concat([topologyWork, bootstrapWork, vpnWork, vpnUsageWork])));
+
+        async Task Finish(Task work)
+        {
+            try { await work; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception error) { Console.Error.WriteLine("pnt: maintenance shutdown: " + error.Message); }
+        }
+    }
 
     bool QuicMember(string remote, string fingerprint) => db.Resolve(remote) is Node member && !member.Removed && member.Cert == fingerprint
         && db.Get("left") != "1" && db.Self()?.Removed == false;
