@@ -10,6 +10,7 @@ internal sealed class StorageControl : IDisposable
 {
     internal const string Request = "storage-local";
     const string Result = "storage-local-result";
+    const string Ready = "storage-local-ready";
     const string Authority = "authority.key";
     readonly string directory;
     readonly string node;
@@ -18,6 +19,8 @@ internal sealed class StorageControl : IDisposable
     readonly byte[]? authority;
     readonly string? initializationError;
     StorageBlockStore? store;
+    StorageFileSystem? files;
+    int active;
     bool stopped;
 
     internal StorageControl(string data, string node)
@@ -73,25 +76,59 @@ internal sealed class StorageControl : IDisposable
     internal async Task Serve(Stream stream, Message request, CancellationToken token)
     {
         Message result;
+        StorageFrames? download = null;
+        var entered = false;
         try
         {
             if (authority is null) throw new IOException(initializationError);
             if (!Authorized(request.Secret)) throw new UnauthorizedAccessException("Управление Storage требует root или администратора.");
             var args = request.StoreData?.Deserialize<string[]>(App.Json);
-            if (args is not { Length: > 0 and <= 12 } || args.Any(arg => arg is null || arg.Length > 4096))
+            if (args is not { Length: > 0 and <= 16 } || args.Any(arg => arg is null || arg.Length > 4096))
                 throw new ArgumentException("Недопустимая команда Storage.");
+            StorageBlockStore localBlocks;
+            StorageFileSystem localFiles;
             lock (gate)
             {
                 token.ThrowIfCancellationRequested();
                 if (stopped) throw new IOException("Служба PNT Storage останавливается.");
-                store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
-                result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(Execute(store, args, token), App.Json));
+                localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
+                localFiles = files ??= new StorageFileSystem(localBlocks, node);
+                active++;
+                entered = true;
             }
+            object value;
+            if (args is ["read", var path, .. var options])
+            {
+                var read = localFiles.Open(Area(options), path, OptionalId(options, "--version"));
+                var offset = OptionNumber(options, "--offset") ?? 0;
+                var length = OptionNumber(options, "--length");
+                if (offset > read.Version.Size) throw new ArgumentException("Смещение превышает размер файла.");
+                await Peer.Send(stream, new Message(Ready), token);
+                download = new StorageFrames(stream);
+                foreach (var bytes in localFiles.Read(read, offset, length, token)) await download.Send(bytes, token);
+                value = read.Version;
+            }
+            else if (args is ["write", _, var writePath, .. var writeOptions])
+            {
+                await Peer.Send(stream, new Message(Ready), token);
+                using var upload = new StorageFrames(stream);
+                value = await localFiles.Write(Area(writeOptions), writePath, upload, OptionalId(writeOptions, "--base"), token);
+            }
+            else value = Execute(localBlocks, localFiles, args, token);
+            result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             result = new Message(Result, Error: e.Message);
         }
+        finally
+        {
+            if (entered)
+            {
+                lock (gate) { active--; Monitor.PulseAll(gate); }
+            }
+        }
+        if (download is not null) await download.Finish(token);
         await Peer.Send(stream, result, token);
     }
 
@@ -102,7 +139,7 @@ internal sealed class StorageControl : IDisposable
             count == buffer.Length && CryptographicOperations.FixedTimeEquals(buffer, authority);
     }
 
-    static object Execute(StorageBlockStore store, string[] args, CancellationToken token)
+    static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
         if (args is ["status"] or ["volume", "list"]) return store.Status();
         if (args is ["volume", "status", var which])
@@ -128,8 +165,49 @@ internal sealed class StorageControl : IDisposable
         }
         if (args is ["scrub"]) return store.Scrub(cancellation: token);
         if (args is ["scrub", "--volume", var scrubId]) return store.Scrub(Id(scrubId), token);
+        if (args is ["area", "list"]) return files.Areas();
+        if (args is ["area", "status", var area]) return files.Area(area);
+        if (args is ["area", "create", var name, .. var areaOptions])
+            return files.CreateArea(name, Option(areaOptions, "--policy") ?? "balanced");
+        if (args is ["area", "remove", var removed, "--confirm"])
+        {
+            files.RemoveArea(removed);
+            return "Пустая область исключена.";
+        }
+        if (args is ["ls", .. var list])
+        {
+            var hasPath = list.Length > 0 && list[0] != "--area";
+            return files.List(Area(hasPath ? list[1..] : list), hasPath ? list[0] : "/");
+        }
+        if (args is ["stat", var stat, .. var statOptions]) return files.Stat(Area(statOptions), stat);
+        if (args is ["mkdir", var directory, .. var directoryOptions]) return files.Mkdir(Area(directoryOptions), directory);
+        if (args is ["move", var source, var dest, .. var moveOptions]) return files.Move(Area(moveOptions), source, dest);
+        if (args is ["copy", var copySource, var copyDest, .. var copyOptions])
+            return files.Copy(Area(copyOptions), copySource, copyDest, OptionalId(copyOptions, "--version"), token);
+        if (args is ["remove", var entry, .. var removeOptions])
+        {
+            var recursive = removeOptions.Contains("--recursive", StringComparer.Ordinal);
+            if (recursive && !removeOptions.Contains("--confirm", StringComparer.Ordinal))
+                throw new ArgumentException("Для рекурсивного удаления требуется --confirm.");
+            files.Remove(Area(removeOptions), entry, recursive);
+            return "Объект удалён из дерева.";
+        }
+        if (args is ["versions", "list", var history, .. var historyOptions])
+            return files.Versions(Area(historyOptions), history, historyOptions.Contains("--deleted", StringComparer.Ordinal));
+        if (args is ["versions", "restore", var restoreId, var restorePath, .. var restoreOptions])
+            return files.Restore(Area(restoreOptions), Id(restoreId), restorePath, token);
+        if (args is ["versions", "resolve", var resolvePath, .. var resolveOptions])
+            return files.Resolve(Area(resolveOptions), resolvePath, OptionalId(resolveOptions, "--use") ??
+                throw new ArgumentException("Укажите --use."), token);
         throw new ArgumentException("Неизвестная или неподтверждённая команда Storage.");
     }
+
+    static string Area(string[] args) => Option(args, "--area") ?? "general";
+    static Guid? OptionalId(string[] args, string name) => Option(args, name) is { } value ? Id(value) : null;
+
+    static long? OptionNumber(string[] args, string name) => Option(args, name) is not { } value ? null :
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) ? number :
+        throw new ArgumentException("Диапазон указывается целым числом байт.");
 
     static Guid Id(string value) => Guid.TryParse(value, out var id) && id != Guid.Empty
         ? id : throw new ArgumentException("Укажите корректный идентификатор области Storage.");
@@ -165,26 +243,35 @@ internal sealed class StorageControl : IDisposable
         int port = 442, CancellationToken cancellation = default)
     {
         LocalAccess.DemandAdministrator();
-        if (args is ["volume", "remove", var id] && !Console.IsInputRedirected)
+        if (args is ["volume" or "area", "remove", var id] && !Console.IsInputRedirected)
         {
             Console.Error.Write($"Исключить пустую область {id}? [y/N] ");
             if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase)) return 1;
             args = [.. args, "--confirm"];
         }
-        if (args is ["volume", "remove", _])
+        if (args is ["volume" or "area", "remove", _])
             throw new ArgumentException("Для исключения области требуется --confirm или интерактивное подтверждение.");
         if (args is ["volume", "add", var path, .. _]) args[2] = Path.GetFullPath(path);
         var authorityPath = Path.Combine(data, "storage", Authority);
         if (!File.Exists(authorityPath))
             throw new IOException("Ключ управления Storage недоступен. Проверьте запуск обновлённой службы PNT и права администратора.");
         var secret = Convert.ToBase64String(ReadAuthority(authorityPath));
+        using var source = args is ["write", var file, .. _]
+            ? new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true) : null;
+        if (source is not null) args[1] = "-";
         using var peer = await Peer.ConnectRaw(IPAddress.Loopback.ToString(), Certificate.Fingerprint(cert), cert, cancellation, port);
         await Peer.Send(peer.Stream, new Message(Request, Secret: secret,
             StoreData: JsonSerializer.SerializeToElement(args, App.Json)), cancellation);
         var response = await Peer.Read(peer.Stream, cancellation);
-        if (response?.Type != Result) throw new IOException(response?.Error ?? "Ядро PNT не поддерживает локальное хранилище.");
-        if (response.Error is { } error) throw new IOException(error);
-        var payload = response.StoreData ?? throw new IOException("Ядро PNT не вернуло данные Storage.");
+        if (response?.Type == Ready && source is not null)
+            response = await Upload(peer.Stream, source, cancellation);
+        if (response?.Type == Ready && args is ["read", _, .. var readOptions])
+        {
+            await Download(peer.Stream, Option(readOptions, "--output"), cancellation);
+            return 0;
+        }
+        CheckResult(response);
+        var payload = response!.StoreData ?? throw new IOException("Ядро PNT не вернуло данные Storage.");
         if (args is ["status"] or ["volume", "list"])
         {
             var status = payload.Deserialize<StorageStatus>(App.Json)!;
@@ -197,11 +284,61 @@ internal sealed class StorageControl : IDisposable
         return 0;
     }
 
+    static void CheckResult(Message? response)
+    {
+        if (response?.Type != Result) throw new IOException(response?.Error ?? "Ядро PNT не поддерживает локальное хранилище.");
+        if (response.Error is { } error) throw new IOException(error);
+    }
+
+    static async Task<Message?> Upload(Stream connection, Stream source, CancellationToken token)
+    {
+        var frames = new StorageFrames(connection);
+        var buffer = new byte[1024 * 1024];
+        try
+        {
+            int count;
+            while ((count = await source.ReadAsync(buffer, token)) != 0)
+                await frames.Send(buffer.AsMemory(0, count), token);
+            await frames.Finish(token);
+        }
+        catch (IOException transfer)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(2));
+            var response = await Peer.Read(connection, deadline.Token);
+            if (response?.Error is { } error) throw new IOException(error, transfer);
+            throw;
+        }
+        return await Peer.Read(connection, token);
+    }
+
+    static async Task Download(Stream connection, string? path, CancellationToken token)
+    {
+        var frames = new StorageFrames(connection);
+        if (path is null)
+        {
+            await frames.CopyToAsync(Console.OpenStandardOutput(), token);
+            CheckResult(await Peer.Read(connection, token));
+            return;
+        }
+        var destination = Path.GetFullPath(path);
+        var temporary = destination + ".pnt-read-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+                await frames.CopyToAsync(output, token);
+            CheckResult(await Peer.Read(connection, token));
+            File.Move(temporary, destination, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+    }
+
     public void Dispose()
     {
         lock (gate)
         {
             stopped = true;
+            while (active > 0) Monitor.Wait(gate);
             store?.Dispose();
             if (authority is not null) CryptographicOperations.ZeroMemory(authority);
         }

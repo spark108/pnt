@@ -177,6 +177,37 @@ static class StoreChecks
         var status = (await Invoke(key, ["status"]))?.StoreData;
         Assert(status?.GetProperty("volumes")[0].GetProperty("limit").GetInt64() == 16 * 1024 * 1024,
             "Storage volume did not persist through the core's API.");
+        using (var upload = await OpenFileRequest(["write", "-", "/stream.bin"]))
+        {
+            Assert((await Peer.Read(upload.Stream))?.Type == "storage-local-ready", "Core did not start the write stream.");
+            var frames = new StorageFrames(upload.Stream);
+            var bytes = new byte[4 * 1024 * 1024 + 3];
+            bytes[^1] = 73;
+            await frames.Send(bytes, default);
+            await frames.Finish(default);
+            var reply = await Peer.Read(upload.Stream);
+            Assert(reply?.StoreData?.GetProperty("size").GetInt64() == bytes.Length, "Framed upload was not durably published.");
+        }
+        using (var download = await OpenFileRequest(["read", "/stream.bin", "--offset", "4194302", "--length", "5"]))
+        {
+            Assert((await Peer.Read(download.Stream))?.Type == "storage-local-ready", "Core did not start a read stream.");
+            using var output = new MemoryStream();
+            await new StorageFrames(download.Stream).CopyToAsync(output);
+            Assert(output.ToArray().SequenceEqual(new byte[] { 0, 0, 0, 0, 73 }) &&
+                (await Peer.Read(download.Stream))?.Error is null, "Framed range read returned the wrong data.");
+        }
         Console.WriteLine("PASS: Storage volume administration through authenticated loopback core API");
+
+        async Task<Peer> OpenFileRequest(string[] args)
+        {
+            var peer = await Peer.ConnectRaw("127.0.0.1", Certificate.Fingerprint(cert), cert, port: port);
+            try
+            {
+                await Peer.Send(peer.Stream, new Message(StorageControl.Request, Secret: key,
+                    StoreData: System.Text.Json.JsonSerializer.SerializeToElement(args, App.Json)));
+                return peer;
+            }
+            catch { peer.Dispose(); throw; }
+        }
     }
 }

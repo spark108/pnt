@@ -249,6 +249,13 @@ internal sealed class StorageBlockStore : IDisposable
             yield return Put(domain, chunk, cancellation);
     }
 
+    internal T Metadata<T>(Func<StorageIndex, T> action)
+    {
+        layout.EnterReadLock();
+        try { lock (accounting) return action(index); }
+        finally { layout.ExitReadLock(); }
+    }
+
     long Writable(Volume volume, long free, string metadataDisk)
     {
         var sameDisk = volumes.Values.Where(item => item.Config.Disk == volume.Config.Disk).ToArray();

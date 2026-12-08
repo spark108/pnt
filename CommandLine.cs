@@ -72,6 +72,8 @@ static class CommandLine
                     "--require-cluster" => "Вернуть ошибку, если узел не состоит в активном кластере.",
                     "--check" => "Только проверить наличие новой версии без установки.",
                     "--confirm" => "Подтвердить исключение пустой области.",
+                    "--recursive" => "Рекурсивно удалить записи каталога.",
+                    "--deleted" => "Включить историю удалённого файла.",
                     "--tap" => "Показать MAC, адреса и RTT сети TAP.",
                     "--interactive" when path == "node list" => "Обновлять таблицу на месте до Ctrl+C.",
                     _ => "Интерактивный режим."
@@ -173,6 +175,37 @@ static class CommandLine
             [("storage_id", "ID области.")], flags: ["--confirm"]);
         Leaf("storage scrub", "Проверить хеши блоков и восстановить локальный индекс.",
             options: [("--volume", "ID проверяемой области. По умолчанию все доступные.", false)]);
+        Group("storage area", "Логические области файловой системы PNT Storage.");
+        Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
+        var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
+        var versionOption = ("--version", "ID читаемой версии.", false);
+        Leaf("storage area list", "Показать локально известные области.");
+        Leaf("storage area status", "Показать настройки области.", [("area", "Имя области.")]);
+        Leaf("storage area create", "Создать пользовательскую область.", [("name", "Имя области.")],
+            [("--policy", "capacity, balanced, protected или strict.", false)]);
+        Leaf("storage area remove", "Исключить пустую пользовательскую область.",
+            [("area", "Имя области.")], flags: ["--confirm"]);
+        Leaf("storage ls", "Показать файлы и каталоги.", [("path?", "Путь к каталогу.")], [areaOption]);
+        Leaf("storage stat", "Показать свойства файла или каталога.", [("path", "Путь в области.")], [areaOption]);
+        Leaf("storage mkdir", "Создать каталог.", [("path", "Путь нового каталога.")], [areaOption]);
+        Leaf("storage read", "Прочитать поток файла или диапазон.", [("path", "Путь к файлу.")],
+            [areaOption, versionOption, ("--offset", "Смещение в байтах.", false), ("--length", "Длина в байтах.", false),
+             ("--output", "Путь локальной копии. По умолчанию stdout.", false)]);
+        Leaf("storage write", "Опубликовать новую версию из локального файла.",
+            [("local_file", "Источник на локальной машине."), ("path", "Путь назначения в области.")],
+            [areaOption, ("--base", "ID базовой версии.", false)]);
+        Leaf("storage move", "Переместить или переименовать объект внутри области.",
+            [("source", "Исходный путь."), ("destination", "Путь назначения.")], [areaOption]);
+        Leaf("storage copy", "Скопировать файл внутри области.",
+            [("source", "Исходный путь."), ("destination", "Путь назначения.")], [areaOption, versionOption]);
+        Leaf("storage remove", "Удалить объект из текущего дерева с сохранением истории.",
+            [("path", "Путь к объекту.")], [areaOption], ["--recursive", "--confirm"]);
+        Leaf("storage versions list", "Показать версии файла.",
+            [("path", "Путь к файлу.")], [areaOption], ["--deleted"]);
+        Leaf("storage versions restore", "Опубликовать сохранённую версию по указанному пути.",
+            [("version_id", "ID версии."), ("path", "Путь назначения.")], [areaOption]);
+        Leaf("storage versions resolve", "Разрешить конфликт выбором версии.",
+            [("path", "Путь к файлу.")], [areaOption, ("--use", "ID выбранной версии.", true)]);
         Group("tap", "Внутренняя Ethernet-сеть узлов PNT.");
         Group("cache", "Кэш компонентов PNT на узлах кластера.");
         Leaf("cache publish", "Подписать и опубликовать файл компонента.", [("name", "Имя и версия компонента."), ("file", "Файл компонента.")]);

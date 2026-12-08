@@ -9,7 +9,7 @@ static class StorageChecks
     static void Reject(Action action)
     {
         try { action(); }
-        catch (Exception e) when (e is IOException or ArgumentException) { return; }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException) { return; }
         throw new Exception("Storage operation unexpectedly succeeded.");
     }
 
@@ -17,6 +17,21 @@ static class StorageChecks
     {
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
             base.ReadAsync(buffer[..Math.Min(977, buffer.Length)], token);
+    }
+
+    sealed class DelayedRead(byte[] bytes, Task ready) : MemoryStream(bytes)
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            await ready.WaitAsync(token);
+            return await base.ReadAsync(buffer, token);
+        }
+    }
+
+    sealed class BrokenRead : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            ValueTask.FromException<int>(new IOException("Abrupt disconnect"));
     }
 
     static async Task CheckChunking()
@@ -175,7 +190,72 @@ static class StorageChecks
             Directory.Delete(second);
             Directory.Move(hidden, second);
             Require(store.Read(orphan).Length == 4 && store.Scrub(b.Id).Single().Verified > 0, "Volume could not resume after returning.");
+            await CheckFileSystem(store);
         }
         Console.WriteLine("PASS: FastCDC, multi-volume accounting, quotas, concurrent reservations, CAS, durable publish, corruption, index recovery, offline volume");
+    }
+
+    static async Task CheckFileSystem(StorageBlockStore blocks)
+    {
+        var files = new StorageFileSystem(blocks, "fixture");
+        Require(files.Areas().Select(area => area.Name).SequenceEqual(["general", "system"]), "Built-in areas are missing.");
+        Reject(() => files.RemoveArea("general"));
+        Reject(() => files.Mkdir("system", "/unauthorized"));
+        Reject(() => files.Mkdir("general", "/AUX.txt"));
+        var area = files.CreateArea("Projects", "balanced");
+        Require(files.Area("projects").Id == area.Id, "Area lookup lost portable casing.");
+        files.Mkdir("projects", "/Reports");
+        files.Mkdir("projects", "/Reports/2026");
+        Reject(() => files.Move("projects", "/Reports", "/Reports/2026/loop"));
+        Reject(() => files.Remove("projects", "/Reports", false));
+        const string path = "/reports/2026/Original.bin";
+        var payload = new byte[StorageChunker.Maximum + 128];
+        payload[^1] = 99;
+        using var input = new MemoryStream(payload);
+        var original = await files.Write("projects", path, input, null, default);
+        var pinned = files.Open("projects", path);
+        Require(Read(pinned, StorageChunker.Maximum - 3, 131).SequenceEqual(payload[^131..]), "Range read crossed the wrong block boundary.");
+        using var broken = new BrokenRead();
+        try
+        {
+            await files.Write("projects", path, broken, original.Id, default);
+            throw new Exception("Interrupted upload published a version.");
+        }
+        catch (IOException) { }
+        Require(files.Open("projects", path).Version.Id == original.Id, "An interrupted write hid the published version.");
+
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var first = new DelayedRead([3, 4, 5], release.Task);
+        using var second = new DelayedRead([8, 9], release.Task);
+        var a = files.Write("projects", path, first, original.Id, default);
+        var b = files.Write("projects", path, second, original.Id, default);
+        release.SetResult();
+        var concurrent = await Task.WhenAll(a, b);
+        Require(files.Stat("projects", path).Heads.Length == 2 && concurrent.All(version => version.Parents.SequenceEqual([original.Id])),
+            "Concurrent file versions were collapsed.");
+        Reject(() => files.Open("projects", path));
+        Require(Read(pinned, payload.Length - 1, 1).SequenceEqual(new byte[] { 99 }), "Pinned version changed after publishing newer data.");
+        var resolved = files.Resolve("projects", path, concurrent[0].Id, default);
+        Require(resolved.Parents.Length == 2 && Read(files.Open("projects", path)).SequenceEqual(new byte[] { 3, 4, 5 }),
+            "Explicit resolution did not preserve the history.");
+        var moved = files.Move("projects", path, "/Reports/2026/Renamed.bin");
+        Require(moved.Id == original.File, "Rename changed the file ID.");
+        files.Copy("projects", "/Reports/2026/Renamed.bin", "/Reports/copy.bin", null, default);
+        files.Remove("projects", "/Reports/2026", true);
+        Require(files.Versions("projects", "/Reports/2026/Renamed.bin", true).Length == 4, "Deletion lost retained versions.");
+        files.Restore("projects", original.Id, "/Reports/restored.bin", default);
+        Require(Read(files.Open("projects", "/Reports/restored.bin"), payload.Length - 1, 1).SequenceEqual(new byte[] { 99 }),
+            "Restore did not reuse the checked blocks.");
+        Reject(() => files.RemoveArea("projects"));
+        Require(new StorageFileSystem(blocks, "fixture").Stat("projects", "/Reports/restored.bin").Heads.Length == 1,
+            "Re-opening the VFS did not preserve published metadata.");
+        Console.WriteLine("PASS: Storage areas, portable names, immutable manifests, range reads, conflicting heads, rename, tombstones and restore");
+
+        byte[] Read(StorageRead read, long offset = 0, long? length = null)
+        {
+            using var output = new MemoryStream();
+            foreach (var part in files.Read(read, offset, length, default)) output.Write(part.Span);
+            return output.ToArray();
+        }
     }
 }

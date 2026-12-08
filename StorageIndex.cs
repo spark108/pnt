@@ -38,13 +38,15 @@ internal sealed class StorageIndex : IDisposable
         catch { connection.Dispose(); throw; }
     }
 
-    SqliteCommand Command(string sql, params (string Name, object Value)[] values)
+    internal SqliteCommand Command(string sql, params (string Name, object Value)[] values)
     {
         var command = connection.CreateCommand();
         command.CommandText = sql;
         foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
         return command;
     }
+
+    internal SqliteTransaction Begin() => connection.BeginTransaction();
 
     internal StorageVolume[] Volumes()
     {
