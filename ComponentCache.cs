@@ -258,7 +258,8 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
         {
             var component = NameIsValid(request.Name) ? ReadManifest(request.Name!) : null;
             var sha = component?.Sha256 ?? request.Host;
-            var size = HashIsValid(sha) ? Size(sha!) : 0;
+            var size = HashIsValid(sha) ? StoredSize(sha!) : 0;
+            if (size == 0 && HashIsValid(sha)) size = Size(sha!);
             if (SizeIsValid(size) && (component is null || component.Size == size))
             {
                 await Peer.Send(stream, new Message("component-offer", RequestId: request.RequestId,
@@ -266,17 +267,21 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
                 return;
             }
         }
-        else if (HashIsValid(request.Host) && SizeIsValid(Size(request.Host!)) && await downloads.WaitAsync(0, token))
+        else if (HashIsValid(request.Host) && await downloads.WaitAsync(0, token))
         {
             try
             {
-                await using var file = Open(Blob(request.Host!));
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
                 lifetime.CancelAfter(TimeSpan.FromMinutes(5));
-                await Peer.Send(stream, new Message("component-data", RequestId: request.RequestId), lifetime.Token);
-                await file.CopyToAsync(stream, lifetime.Token);
-                await stream.FlushAsync(lifetime.Token);
-                return;
+                if (await SendStorageComponent(request.Host!, stream, request, lifetime.Token)) return;
+                if (SizeIsValid(Size(request.Host!)))
+                {
+                    await using var file = Open(Blob(request.Host!));
+                    await Peer.Send(stream, new Message("component-data", RequestId: request.RequestId), lifetime.Token);
+                    await file.CopyToAsync(stream, lifetime.Token);
+                    await stream.FlushAsync(lifetime.Token);
+                    return;
+                }
             }
             finally { downloads.Release(); }
         }

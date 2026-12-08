@@ -20,7 +20,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         init
         {
             storageControl = value;
-            if (value is not null) ftp.Storage = new(value, storageNetwork);
+            if (value is not null)
+            {
+                ftp.Storage = new(value, storageNetwork);
+                components.BindStorage(value);
+            }
         }
     }
     readonly string id = Certificate.Id(cert);
@@ -68,6 +72,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         _ = Task.Run(Maintain);
         var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
+        var componentWork = Storage is null ? Task.CompletedTask : components.MaintainStorage(stop.Token);
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
@@ -89,6 +94,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             await proxyWork;
             await storageWork;
             await mountWork;
+            await componentWork;
             await ftp.Stop();
             await web.Stop();
             control.Stop();

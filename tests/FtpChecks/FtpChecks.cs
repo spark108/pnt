@@ -126,6 +126,29 @@ static class FtpChecks
             Assert(tree.Length==1 && tree.SequenceEqual(Tree(otherStorage)),"Concurrent directory moves caused a cycle or divergence");
             Console.WriteLine("PASS: signed journal synchronization, duplicate transfer, remote range, concurrent versions and cycle-free merge.");
 
+            var cachePath=Directory.CreateDirectory(Path.Combine(directory,"bootstrap-cache")).FullName;
+            using var bootstrapMembers=new Store(Path.Combine(directory,"bootstrap-members.db"));
+            bootstrapMembers.Set("self",ids[0]);
+            var cache=new ComponentCache(bootstrapMembers,certs[0],cachePath);
+            cache.BindStorage(otherStorage);
+            var revision=new string('a',40);
+            var artifact=Path.Combine(directory,"bootstrap.bin");
+            await File.WriteAllBytesAsync(artifact,content,stop.Token);
+            var component=await cache.Publish("pnt-release-"+revision+"-linux-x64-debian12",artifact,stop.Token);
+            Assert(await cache.MirrorBootstrappingComponents(stop.Token)==1,"Signed bootstrap component was not mirrored");
+            File.Delete(Path.Combine(cachePath,component.Sha256+".blob"));
+            var reopened=new ComponentCache(bootstrapMembers,certs[0],cachePath);
+            reopened.BindStorage(otherStorage);
+            Assert(await reopened.MirrorBootstrappingComponents(stop.Token)==0,"Restart duplicated a component version");
+            using var componentResponse=new MemoryStream();
+            await reopened.Serve(componentResponse,new Message(ComponentCache.Download,Host:component.Sha256),stop.Token);
+            componentResponse.Position=0;
+            Assert((await Peer.Read(componentResponse))?.Type=="component-data","Storage component was not served without the legacy blob");
+            using var componentBytes=new MemoryStream();
+            await componentResponse.CopyToAsync(componentBytes,stop.Token);
+            Assert(componentBytes.ToArray().SequenceEqual(content),"The bootstrap component changed in Storage");
+            Console.WriteLine("PASS: signed bootstrap component in system, reopen and download without the legacy blob.");
+
             async Task AddVolume(StorageControl core,string root,string path)
             {
                 using var response=new MemoryStream();

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace Pnt;
 
 internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads);
@@ -279,17 +281,35 @@ internal sealed partial class StorageFileSystem
     static ReadOnlyMemory<byte> Slice(byte[] bytes, int length, int start, int count) => bytes.Length == length
         ? bytes.AsMemory(start, count) : throw new InvalidDataException("Длина блока не совпадает с манифестом.");
 
-    internal async Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network = null)
+    internal Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token,
+        StorageNetwork? network = null) => WriteCore(name, path, data, basis, token, network, null);
+
+    internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
+    {
+        var parts = StoragePath.Parse(path);
+        if (parts.Length < 2 || parts[0] != "pnt" || !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
+            component.Size is <= 0 or > ComponentCache.MaxSize)
+            throw new ArgumentException("Недопустимый системный компонент PNT Storage.");
+        return WriteCore("system", path, data, null, token, null, component);
+    }
+
+    async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
+        StorageNetwork? network, CachedComponent? component)
     {
         var minimum = 1;
         StorageSyncTarget[] peers = [];
         var draft = Change(meta =>
         {
-            var area = Writable(meta, name);
+            var area = component is null ? Writable(meta, name) : meta.Area("system");
             minimum = area.Policy == "strict" ? 2 : 1;
             if (network is not null) peers = meta.SyncTargets().Where(peer => peer.Area == area.Id && peer.Node != node).ToArray();
             if (peers.Length + 1 < minimum) throw new IOException("Для публикации в области Strict нужны подтверждения двух узлов.");
+            if (component is not null)
+            {
+                var parent = meta.Entry(area.Id);
+                foreach (var subdir in StoragePath.Parse(path)[..^1])
+                    parent = Folder(meta.Child(parent.Id, subdir) ?? meta.Insert(area.Id, parent.Id, subdir, true));
+            }
             var target = Target(meta, area.Id, path);
             var current = meta.Child(target.Parent.Id, target.Name);
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
@@ -300,18 +320,23 @@ internal sealed partial class StorageFileSystem
         });
         try
         {
+            using var digest = component is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var size = 0L;
             var batch = new List<StorageExtent>(32);
             await foreach (var bytes in StorageChunker.Split(data, token))
             {
                 var block = StorageBlockFile.Identify(draft.Area, bytes);
-                await Place(draft, block, bytes, peers, minimum, network, token);
-                batch.Add(new(size, bytes.Length, block.Hash));
                 size = checked(size + bytes.Length);
+                if (component is not null && size > component.Size) throw new IOException("Размер компонента PNT превышает подписанный.");
+                digest?.AppendData(bytes);
+                await Place(draft, block, bytes, peers, minimum, network, token);
+                batch.Add(new(size - bytes.Length, bytes.Length, block.Hash));
                 if (batch.Count < 32) continue;
                 Change(meta => { meta.Stage(draft.Id, batch); return true; });
                 batch.Clear();
             }
+            if (component is not null && (size != component.Size || Convert.ToHexStringLower(digest!.GetHashAndReset()) != component.Sha256))
+                throw new IOException("Компонент PNT не совпадает с подписанным манифестом.");
             token.ThrowIfCancellationRequested();
             return Change(meta =>
             {
