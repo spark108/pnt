@@ -4,7 +4,8 @@ namespace Pnt;
 
 internal enum StorageVolumeMode { ReadWrite, ReadOnly, Draining, Offline, Error }
 
-internal sealed record StorageVolume(Guid Id, string Path, string Disk, string Location, long Limit, long Reserve, int Priority, StorageVolumeMode Mode);
+internal sealed record StorageVolume(Guid Id, string Path, string Disk, string Location, long Limit, long Reserve, int Priority,
+    StorageVolumeMode Mode, long SystemReserve = 0);
 internal readonly record struct StorageBlockId(Guid Domain, string Hash);
 internal sealed record StorageBlockLocation(StorageBlockId Block, Guid Volume, int Length, long Allocated);
 
@@ -32,6 +33,8 @@ internal sealed class StorageIndex : IDisposable
                   volume TEXT NOT NULL REFERENCES local_volumes(id), domain TEXT NOT NULL, hash TEXT NOT NULL,
                   length INTEGER NOT NULL, allocated INTEGER NOT NULL, PRIMARY KEY(volume,domain,hash));
                 CREATE INDEX IF NOT EXISTS local_blocks_by_hash ON local_blocks(domain,hash);
+                CREATE TABLE IF NOT EXISTS local_system_reserves(
+                  volume TEXT PRIMARY KEY REFERENCES local_volumes(id) ON DELETE CASCADE, bytes INTEGER NOT NULL);
                 """);
             schema.ExecuteNonQuery();
         }
@@ -50,24 +53,33 @@ internal sealed class StorageIndex : IDisposable
 
     internal StorageVolume[] Volumes()
     {
-        using var command = Command("SELECT id,path,disk,location,quota,reserve,priority,mode FROM local_volumes ORDER BY path");
+        using var command = Command("""
+            SELECT v.id,v.path,v.disk,v.location,v.quota,v.reserve,v.priority,v.mode,coalesce(s.bytes,0)
+            FROM local_volumes v LEFT JOIN local_system_reserves s ON s.volume=v.id ORDER BY v.path
+            """);
         using var rows = command.ExecuteReader();
         var volumes = new List<StorageVolume>();
         while (rows.Read())
             volumes.Add(new(Guid.ParseExact(rows.GetString(0), "N"), rows.GetString(1), rows.GetString(2), rows.GetString(3),
-                rows.GetInt64(4), rows.GetInt64(5), rows.GetInt32(6), (StorageVolumeMode)rows.GetInt32(7)));
+                rows.GetInt64(4), rows.GetInt64(5), rows.GetInt32(6), (StorageVolumeMode)rows.GetInt32(7), rows.GetInt64(8)));
         return volumes.ToArray();
     }
 
     internal void Save(StorageVolume volume)
     {
+        using var transaction = Begin();
         using var command = Command("""
             INSERT INTO local_volumes(id,path,disk,location,quota,reserve,priority,mode)
             VALUES($id,$path,$disk,$location,$quota,$reserve,$priority,$mode)
-            ON CONFLICT(id) DO UPDATE SET quota=$quota,reserve=$reserve,priority=$priority,mode=$mode
+            ON CONFLICT(id) DO UPDATE SET quota=$quota,reserve=$reserve,priority=$priority,mode=$mode;
+            INSERT INTO local_system_reserves(volume,bytes) VALUES($id,$system)
+            ON CONFLICT(volume) DO UPDATE SET bytes=excluded.bytes;
             """, ("$id", volume.Id.ToString("N")), ("$path", volume.Path), ("$disk", volume.Disk), ("$location", volume.Location),
-            ("$quota", volume.Limit), ("$reserve", volume.Reserve), ("$priority", volume.Priority), ("$mode", (int)volume.Mode));
+            ("$quota", volume.Limit), ("$reserve", volume.Reserve), ("$priority", volume.Priority), ("$mode", (int)volume.Mode),
+            ("$system", volume.SystemReserve));
+        command.Transaction = transaction;
         command.ExecuteNonQuery();
+        transaction.Commit();
     }
 
     internal void RemoveVolume(Guid id)
@@ -102,6 +114,13 @@ internal sealed class StorageIndex : IDisposable
     internal long Allocated(Guid id)
     {
         using var command = Command("SELECT coalesce(sum(allocated),0) FROM local_blocks WHERE volume=$id", ("$id", id.ToString("N")));
+        return (long)command.ExecuteScalar()!;
+    }
+
+    internal long SystemAllocated(Guid id)
+    {
+        using var command = Command("SELECT coalesce(sum(allocated),0) FROM local_blocks WHERE volume=$id AND domain=$domain",
+            ("$id", id.ToString("N")), ("$domain", StorageMetadata.SystemArea.ToString("N")));
         return (long)command.ExecuteScalar()!;
     }
 

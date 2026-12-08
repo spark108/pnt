@@ -15,7 +15,14 @@ internal sealed partial class StorageNetwork
             while (await timer.WaitForNextTickAsync(token))
             {
                 if (!core.IsConfigured) continue;
-                try { await Sync(core, null, token); }
+                try
+                {
+                    await Sync(core, null, token);
+                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    budget.CancelAfter(TimeSpan.FromSeconds(24));
+                    await core.UseFilesAsync(files => files.Replicate(this, null, null, repair: false, budget.Token), budget.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
                 catch (Exception error) when (error is not OperationCanceledException)
                 { Console.Error.WriteLine("pnt: Storage: " + error.Message); }
             }

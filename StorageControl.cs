@@ -100,6 +100,13 @@ internal sealed class StorageControl : IDisposable
         finally { Leave(); }
     }
 
+    internal async Task<T> UseFilesAsync<T>(Func<StorageFileSystem, Task<T>> action, CancellationToken token)
+    {
+        var core = Enter(token);
+        try { return await action(core.Files); }
+        finally { Leave(); }
+    }
+
     internal bool IsConfigured
     {
         get { lock (gate) return !stopped && authority is not null &&
@@ -137,7 +144,7 @@ internal sealed class StorageControl : IDisposable
             {
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
-                value = await localFiles.Write(Area(writeOptions), writePath, upload, OptionalId(writeOptions, "--base"), token);
+                value = await localFiles.Write(Area(writeOptions), writePath, upload, OptionalId(writeOptions, "--base"), token, network);
             }
             else if (args is ["node", "list"])
             {
@@ -156,6 +163,13 @@ internal sealed class StorageControl : IDisposable
                 var area = advertised.Areas.SingleOrDefault(candidate => StoragePath.Key(candidate.Name) == StoragePath.Key(StoragePath.Name(remoteArea))) ??
                     throw new DirectoryNotFoundException("Указанный узел не предоставил область Storage.");
                 value = localFiles.JoinArea(area, remoteNode);
+            }
+            else if (args is ["replicate" or "repair", .. var replicaOptions])
+            {
+                if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
+                var replicaPath = Option(replicaOptions, "--path");
+                var area = Option(replicaOptions, "--area") ?? (replicaPath is not null ? "general" : null);
+                value = await localFiles.Replicate(network, area, replicaPath, args[0] == "repair", token);
             }
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
@@ -187,9 +201,10 @@ internal sealed class StorageControl : IDisposable
                 throw new ArgumentException("Область Storage не найдена.");
         if (args is ["volume", "add", var path, .. var options])
             return store.Add(path, OptionSize(options, "--limit") ?? long.MaxValue, OptionSize(options, "--reserve") ?? 0,
-                OptionInteger(options, "--priority") ?? 0);
+                OptionInteger(options, "--priority") ?? 0, OptionSize(options, "--system-reserve") ?? 0);
         if (args is ["volume", "limit", var quotaId, var limit, .. var quotaOptions])
-            return store.Configure(Id(quotaId), Size(limit), OptionSize(quotaOptions, "--reserve"));
+            return store.Configure(Id(quotaId), Size(limit), OptionSize(quotaOptions, "--reserve"),
+                systemReserve: OptionSize(quotaOptions, "--system-reserve"));
         if (args is ["volume", "mode", var modeId, var mode])
             return store.Configure(Id(modeId), mode: mode switch
             {
@@ -328,9 +343,9 @@ internal sealed class StorageControl : IDisposable
         if (args is ["status"] or ["volume", "list"])
         {
             var status = payload.Deserialize<StorageStatus>(App.Json)!;
-            CliOutput.Table(["ID", "Каталог", "Состояние", "Занято", "Резерв", "Доступно для записи", "Ошибка"],
+            CliOutput.Table(["ID", "Каталог", "Состояние", "Занято", "Резерв", "Резерв system", "Доступно для записи", "Ошибка"],
                 status.Volumes.Select(volume => new CliCell[] { volume.Id.ToString("N"), volume.Path, volume.State.ToString(),
-                    volume.Used.ToString(), volume.Reserve.ToString(), volume.Writable.ToString(), volume.Error ?? "" }));
+                    volume.Used.ToString(), volume.Reserve.ToString(), volume.SystemReserve.ToString(), volume.Writable.ToString(), volume.Error ?? "" }));
             Console.WriteLine($"Физические тома: доступно {status.Free} / {status.Capacity} байт. Резерв метаданных: {status.MetadataReserve} байт.");
         }
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));

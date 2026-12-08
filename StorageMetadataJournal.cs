@@ -21,6 +21,13 @@ internal sealed partial class StorageMetadata
           clock INTEGER NOT NULL, author TEXT NOT NULL, deleted INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS vfs_incoming_manifests(
           id TEXT PRIMARY KEY, area TEXT NOT NULL, author TEXT NOT NULL, body TEXT);
+        CREATE TABLE IF NOT EXISTS vfs_owned_placements(
+          area TEXT NOT NULL, hash TEXT NOT NULL, author TEXT NOT NULL, PRIMARY KEY(area,hash,author)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS vfs_remote_placements(
+          area TEXT NOT NULL, hash TEXT NOT NULL, node TEXT NOT NULL, receipt TEXT NOT NULL,
+          PRIMARY KEY(area,hash,node)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS vfs_replication_cursors(
+          area TEXT PRIMARY KEY, version TEXT NOT NULL, offset INTEGER NOT NULL) WITHOUT ROWID;
         """);
 
     internal StorageSyncTarget[] SyncTargets() => Read("SELECT node,area FROM vfs_peer_sync ORDER BY node,area",

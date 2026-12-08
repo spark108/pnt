@@ -5,7 +5,7 @@ namespace Pnt;
 
 internal record StorageVolumeStatus(Guid Id, string Node, string Path, string Disk, StorageVolumeMode Mode,
     StorageVolumeMode State, long Limit, long Reserve, int Priority, long Used, long Reserved,
-    long Total, long Free, long Writable, string? Error);
+    long Total, long Free, long Writable, string? Error, long SystemReserve);
 internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve);
 internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool Reused);
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
@@ -64,9 +64,10 @@ internal sealed class StorageBlockStore : IDisposable
         catch { index.Dispose(); throw; }
     }
 
-    internal StorageVolume Add(string path, long limit, long reserve, int priority)
+    internal StorageVolume Add(string path, long limit, long reserve, int priority, long systemReserve = 0)
     {
         ValidateCapacity(limit, reserve);
+        ValidateSystemReserve(limit, systemReserve);
         if (!Path.IsPathFullyQualified(path)) throw new ArgumentException("Укажите абсолютный путь к каталогу.");
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         layout.EnterWriteLock();
@@ -89,7 +90,8 @@ internal sealed class StorageBlockStore : IDisposable
             var marker = File.Exists(markerPath) ? ReadMarker(markerPath) : CreateMarker(disk);
             if (marker.Node != node || marker.Disk != disk.Identity || volumes.ContainsKey(marker.Id))
                 throw new IOException("Область принадлежит другому узлу, находится на другом диске или уже зарегистрирована.");
-            var config = new StorageVolume(marker.Id, path, marker.Disk, disk.Location, limit, reserve, priority, StorageVolumeMode.ReadWrite);
+            var config = new StorageVolume(marker.Id, path, marker.Disk, disk.Location, limit, reserve, priority,
+                StorageVolumeMode.ReadWrite, systemReserve);
             var registered = new Volume(config);
             index.Save(config);
             volumes.Add(config.Id, registered);
@@ -99,7 +101,8 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitWriteLock(); }
     }
 
-    internal StorageVolume Configure(Guid id, long? limit = null, long? reserve = null, StorageVolumeMode? mode = null)
+    internal StorageVolume Configure(Guid id, long? limit = null, long? reserve = null, StorageVolumeMode? mode = null,
+        long? systemReserve = null)
     {
         layout.EnterWriteLock();
         try
@@ -109,9 +112,10 @@ internal sealed class StorageBlockStore : IDisposable
             var next = current with
             {
                 Limit = limit ?? current.Limit, Reserve = reserve ?? current.Reserve,
-                Mode = mode ?? current.Mode
+                Mode = mode ?? current.Mode, SystemReserve = systemReserve ?? current.SystemReserve
             };
             ValidateCapacity(next.Limit, next.Reserve);
+            ValidateSystemReserve(next.Limit, next.SystemReserve);
             if (next.Mode == StorageVolumeMode.Error) throw new ArgumentException("Режим Error устанавливается ядром.");
             index.Save(next);
             volume.Config = next;
@@ -183,7 +187,7 @@ internal sealed class StorageBlockStore : IDisposable
             }
         }
         return new(config.Id, node, config.Path, config.Disk, config.Mode, state, config.Limit, config.Reserve,
-            config.Priority, volume.Used + volume.Quarantined, volume.Reserved, total, free, writable, error);
+            config.Priority, volume.Used + volume.Quarantined, volume.Reserved, total, free, writable, error, config.SystemReserve);
     }
 
     internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default)
@@ -214,7 +218,7 @@ internal sealed class StorageBlockStore : IDisposable
                         {
                             var space = disk.Space();
                             allocated = Allocate(StorageBlockFile.HeaderSize + bytes.Length, space.AllocationUnit);
-                            if (allocated > Writable(volume, space.Free, metadataDisk.Identity)) continue;
+                            if (allocated > Writable(volume, space.Free, metadataDisk.Identity, domain == StorageMetadata.SystemArea)) continue;
                             volume.Reserved += allocated;
                         }
                         try
@@ -256,7 +260,7 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
-    long Writable(Volume volume, long free, string metadataDisk)
+    long Writable(Volume volume, long free, string metadataDisk, bool system = false)
     {
         var sameDisk = volumes.Values.Where(item => item.Config.Disk == volume.Config.Disk).ToArray();
         var reserve = sameDisk.Max(item => item.Config.Reserve);
@@ -264,6 +268,15 @@ internal sealed class StorageBlockStore : IDisposable
         var filesystem = Math.Max(0, free - Math.Min(free, reserve));
         if (volume.Config.Disk == metadataDisk) filesystem = Math.Max(0, filesystem - metadataReserve);
         var quota = Math.Max(0, volume.Config.Limit - volume.Used - volume.Quarantined - volume.Reserved);
+        if (!system)
+        {
+            foreach (var item in sameDisk.Where(item => item.Config.SystemReserve != 0))
+            {
+                var withheld = Math.Max(0, item.Config.SystemReserve - index.SystemAllocated(item.Config.Id));
+                filesystem = Math.Max(0, filesystem - withheld);
+                if (item == volume) quota = Math.Max(0, quota - withheld);
+            }
+        }
         return Math.Min(quota, Math.Max(0, filesystem - pending));
     }
 
@@ -579,6 +592,10 @@ internal sealed class StorageBlockStore : IDisposable
     static void ValidateCapacity(long limit, long reserve)
     {
         if (limit < 0 || reserve < 0) throw new ArgumentException("Квота и резерв должны быть неотрицательными.");
+    }
+    static void ValidateSystemReserve(long limit, long reserve)
+    {
+        if (reserve < 0 || reserve > limit) throw new ArgumentException("Резерв system должен укладываться в квоту тома.");
     }
     Volume Find(Guid id) => volumes.TryGetValue(id, out var volume) ? volume : throw new ArgumentException("Область Storage не найдена.");
     object Stripe(StorageBlockId id) => blocks[(int)((uint)id.GetHashCode() % blocks.Length)];

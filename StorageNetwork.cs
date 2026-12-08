@@ -8,7 +8,7 @@ using System.Text.Json;
 namespace Pnt;
 
 internal record StoragePeerCall(int Protocol, string Sender, string Target, string Kind, Guid Nonce, long Expires,
-    Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null);
+    Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null, int Length = 0);
 internal record StoragePeerEnvelope(StoragePeerCall Call, byte[] Certificate, byte[] Signature);
 internal record StoragePeerInfo(int Protocol, StorageArea[] Areas);
 internal record StoragePeerStatus(string Node, StoragePeerInfo? Storage, string? Error);
@@ -66,7 +66,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         try
         {
             var call = Authenticate(message);
-            var limit = call.Kind == "block" ? transfers : queries;
+            var limit = call.Kind is "block" or "placed-block" or "store-block" ? transfers : queries;
             if (!await limit.WaitAsync(0, token)) throw new IOException("Узел Storage занят.");
             slot = limit;
             switch (call.Kind)
@@ -78,6 +78,17 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                 case "journal-page" when call.Hashes.Length == 0 && ValidCursor(call.Cursor):
                     var page = core.UseFiles(files => files.JournalPage(call.Area, call.Sender, call.Cursor!), token);
                     await Send("storage-journal-page", page);
+                    break;
+                case "store-block" when call.Hashes is [var offered] && call.Version != Guid.Empty &&
+                    call.Length is > 0 and <= StorageChunker.Maximum && StorageBlockFile.Valid(new(call.Area, offered)):
+                    core.UseFiles(files => { files.CanAcceptPlacement(call.Sender, call.Area); return true; }, token);
+                    await Send("storage-block-ready", call.Length);
+                    var incoming = new byte[call.Length];
+                    await stream.ReadExactlyAsync(incoming, token);
+                    if (StorageBlockFile.Identify(call.Area, incoming).Hash != offered)
+                        throw new InvalidDataException("Полученный блок Storage повреждён.");
+                    var receipt = core.UseFiles(files => files.AcceptPlacement(call.Sender, call.Area, incoming, token), token);
+                    await Send("storage-block-saved", SignPlacement(call, receipt));
                     break;
                 case "hello" when call.Hashes.Length == 0:
                     var areas = core.UseFiles(files => files.AreasFor(call.Sender).Take(256).ToArray(), token);
@@ -98,8 +109,10 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     }, token);
                     await Send("storage-locations", hashes);
                     break;
-                case "block" when call.Hashes is [var hash]:
-                    var bytes = core.UseFiles(files => files.OpenBlock(call.Sender, call.Area, call.Version, hash, token), token);
+                case "block" or "placed-block" when call.Hashes is [var hash]:
+                    var bytes = core.UseFiles(files => call.Kind == "block"
+                        ? files.OpenBlock(call.Sender, call.Area, call.Version, hash, token)
+                        : files.OpenPlacedBlock(call.Sender, call.Area, hash, token), token);
                     started = true;
                     await Send("storage-block", bytes.Length);
                     await stream.WriteAsync(bytes, token);
@@ -140,12 +153,12 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
             throw new IOException("Недопустимый ответ о расположении блоков.");
     }
 
-    internal async Task<byte[]> Download(string target, Guid area, Guid version, string hash, CancellationToken token)
+    internal async Task<byte[]> Download(string target, Guid area, Guid version, string hash, CancellationToken token, bool placed = false)
     {
         if (!StorageBlockFile.Valid(new StorageBlockId(area, hash))) throw new ArgumentException("Недопустимый хеш Storage.");
         using var budget = Budget(token);
         using var peer = await routes.Connect(target, cancellation: budget.Token);
-        var reply = await Call(peer, NewCall(target, "block", area, version, [hash]), "storage-block", budget.Token);
+        var reply = await Call(peer, NewCall(target, placed ? "placed-block" : "block", area, version, [hash]), "storage-block", budget.Token);
         if (!reply.TryGetInt32(out var size) || size is < 1 or > StorageChunker.Maximum)
             throw new IOException("Недопустимый размер получаемого блока.");
         var bytes = new byte[size];
@@ -169,7 +182,8 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         }
     }
 
-    internal async Task<byte[]> FindBlock(string[] peers, Guid area, Guid version, StorageExtent extent, CancellationToken token)
+    internal async Task<byte[]> FindBlock(string[] peers, Guid area, Guid version, StorageExtent extent, CancellationToken token,
+        string[]? placed = null)
     {
         Exception? lastError = null;
         foreach (var peer in peers)
@@ -177,7 +191,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
             token.ThrowIfCancellationRequested();
             try
             {
-                var bytes = await Download(peer, area, version, extent.Hash, token);
+                var bytes = await Download(peer, area, version, extent.Hash, token, placed?.Contains(peer) == true);
                 if (bytes.Length != extent.Length) throw new IOException("Длина полученного блока не совпадает с манифестом.");
                 return bytes;
             }
@@ -201,10 +215,18 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
 
     async Task<JsonElement> Call(Peer peer, StoragePeerCall call, string expected, CancellationToken token)
     {
-        var task = await RouteTransport.SendTask(peer, new Message(Request, self, Target: call.Target,
+        var task = await SendCall(peer, call, token);
+        return await ReadReply(peer, task, call.Target, expected, token);
+    }
+
+    Task<Message> SendCall(Peer peer, StoragePeerCall call, CancellationToken token) =>
+        RouteTransport.SendTask(peer, new Message(Request, self, Target: call.Target,
             StoreData: JsonSerializer.SerializeToElement(Sign(call), App.Json))).WaitAsync(token);
+
+    static async Task<JsonElement> ReadReply(Peer peer, Message task, string target, string expected, CancellationToken token)
+    {
         var reply = await RouteTransport.ReadResult(peer, task.RequestId, TimeSpan.FromSeconds(12), token);
-        if (reply.Type != expected || reply.Id != call.Target || reply.StoreData is not { } data)
+        if (reply.Type != expected || reply.Id != target || reply.StoreData is not { } data)
             throw new IOException(reply.Error ?? "Узел не поддерживает запрошенную операцию Storage.");
         return data;
     }

@@ -52,7 +52,6 @@ static class FtpChecks
             using(var disk=StorageDisk.Open(volume))
                 if(!disk.SupportsBlocks){Console.WriteLine("SKIP: routed Storage test needs a supported data volume.");return;}
             await AddVolume(storage,storagePath,volume);
-            await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
             var content=RandomNumberGenerator.GetBytes(19_500);
             var version=storage.UseFiles(files=>files.Write("general","/relay.bin",new MemoryStream(content),null,stop.Token)
                 .GetAwaiter().GetResult(),stop.Token);
@@ -84,6 +83,26 @@ static class FtpChecks
                 var reader=otherStorage.UseFiles(files=>files.ReadDistributed(read,5,29,caller,stop.Token),stop.Token);
                 await foreach(var part in reader) await recovered.WriteAsync(part,stop.Token);
                 Assert(recovered.ToArray().SequenceEqual(content.AsSpan(5,29).ToArray()),"Distributed range did not use original block holder");
+            }
+
+            var remotePayload=RandomNumberGenerator.GetBytes(5*1024*1024+13);
+            await otherStorage.UseFilesAsync(files=>files.Write("general","/remote-only.bin",new MemoryStream(remotePayload),null,stop.Token,caller),stop.Token);
+            var remoteRead=otherStorage.UseFiles(files=>files.Open("general","/remote-only.bin"),stop.Token);
+            using(var recovered=new MemoryStream())
+            {
+                var reader=otherStorage.UseFiles(files=>files.ReadDistributed(remoteRead,0,null,caller,stop.Token),stop.Token);
+                await foreach(var part in reader) await recovered.WriteAsync(part,stop.Token);
+                Assert(recovered.ToArray().SequenceEqual(remotePayload),"Write through a zero-capacity coordinator was not readable before synchronization");
+            }
+
+            await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
+            var repaired=await otherStorage.UseFilesAsync(files=>files.Replicate(caller,"general","/relay.bin",true,stop.Token),stop.Token);
+            Assert(repaired is [{ Saved:1,Insufficient:0 }],"Storage failed to restore an independent replica");
+            Assert((await caller.Sync(otherStorage,ids[2],stop.Token)).Single().Received==0,"Replication altered synchronized file metadata");
+            using(var local=new MemoryStream())
+            {
+                foreach(var part in otherStorage.UseFiles(files=>files.Read(read,0,null,stop.Token),stop.Token)) local.Write(part.Span);
+                Assert(local.ToArray().SequenceEqual(content),"Repaired replica was not durable locally");
             }
 
             Write(otherStorage,"different writer");

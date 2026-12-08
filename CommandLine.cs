@@ -164,11 +164,13 @@ static class CommandLine
         Leaf("storage volume list", "Показать настроенные физические области.");
         Leaf("storage volume add", "Зарегистрировать пустой каталог для блоков.", [("path", "Путь к выделенному каталогу.")],
             [("--limit", "Максимальный объём области.", false), ("--reserve", "Резерв свободного места на томе.", false),
-             ("--priority", "Целый приоритет размещения. Большее значение выбирается первым.", false)]);
+             ("--priority", "Целый приоритет размещения. Большее значение выбирается первым.", false),
+             ("--system-reserve", "Место, зарезервированное для области system.", false)]);
         Leaf("storage volume status", "Показать состояние физической области.", [("storage_id", "ID области.")]);
         Leaf("storage volume limit", "Изменить квоту и резерв физической области.",
             [("storage_id", "ID области."), ("size", "Новая квота в байтах, KiB, MiB или GiB.")],
-            [("--reserve", "Новый резерв свободного места на томе.", false)]);
+            [("--reserve", "Новый резерв свободного места на томе.", false),
+             ("--system-reserve", "Место, зарезервированное для области system.", false)]);
         Leaf("storage volume mode", "Изменить режим области.",
             [("storage_id", "ID области."), ("mode", "read-write, read-only или offline.")]);
         Leaf("storage volume remove", "Исключить пустую физическую область.",
@@ -189,6 +191,9 @@ static class CommandLine
         var syncNodeOption = ("--node", "Ограничить операцию указанным узлом.", false);
         Leaf("storage sync status", "Показать допущенных участников и известные границы журнала.", options: [syncNodeOption]);
         Leaf("storage sync start", "Запросить недостающие операции журнала.", options: [syncNodeOption]);
+        var replicaPath = ("--path", "Путь к файлу. По умолчанию проверяются области.", false);
+        Leaf("storage replicate", "Проверить очередную порцию реплик и сохранить недостающие копии.", options: [areaOption, replicaPath]);
+        Leaf("storage repair", "Восстановить локальные копии блоков из проверенных источников.", options: [areaOption, replicaPath]);
         Leaf("storage area list", "Показать локально известные области.");
         Leaf("storage area status", "Показать настройки области.", [("area", "Имя области.")]);
         Leaf("storage area create", "Создать пользовательскую область.", [("name", "Имя области.")],

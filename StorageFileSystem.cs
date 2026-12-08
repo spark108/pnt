@@ -3,7 +3,7 @@ namespace Pnt;
 internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads);
 internal record StorageRead(Guid Area, StorageVersion Version);
 
-internal sealed class StorageFileSystem
+internal sealed partial class StorageFileSystem
 {
     readonly StorageBlockStore blocks;
     readonly string node;
@@ -266,7 +266,8 @@ internal sealed class StorageFileSystem
             {
                 peers ??= ReadMetadata(meta => meta.Peers(read.Area));
                 if (peers.Length == 0) throw;
-                bytes = await network.FindBlock(peers, read.Area, read.Version.Id, extent, token);
+                var placed = ReadMetadata(meta => meta.PlacementHolders(new(read.Area, extent.Hash)));
+                bytes = await network.FindBlock(peers, read.Area, read.Version.Id, extent, token, placed);
             }
             yield return Slice(bytes, extent.Length, start, count);
         }
@@ -275,12 +276,17 @@ internal sealed class StorageFileSystem
     static ReadOnlyMemory<byte> Slice(byte[] bytes, int length, int start, int count) => bytes.Length == length
         ? bytes.AsMemory(start, count) : throw new InvalidDataException("Длина блока не совпадает с манифестом.");
 
-    internal async Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token)
+    internal async Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token,
+        StorageNetwork? network = null)
     {
+        var minimum = 1;
+        StorageSyncTarget[] peers = [];
         var draft = Change(meta =>
         {
             var area = Writable(meta, name);
-            RequireLocalPlacement(area);
+            minimum = area.Policy == "strict" ? 2 : 1;
+            if (network is not null) peers = meta.SyncTargets().Where(peer => peer.Area == area.Id && peer.Node != node).ToArray();
+            if (peers.Length + 1 < minimum) throw new IOException("Для публикации в области Strict нужны подтверждения двух узлов.");
             var target = Target(meta, area.Id, path);
             var current = meta.Child(target.Parent.Id, target.Name);
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
@@ -293,10 +299,12 @@ internal sealed class StorageFileSystem
         {
             var size = 0L;
             var batch = new List<StorageExtent>(32);
-            await foreach (var block in blocks.PutStream(draft.Area, data, token))
+            await foreach (var bytes in StorageChunker.Split(data, token))
             {
-                batch.Add(new(size, block.Size, block.Block.Hash));
-                size = checked(size + block.Size);
+                var block = StorageBlockFile.Identify(draft.Area, bytes);
+                await Place(draft, block, bytes, peers, minimum, network, token);
+                batch.Add(new(size, bytes.Length, block.Hash));
+                size = checked(size + bytes.Length);
                 if (batch.Count < 32) continue;
                 Change(meta => { meta.Stage(draft.Id, batch); return true; });
                 batch.Clear();
