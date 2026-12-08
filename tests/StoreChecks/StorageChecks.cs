@@ -142,7 +142,7 @@ static class StorageChecks
                 var tooSmall = Directory.CreateDirectory(Path.Combine(root, "low-volume")).FullName;
                 var area = limited.Add(tooSmall, 20_000_000, 0, 0);
                 Reject(() => limited.Put(domain, [49, 37]));
-                limited.Configure(area.Id, mode: StorageVolumeMode.Offline);
+                await limited.Detach(area.Id, default);
                 limited.Remove(area.Id);
             }
             var unit = device.Space().AllocationUnit;
@@ -251,14 +251,32 @@ static class StorageChecks
                 await running.WaitAsync(TimeSpan.FromSeconds(15));
             }
         }
+        var manualPath = Directory.CreateDirectory(Path.Combine(root, "configured-volume")).FullName;
+        Guid manualId;
         using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
-            blocks.Configure(id, mode: StorageVolumeMode.Offline);
+        {
+            try
+            {
+                await blocks.Detach(id, default);
+                throw new Exception("Storage detached the only copy without a target.");
+            }
+            catch (IOException) { }
+            Require(blocks.Status().Volumes.Single().Mode == StorageVolumeMode.ReadWrite,
+                "A failed detachment changed the source mode.");
+            var manual = blocks.Add(manualPath, 20_000_000, 0, 0);
+            manualId = manual.Id;
+            Require(blocks.Put(StorageMetadata.General, [19, 25]).Volume == manual.Id,
+                "The default volume displaced a manually configured volume.");
+            Require((await blocks.Detach(id, default)).Mode == StorageVolumeMode.Offline,
+                "A verified migration did not detach the source.");
+        }
         using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
         {
             service.Start(default);
-            Require(service.VolumeStatus(default).Volumes.Single() is { Id: var restarted, Mode: StorageVolumeMode.Offline } && restarted == id,
+            Require(service.VolumeStatus(default).Volumes.Single(volume => volume.Id == id).Mode == StorageVolumeMode.Offline,
                 "Restart reattached an offline default volume.");
-            Reject(() => service.UseFiles(files => files.Read(read, 0, null, default).ToArray(), default));
+            Require(service.UseFiles(files => files.Read(read, 0, null, default).Single().ToArray(), default)
+                .SequenceEqual(new byte[] { 17, 9, 34 }), "Detachment made a migrated file unreadable.");
         }
         using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
         {
@@ -267,10 +285,8 @@ static class StorageChecks
             var files = new StorageFileSystem(blocks, node, identity);
             var restored = files.Read(read, 0, null, default).Single().ToArray();
             Require(restored.SequenceEqual(new byte[] { 17, 9, 34 }), "Reattaching the default volume lost existing data.");
-            var manualPath = Directory.CreateDirectory(Path.Combine(root, "configured-volume")).FullName;
-            var manual = blocks.Add(manualPath, 20_000_000, 0, 0);
-            Require(blocks.Put(StorageMetadata.General, [19, 25]).Volume == manual.Id,
-                "The default volume displaced a manually configured volume.");
+            Require(blocks.Status().Volumes.Single(volume => volume.Id == manualId).Mode == StorageVolumeMode.ReadWrite,
+                "The active destination volume changed mode.");
             Require(blocks.Drain(id, default).Remaining == 0, "Default volume could not be drained.");
             blocks.Remove(id);
         }

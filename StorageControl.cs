@@ -233,6 +233,8 @@ internal sealed partial class StorageControl : IDisposable
                 var area = Option(replicaOptions, "--area") ?? (replicaPath is not null ? "general" : null);
                 value = await localFiles.Replicate(network, area, replicaPath, args[0] == "repair", token);
             }
+            else if (args is ["volume", "mode", var offlineVolume, "offline"])
+                value = await localFiles.DetachVolume(Id(offlineVolume), network, token);
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
         }
@@ -272,7 +274,6 @@ internal sealed partial class StorageControl : IDisposable
             {
                 "read-write" => StorageVolumeMode.ReadWrite,
                 "read-only" => StorageVolumeMode.ReadOnly,
-                "offline" => StorageVolumeMode.Offline,
                 _ => throw new ArgumentException("Укажите read-write, read-only или offline.")
             });
         if (args is ["volume", "remove", var removeId, "--confirm"])

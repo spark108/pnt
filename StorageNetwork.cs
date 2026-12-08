@@ -15,6 +15,7 @@ internal record StoragePeerStatus(string Node, StoragePeerInfo? Storage, string?
 
 internal sealed partial class StorageNetwork(Store members, X509Certificate2 identity)
 {
+    internal const int PlacementHops = 4;
     internal const string Request = "storage-peer";
     const int Protocol = 1;
     const int InventoryLimit = 32;
@@ -117,10 +118,10 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     }, token);
                     await Send("storage-locations", hashes);
                     break;
-                case "block" or "placed-block" when call.Hashes is [var hash]:
-                    var bytes = core.UseFiles(files => call.Kind == "block"
-                        ? files.OpenBlock(call.Sender, call.Area, call.Version, hash, token)
-                        : files.OpenPlacedBlock(call.Sender, call.Area, hash, token), token);
+                case "block" or "placed-block" when call.Hashes is [var hash] && call.Length is >= 0 and <= PlacementHops:
+                    var bytes = await core.UseFilesAsync(files => call.Kind == "block"
+                        ? files.OpenBlockDistributed(call.Sender, call.Area, call.Version, hash, this, token)
+                        : files.OpenPlacedBlockDistributed(call.Sender, call.Area, hash, this, call.Length, token), token);
                     started = true;
                     await Send("storage-block", bytes.Length);
                     await stream.WriteAsync(bytes, token);
@@ -161,12 +162,14 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
             throw new IOException("Недопустимый ответ о расположении блоков.");
     }
 
-    internal async Task<byte[]> Download(string target, Guid area, Guid version, string hash, CancellationToken token, bool placed = false)
+    internal async Task<byte[]> Download(string target, Guid area, Guid version, string hash, CancellationToken token, bool placed = false,
+        int hops = PlacementHops)
     {
         if (!StorageBlockFile.Valid(new StorageBlockId(area, hash))) throw new ArgumentException("Недопустимый хеш Storage.");
         using var budget = Budget(token);
         using var peer = await routes.Connect(target, cancellation: budget.Token);
-        var reply = await Call(peer, NewCall(target, placed ? "placed-block" : "block", area, version, [hash]), "storage-block", budget.Token);
+        var request = NewCall(target, placed ? "placed-block" : "block", area, version, [hash]) with { Length = placed ? hops : 0 };
+        var reply = await Call(peer, request, "storage-block", budget.Token);
         if (!reply.TryGetInt32(out var size) || size is < 1 or > StorageChunker.Maximum)
             throw new IOException("Недопустимый размер получаемого блока.");
         var bytes = new byte[size];

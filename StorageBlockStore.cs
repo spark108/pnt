@@ -25,6 +25,7 @@ internal sealed class StorageBlockStore : IDisposable
     readonly object accounting = new();
     readonly object[] blocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
     readonly Dictionary<Guid, Volume> volumes = [];
+    readonly SemaphoreSlim detaching = new(1);
     long retryAt;
     long defaultRetryAt;
     volatile bool defaultVolumeInitialized;
@@ -35,6 +36,7 @@ internal sealed class StorageBlockStore : IDisposable
     {
         internal StorageVolume Config = config;
         internal long Used, Reserved, Quarantined;
+        internal bool Detaching;
         internal volatile string? Error;
     }
 
@@ -144,10 +146,13 @@ internal sealed class StorageBlockStore : IDisposable
     internal StorageVolume Configure(Guid id, long? limit = null, long? reserve = null, StorageVolumeMode? mode = null,
         long? systemReserve = null)
     {
+        if (mode == StorageVolumeMode.Offline)
+            throw new ArgumentException("Для отключения тома требуется проверка переноса блоков.");
         layout.EnterWriteLock();
         try
         {
             var volume = Find(id);
+            if (volume.Detaching) throw new IOException("Выполняется отключение тома Storage.");
             var current = volume.Config;
             var next = current with
             {
@@ -172,6 +177,7 @@ internal sealed class StorageBlockStore : IDisposable
         try
         {
             var volume = Find(id);
+            if (volume.Detaching) throw new IOException("Выполняется отключение тома Storage.");
             using var disk = Open(volume, ignoreOffline: true);
             // Unregister only an empty volume. Inspect the filesystem as well as the index.
             if (index.Blocks(id).Count != 0 || new[] { "blocks", "quarantine", "staging" }.Any(name =>
@@ -230,22 +236,23 @@ internal sealed class StorageBlockStore : IDisposable
             config.Priority, volume.Used + volume.Quarantined, volume.Reserved, total, free, writable, error, config.SystemReserve);
     }
 
-    internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default)
+    internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default, bool stableOnly = false)
     {
         var id = StorageBlockFile.Identify(domain, bytes);
         RetryRecovery(cancellation);
         layout.EnterReadLock();
         try
         {
-            lock (Stripe(id)) return PutLocked(id, bytes, cancellation);
+            lock (Stripe(id)) return PutLocked(id, bytes, cancellation, stableOnly: stableOnly);
         }
         finally { layout.ExitReadLock(); }
     }
 
-    StorageReceipt PutLocked(StorageBlockId id, ReadOnlySpan<byte> bytes, CancellationToken cancellation, Guid? excluded = null)
+    StorageReceipt PutLocked(StorageBlockId id, ReadOnlySpan<byte> bytes, CancellationToken cancellation, Guid? excluded = null,
+        bool stableOnly = false)
     {
         cancellation.ThrowIfCancellationRequested();
-        if (TryRead(id, out _, out var location, cancellation, excluded))
+        if (TryRead(id, out _, out var location, cancellation, excluded, stableOnly))
             return new(id, location!.Volume, location.Length, true);
         using var metadataDisk = StorageDisk.Open(metadata);
         if (metadataDisk.Space().Free <= metadataReserve)
@@ -362,7 +369,8 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
-    bool TryRead(StorageBlockId id, out byte[]? bytes, out StorageBlockLocation? found, CancellationToken cancellation, Guid? excluded = null)
+    bool TryRead(StorageBlockId id, out byte[]? bytes, out StorageBlockLocation? found, CancellationToken cancellation, Guid? excluded = null,
+        bool stableOnly = false)
     {
         StorageBlockLocation[] locations;
         lock (accounting) locations = index.Locations(id);
@@ -371,6 +379,7 @@ internal sealed class StorageBlockStore : IDisposable
             cancellation.ThrowIfCancellationRequested();
             if (location.Volume == excluded) continue;
             var volume = Find(location.Volume);
+            if (stableOnly && volume.Config.Mode is not (StorageVolumeMode.ReadWrite or StorageVolumeMode.ReadOnly)) continue;
             using var disk = TryOpen(volume);
             if (disk is null) continue;
             var path = StorageBlockFile.Name(disk.Root, id);
@@ -411,12 +420,133 @@ internal sealed class StorageBlockStore : IDisposable
         return false;
     }
 
+    internal async Task<StorageVolume> Detach(Guid id, CancellationToken token,
+        Func<StorageBlockId, byte[], CancellationToken, Task>? placeRemote = null)
+    {
+        await detaching.WaitAsync(token);
+        StorageVolume? previous = null;
+        try
+        {
+            var (current, blocks) = StartDetach(id, token);
+            if (current.Mode == StorageVolumeMode.Offline) return current;
+            previous = current;
+            var local = new Dictionary<StorageBlockId, Guid>();
+            foreach (var block in blocks)
+            {
+                token.ThrowIfCancellationRequested();
+                var copy = CopyForDetach(id, block, placeRemote is not null, token);
+                if (copy.Volume is { } target) local.Add(block, target);
+                else await placeRemote!(block, copy.Bytes!, token);
+            }
+            var offline = FinishDetach(id, local, token);
+            previous = null;
+            return offline;
+        }
+        finally
+        {
+            try
+            {
+                if (previous is not null)
+                {
+                    layout.EnterWriteLock();
+                    try
+                    {
+                        var source = Find(id);
+                        source.Detaching = false;
+                        index.Save(previous);
+                        source.Config = previous;
+                    }
+                    finally { layout.ExitWriteLock(); }
+                }
+            }
+            finally { detaching.Release(); }
+        }
+    }
+
+    (StorageVolume Current, StorageBlockId[] Blocks) StartDetach(Guid id, CancellationToken token)
+    {
+        layout.EnterWriteLock();
+        try
+        {
+            var source = Find(id);
+            var current = source.Config;
+            if (current.Mode == StorageVolumeMode.Offline) return (current, []);
+            using var disk = Open(source);
+            var entries = index.Blocks(id).Keys.ToHashSet();
+            var root = Subdirectory(Subdirectory(disk.Root, "blocks"), "v1");
+            foreach (var path in Files(root, 3))
+            {
+                token.ThrowIfCancellationRequested();
+                // Include blocks committed to disk just before a crash or an index failure.
+                if (StorageBlockFile.TryIdentifyPath(root, path, out var block)) entries.Add(block);
+            }
+            var ordered = entries.OrderByDescending(block => block.Domain == StorageMetadata.SystemArea).ToArray();
+            var draining = current with { Mode = StorageVolumeMode.Draining };
+            index.Save(draining);
+            source.Config = draining;
+            source.Detaching = true;
+            return (current, ordered);
+        }
+        finally { layout.ExitWriteLock(); }
+    }
+
+    (Guid? Volume, byte[]? Bytes) CopyForDetach(Guid sourceId, StorageBlockId block, bool allowRemote, CancellationToken token)
+    {
+        layout.EnterReadLock();
+        try
+        {
+            lock (Stripe(block))
+            {
+                if (TryRead(block, out _, out var existing, token, sourceId, stableOnly: true))
+                    return (existing!.Volume, null);
+                using var disk = Open(Find(sourceId));
+                EnsureBlockParents(disk.Root, block);
+                var bytes = StorageBlockFile.Read(StorageBlockFile.Name(disk.Root, block), block);
+                try { return (PutLocked(block, bytes, token, sourceId, stableOnly: true).Volume, null); }
+                catch (Exception error) when (allowRemote && error is (IOException or UnauthorizedAccessException))
+                { return (null, bytes); }
+            }
+        }
+        finally { layout.ExitReadLock(); }
+    }
+
+    StorageVolume FinishDetach(Guid id, Dictionary<StorageBlockId, Guid> local, CancellationToken token)
+    {
+        layout.EnterWriteLock();
+        try
+        {
+            var source = Find(id);
+            foreach (var group in local.GroupBy(copy => copy.Value))
+            {
+                token.ThrowIfCancellationRequested();
+                var destination = Find(group.Key);
+                if (destination.Config.Mode is not (StorageVolumeMode.ReadWrite or StorageVolumeMode.ReadOnly))
+                    throw new IOException("Целевой том Storage начал отключаться. Повторите операцию.");
+                using var disk = Open(destination);
+                foreach (var copy in group)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!File.Exists(StorageBlockFile.Name(disk.Root, copy.Key)))
+                        throw new IOException("Целевая копия блока Storage недоступна. Повторите операцию.");
+                }
+            }
+            token.ThrowIfCancellationRequested();
+            var offline = source.Config with { Mode = StorageVolumeMode.Offline };
+            index.Save(offline);
+            source.Config = offline;
+            source.Detaching = false;
+            return offline;
+        }
+        finally { layout.ExitWriteLock(); }
+    }
+
     internal StorageDrain Drain(Guid id, CancellationToken token)
     {
         layout.EnterWriteLock();
         try
         {
             var source = Find(id);
+            if (source.Detaching) throw new IOException("Выполняется отключение тома Storage.");
             if (source.Config.Mode is not (StorageVolumeMode.ReadWrite or StorageVolumeMode.Draining))
                 throw new IOException("Для переноса том должен быть доступен для записи.");
             using var disk = Open(source);
@@ -436,8 +566,8 @@ internal sealed class StorageBlockStore : IDisposable
                     EnsureBlockParents(disk.Root, location.Block);
                     var path = StorageBlockFile.Name(disk.Root, location.Block);
                     var bytes = StorageBlockFile.Read(path, location.Block);
-                    PutLocked(location.Block, bytes, token, excluded: id);
-                    if (!TryRead(location.Block, out _, out _, token, excluded: id))
+                    PutLocked(location.Block, bytes, token, excluded: id, stableOnly: true);
+                    if (!TryRead(location.Block, out _, out _, token, excluded: id, stableOnly: true))
                         throw new IOException("Не удалось подтвердить копию на другом томе.");
                     using var current = Open(source);
                     token.ThrowIfCancellationRequested();
@@ -734,5 +864,6 @@ internal sealed class StorageBlockStore : IDisposable
     {
         index.Dispose();
         layout.Dispose();
+        detaching.Dispose();
     }
 }

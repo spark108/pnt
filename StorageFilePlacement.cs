@@ -10,6 +10,27 @@ internal sealed partial class StorageFileSystem
 {
     readonly SemaphoreSlim replication = new(1);
 
+    internal Task<StorageVolume> DetachVolume(Guid volume, StorageNetwork? network, CancellationToken token) =>
+        blocks.Detach(volume, token, network is null ? null :
+            (block, bytes, cancellation) => PlaceRemoteBlock(volume, block, bytes, network, cancellation));
+
+    async Task PlaceRemoteBlock(Guid transfer, StorageBlockId block, byte[] bytes, StorageNetwork network, CancellationToken token)
+    {
+        var peers = ReadMetadata(meta => meta.SyncTargets()).Where(peer => peer.Area == block.Domain && peer.Node != node);
+        Exception? failure = null;
+        foreach (var peer in peers.OrderByDescending(peer => PlacementRank(block.Hash, peer.Node), StringComparer.Ordinal))
+        {
+            try
+            {
+                await SaveRemotePlacement(peer, transfer, block, bytes, network, token);
+                return;
+            }
+            catch (Exception error) when (PlacementFailure(error, token)) { failure = error; }
+        }
+        throw new IOException($"Не удалось перенести блок {block.Hash}. Для отключения нужна проверенная копия на другом томе или узле PNT.",
+            failure);
+    }
+
     internal async Task<StorageReplicaRun[]> Replicate(StorageNetwork network, string? name, string? path, bool repair,
         CancellationToken token)
     {
@@ -83,7 +104,7 @@ internal sealed partial class StorageFileSystem
     internal StorageReceipt AcceptPlacement(string peer, Guid area, byte[] bytes, CancellationToken token)
     {
         CanAcceptPlacement(peer, area);
-        var receipt = blocks.Put(area, bytes, token);
+        var receipt = blocks.Put(area, bytes, token, stableOnly: true);
         Change(meta =>
         {
             RequireSync(meta, peer, area);
@@ -93,7 +114,26 @@ internal sealed partial class StorageFileSystem
         return receipt;
     }
 
-    internal byte[] OpenPlacedBlock(string peer, Guid area, string hash, CancellationToken token)
+    internal Task<byte[]> OpenPlacedBlockDistributed(string peer, Guid area, string hash, StorageNetwork network, int hops,
+        CancellationToken token) => ReadLocalOrPlaced(AuthorizePlacedBlock(peer, area, hash), network, hops, token);
+
+    async Task<byte[]> ReadLocalOrPlaced(StorageBlockId block, StorageNetwork network, int hops, CancellationToken token)
+    {
+        try { return blocks.Read(block, token); }
+        catch (IOException) when (hops > 0)
+        {
+            var holders = ReadMetadata(meta => meta.PlacementHolders(block).Where(peer => meta.SyncAllowed(peer, block.Domain)).ToArray());
+            foreach (var peer in holders)
+            {
+                token.ThrowIfCancellationRequested();
+                try { return await network.Download(peer, block.Domain, Guid.Empty, block.Hash, token, placed: true, hops: hops - 1); }
+                catch (Exception error) when (PlacementFailure(error, token)) { }
+            }
+            throw;
+        }
+    }
+
+    StorageBlockId AuthorizePlacedBlock(string peer, Guid area, string hash)
     {
         var block = new StorageBlockId(area, hash);
         if (!StorageBlockFile.Valid(block)) throw new ArgumentException("Недопустимый идентификатор блока Storage.");
@@ -103,7 +143,7 @@ internal sealed partial class StorageFileSystem
             if (!meta.OwnsPlacement(peer, block)) throw new FileNotFoundException("Узел не размещал этот блок Storage.");
             return true;
         });
-        return blocks.Read(block, token);
+        return block;
     }
 
     async Task Place(StorageDraft draft, StorageBlockId block, byte[] bytes, StorageSyncTarget[] peers, int minimum,
@@ -121,18 +161,26 @@ internal sealed partial class StorageFileSystem
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var proof = await network.PlaceBlock(peer.Node, draft.Area, draft.Id, block, bytes, token);
-                    Change(meta => { RequireSync(meta, peer.Node, draft.Area); meta.NotePlacement(proof); return true; });
+                    await SaveRemotePlacement(peer, draft.Id, block, bytes, network, token);
                 }
-                catch (Exception e) when (!token.IsCancellationRequested && e is (IOException or UnauthorizedAccessException or
-                    CryptographicException or System.Security.Authentication.AuthenticationException or System.Net.Sockets.SocketException or
-                    OperationCanceledException or TimeoutException or System.Text.Json.JsonException))
+                catch (Exception e) when (PlacementFailure(e, token))
                 { error = e; continue; }
                 if (++stored >= minimum) return;
             }
         }
         throw new IOException(error?.Message ?? "Недостаточно доступных независимых копий блока Storage.", error);
     }
+
+    async Task SaveRemotePlacement(StorageSyncTarget peer, Guid transfer, StorageBlockId block, byte[] bytes, StorageNetwork network,
+        CancellationToken token)
+    {
+        var proof = await network.PlaceBlock(peer.Node, block.Domain, transfer, block, bytes, token);
+        Change(meta => { RequireSync(meta, peer.Node, block.Domain); meta.NotePlacement(proof); return true; });
+    }
+
+    static bool PlacementFailure(Exception error, CancellationToken token) => !token.IsCancellationRequested &&
+        error is (IOException or UnauthorizedAccessException or CryptographicException or System.Security.Authentication.AuthenticationException or
+            System.Net.Sockets.SocketException or OperationCanceledException or TimeoutException or System.Text.Json.JsonException);
 
     static string PlacementRank(string hash, string peer) => Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(hash + peer)));
 }

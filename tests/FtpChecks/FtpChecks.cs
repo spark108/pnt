@@ -51,10 +51,13 @@ static class FtpChecks
             var volume=Directory.CreateDirectory(Path.Combine(directory,"storage-volume")).FullName;
             using(var disk=StorageDisk.Open(volume))
                 if(!disk.SupportsBlocks){Console.WriteLine("SKIP: routed Storage test needs a supported data volume.");return;}
-            await AddVolume(storage,storagePath,volume);
+            var sourceVolume=await AddVolume(storage,storagePath,volume);
             var content=RandomNumberGenerator.GetBytes(19_500);
             var version=storage.UseFiles(files=>files.Write("general","/relay.bin",new MemoryStream(content),null,stop.Token)
                 .GetAwaiter().GetResult(),stop.Token);
+            var failed=await VolumeMode(storage,storagePath,sourceVolume,new StorageNetwork(stores[2],certs[2]));
+            Assert(failed?.Error is not null && storage.VolumeStatus(stop.Token).Volumes.Single().Mode==StorageVolumeMode.ReadWrite,
+                "Offline accepted a volume with a unique block and no destination");
             var hash=Convert.ToHexStringLower(SHA256.HashData(content));
             var caller=new StorageNetwork(stores[0],certs[0]);
             await Denied(()=>caller.Probe(ids[2],stop.Token),"Unadmitted Storage peer accepted");
@@ -180,14 +183,36 @@ static class FtpChecks
             Assert(componentBytes.ToArray().SequenceEqual(content),"The bootstrap component changed in Storage");
             Console.WriteLine("PASS: signed bootstrap component in system, reopen and download without the legacy blob.");
 
-            async Task AddVolume(StorageControl core,string root,string path)
+            var evacuated=RandomNumberGenerator.GetBytes(40_001);
+            var unique=await storage.UseFilesAsync(files=>files.Write("general","/evacuated.bin",new MemoryStream(evacuated),null,stop.Token),stop.Token);
+            var uniqueHash=Convert.ToHexStringLower(SHA256.HashData(evacuated));
+            var detached=await VolumeMode(storage,storagePath,sourceVolume,reverse);
+            Assert(detached?.Error is null && storage.VolumeStatus(stop.Token).Volumes.Single().Mode==StorageVolumeMode.Offline,
+                "Offline did not detach after remote placement: "+detached?.Error);
+            Assert((await caller.Download(ids[2],area,unique.Id,uniqueHash,stop.Token)).SequenceEqual(evacuated),
+                "The migrated block was not readable through its original Storage node");
+            Console.WriteLine("PASS: volume detachment checks, refusal without a destination, remote migration and read after detachment.");
+
+            async Task<Message?> VolumeMode(StorageControl core,string root,Guid id,StorageNetwork network)
+            {
+                using var response=new MemoryStream();
+                var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(root,"storage","authority.key")));
+                await core.Serve(response,new Message(StorageControl.Request,Secret:authority,
+                    StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","mode",id.ToString(),"offline"})),stop.Token,network);
+                response.Position=0;
+                return await Peer.Read(response);
+            }
+
+            async Task<Guid> AddVolume(StorageControl core,string root,string path)
             {
                 using var response=new MemoryStream();
                 var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(root,"storage","authority.key")));
                 await core.Serve(response,new Message(StorageControl.Request,Secret:authority,
                     StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","add",path})),stop.Token);
                 response.Position=0;
-                Assert((await Peer.Read(response)) is { Error:null },"Storage volume was not added");
+                var reply=await Peer.Read(response);
+                Assert(reply is { Error:null },"Storage volume was not added");
+                return reply!.StoreData!.Value.GetProperty("id").GetGuid();
             }
 
             async Task Synchronize(StorageNetwork transport,StorageControl core,string target,bool changed)

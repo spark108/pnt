@@ -91,6 +91,23 @@ internal sealed partial class StorageFileSystem
 
     internal byte[] OpenBlock(string peer, Guid area, Guid version, string hash, CancellationToken token)
     {
+        var expected = AuthorizeBlock(peer, area, version, hash);
+        var bytes = blocks.Read(new(area, hash), token);
+        if (bytes.Length != expected) throw new InvalidDataException("Длина блока не соответствует версии.");
+        return bytes;
+    }
+
+    internal async Task<byte[]> OpenBlockDistributed(string peer, Guid area, Guid version, string hash, StorageNetwork network,
+        CancellationToken token)
+    {
+        var expected = AuthorizeBlock(peer, area, version, hash);
+        var bytes = await ReadLocalOrPlaced(new(area, hash), network, StorageNetwork.PlacementHops, token);
+        if (bytes.Length != expected) throw new InvalidDataException("Длина блока не соответствует версии.");
+        return bytes;
+    }
+
+    int AuthorizeBlock(string peer, Guid area, Guid version, string hash)
+    {
         var block = new StorageBlockId(area, hash);
         if (!StorageBlockFile.Valid(block)) throw new ArgumentException("Недопустимый идентификатор блока Storage.");
         var expected = ReadMetadata(meta =>
@@ -100,9 +117,7 @@ internal sealed partial class StorageFileSystem
             return meta.ReferencedLength(area, version, hash);
         });
         if (expected == 0) throw new FileNotFoundException("В указанной версии нет такого блока.");
-        var bytes = blocks.Read(block, token);
-        if (bytes.Length != expected) throw new InvalidDataException("Длина блока не соответствует версии.");
-        return bytes;
+        return expected;
     }
 
     internal StorageArea CreateArea(string name, string policy)

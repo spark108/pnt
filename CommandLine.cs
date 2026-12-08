@@ -171,7 +171,7 @@ static class CommandLine
             [("storage_id", "ID области."), ("size", "Новая квота в байтах, KiB, MiB или GiB.")],
             [("--reserve", "Новый резерв свободного места на томе.", false),
              ("--system-reserve", "Место, зарезервированное для области system.", false)]);
-        Leaf("storage volume mode", "Изменить режим области.",
+        Leaf("storage volume mode", "Изменить режим тома. Offline переносит уникальные блоки перед отключением.",
             [("storage_id", "ID области."), ("mode", "read-write, read-only или offline.")]);
         Leaf("storage volume remove", "Исключить пустую физическую область.",
             [("storage_id", "ID области.")], flags: ["--confirm"]);
