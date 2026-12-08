@@ -101,7 +101,7 @@ sealed partial class Store
             case nameof(PutTraffic): PutTraffic(Arg<LinkTrafficReport>(0)); break;
             case nameof(Traffic): return Traffic();
             case nameof(PutUpdate): PutUpdate(Arg<UpdateNotice>(0)); break;
-            case nameof(AnnounceUpdate): return AnnounceUpdate(Arg<string>(0));
+            case nameof(AnnounceUpdate): return AnnounceUpdate(Arg<string>(0), args.GetArrayLength() > 1 ? Arg<UpdateWave?>(1) : null);
             case nameof(PutFtp): PutFtp(Arg<FtpConfig>(0)); break;
             case nameof(FtpUploads): return FtpUploads();
             case nameof(RemoveFtpUpload): RemoveFtpUpload(Arg<string>(0)); break;

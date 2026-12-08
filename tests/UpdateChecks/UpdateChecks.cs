@@ -35,8 +35,41 @@ static class UpdateChecks
         Assert(source.Update()?.Id == latest.Id && source.Get("update_applied") == latest.Id, "Announcement and local acknowledgement were not atomic.");
         try { source.AnnounceUpdate("invalid"); throw new Exception("Invalid commit accepted."); } catch (ArgumentException) { }
         Assert(source.Update()?.Id == latest.Id, "Invalid announcement changed state.");
+        CheckWaves(commit);
         await CheckReleaseKits(directory, commit);
         Console.WriteLine("PASS: same-commit rollout, fresh event IDs, member reapplication, no automatic announcement loop, monotonic clocks and concurrent atomic announcements.");
+    }
+
+    static void CheckWaves(string commit)
+    {
+        var now = App.Now;
+        var origin = new Node(new string('1', 16), "origin", "192.0.2.1", "x", now, SoftwareRevision: commit);
+        var edge = new Node(new string('2', 16), "edge", "192.0.2.2", "x", now, RelayEnabled: false,
+            SoftwareRevision: new string('b', 40));
+        var relay = new Node(new string('3', 16), "relay", "192.0.2.3", "x", now, SoftwareRevision: edge.SoftwareRevision);
+        var legacy = new Node(new string('4', 16), "legacy", "192.0.2.4", "x", now);
+        var wave = UpdateRollout.Plan(origin.Id, [relay, edge, legacy, origin]);
+        Assert(wave.Order.SequenceEqual(new[]{origin.Id,edge.Id,relay.Id}), "Plan admitted a legacy node or updated its relay first.");
+        var notice = new UpdateNotice(Guid.NewGuid().ToString("N"), commit, now, wave);
+        origin = origin with { AppliedRollout = notice.Id };
+        var observations = new Dictionary<string, UpdateObservation> { [origin.Id] = new(origin, now) };
+        Assert(UpdateRollout.CanStart(notice, edge.Id, [origin, edge, relay, legacy], observations, now),
+            "The first node did not receive its turn.");
+        Assert(!UpdateRollout.CanStart(notice, relay.Id, [origin, edge, relay, legacy], observations, now),
+            "Two nodes could start the same wave.");
+        Assert(!UpdateRollout.CanStart(notice, edge.Id, [origin, edge, relay, legacy], observations, now + 45_000),
+            "A stale predecessor observation authorized an update.");
+        var installed = edge with { SoftwareRevision = commit, AppliedRollout = notice.Id };
+        Assert(!UpdateRollout.CanStart(notice, relay.Id, [origin, installed, relay], observations, now),
+            "Gossip alone authorized the next wave.");
+        observations[edge.Id] = new(installed, now);
+        Assert(UpdateRollout.CanStart(notice, relay.Id, [origin, installed, relay], observations, now),
+            "A reachable upgraded predecessor did not unlock the next wave.");
+        Assert(!UpdateRollout.CanStart(notice, relay.Id, [origin, installed, relay, legacy with { Updating = true }], observations, now),
+            "The next wave was allowed during another node's maintenance.");
+        var wire = UpdateRollout.Advertise(new Message("sync"), notice);
+        Assert(wire.Update is null && UpdateRollout.From(wire) == notice, "A rollout leaked to the old immediate-update field.");
+        Console.WriteLine("PASS: sequential waves, fresh version confirmations, legacy isolation and maintenance blocking.");
     }
 
     static async Task CheckReleaseKits(string directory, string revision)

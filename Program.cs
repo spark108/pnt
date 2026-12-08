@@ -10,13 +10,14 @@ using System.Text.Json;
 namespace Pnt;
 
 record Node(string Id, string Name, string Ip, string Cert, long Version, bool Removed = false,
-    bool Updating = false, long UpdatingSince = 0, bool BehindNat = false, string Platform = "linux", NodeLocation? Location = null,bool RelayEnabled=true);
+    bool Updating = false, long UpdatingSince = 0, bool BehindNat = false, string Platform = "linux", NodeLocation? Location = null,bool RelayEnabled=true,
+    string? SoftwareRevision = null, string? AppliedRollout = null);
 record JoinRequest(string Id, string Name, string Ip, string ObservedIp, string Cert, string Platform, long Created, string Status = "pending", bool BehindNat = false);
 record Rule(string Id, string In, int InPort, string? Via, string To, int ToPort, long Version, bool Removed = false,
     string InAddress = "0.0.0.0", string? InInterface = null, string? OutAddress = null, string? OutInterface = null);
 record Invite(string Id, string Secret, string Ip, long Expires, bool Used = false);
 record Token(string Cluster, string Host, string Cert, string Id, string Secret);
-record UpdateNotice(string Id, string Commit, long Version);
+record UpdateNotice(string Id, string Commit, long Version, UpdateWave? Wave = null);
 record WebConfig(string Id, bool Enabled, string Salt, string Hash, long Version);
 record PingReport(string Source, string Target, double Ms, long Updated, bool Direct = false, string[]? Route = null);
 record Message(string Type, string? Id = null, string? Name = null, string? Ip = null, string? Cert = null,
@@ -27,7 +28,7 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     string? Host = null, double? PingMs = null, bool Interactive = false,
     string? RequestId = null, long Deadline = 0, string[][]? Routes = null, PingReport[]? Links = null,
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
-    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null);
+    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null);
 
 static class App
 {
@@ -230,10 +231,40 @@ static class App
             case ["cluster", "invite", "revoke", var id]: db.Revoke(id); break;
             case ["cluster", "update", "announce", var commit]:
                 Active(db);
-                var current = db.AnnounceUpdate(commit);
-                Console.WriteLine($"Обновление {current.Commit} объявлено кластеру."); break;
+                if (!string.Equals(ComponentRelease.Installed, commit, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(db.Self()?.SoftwareRevision, commit, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Объявлять волну может узел с уже установленной целевой версией PNT.");
+                var wave = UpdateRollout.Plan(me, db.Nodes());
+                var current = db.AnnounceUpdate(commit, wave);
+                var origin = db.Self()!;
+                db.Put(origin with { SoftwareRevision = current.Commit, AppliedRollout = current.Id, Version = Math.Max(Now, origin.Version + 1) });
+                Console.WriteLine($"Обновление {current.Commit} объявлено. Этапов: {wave.Order.Length - 1}.");
+                var legacy = db.Nodes().Count(node => node.Id != me && !node.Removed && !UpdateRollout.Revision(node.SoftwareRevision));
+                if (legacy > 0) Console.WriteLine($"Узлов без поддержки волн: {legacy}. Их нужно обновить по одному вручную.");
+                break;
+            case ["cluster", "update", "status"]:
+                if (db.Update() is not { Wave: { } currentWave } activeWave)
+                { Console.WriteLine("Активной волны обновления нет."); break; }
+                Console.WriteLine($"Целевая версия {activeWave.Commit}");
+                var waveMembers = db.Nodes().ToDictionary(node => node.Id);
+                CliOutput.Table(["Этап", "Узел", "Версия", "Состояние"], currentWave.Order.Select((nodeId, position) =>
+                {
+                    var member = waveMembers.GetValueOrDefault(nodeId);
+                    var state = member is null ? "нет данных" : member.Removed ? "исключён" :
+                        member.Updating ? "обновляется" : member.SoftwareRevision == activeWave.Commit && member.AppliedRollout == activeWave.Id
+                            ? "подтверждён" : "ожидает";
+                    return new CliCell[] { position.ToString(), member?.Name ?? nodeId, member?.SoftwareRevision ?? "—", state };
+                }));
+                break;
             case ["cluster", "update", "applied", var updateId]:
                 if (updateId.Length != 32 || !updateId.All(Uri.IsHexDigit)) throw new Exception("Некорректный ID события обновления.");
+                if (db.Update() is { Wave: not null } rollout)
+                {
+                    if (rollout.Id != updateId || ComponentRelease.Installed != rollout.Commit ||
+                        db.Self() is not { Updating: false } currentNode || currentNode.SoftwareRevision != rollout.Commit)
+                        throw new IOException("Узел ещё не запущен на версии текущего этапа обновления.");
+                    db.Put(currentNode with { AppliedRollout = updateId, Version = Math.Max(Now, currentNode.Version + 1) });
+                }
                 db.Set("update_applied", updateId);
                 Console.WriteLine("Обновление узла подтверждено."); break;
             case ["cluster", "maintenance", "start"]:
@@ -407,8 +438,8 @@ static class App
     internal static async Task<string> Broadcast(Store db, X509Certificate2 cert, VpnServer[]? vpnServers = null)
     {
         var self = db.Self()!;
-        var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
-            Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot());
+        var message = UpdateRollout.Advertise(new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
+            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot()), db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);
         var results = await Task.WhenAll(peers.Select(async node =>
@@ -471,7 +502,7 @@ static class App
         foreach (var n in reply.Nodes ?? []) db.Put(n);
         db.Put(new Node(Certificate.Id(cert), Environment.MachineName, OwnIp, Certificate.Fingerprint(cert), Now,Platform:Platform));
         foreach (var r in reply.Rules ?? []) db.Put(r);
-        if (reply.Update is not null) db.PutUpdate(reply.Update);
+        if (UpdateRollout.From(reply) is { } update) db.PutUpdate(update);
         if (reply.Web is not null) db.PutWeb(reply.Web);
         if(reply.Ftp is not null)db.PutFtp(reply.Ftp);
         db.MergeTap(reply);

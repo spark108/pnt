@@ -154,6 +154,7 @@ static class CommandLine
         Group("node maintenance", "Статус обслуживания текущего узла.");
         Leaf("node update announce", "Объявить коммит обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
         Leaf("node update applied", "Подтвердить применение обновления.", [("id", "ID события.")], dispatch:"cluster update applied");
+        Leaf("node update status", "Показать порядок волны и установленные версии.", dispatch:"cluster update status");
         Leaf("node maintenance start", "Объявить обслуживание.", dispatch:"cluster maintenance start");
         Leaf("node maintenance done", "Завершить обслуживание.", dispatch:"cluster maintenance done");
         Group("forward", "Проброс TCP-портов через сеть PNT.");

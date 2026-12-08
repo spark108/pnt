@@ -32,6 +32,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     readonly CancellationTokenSource stop = new();
     readonly Dictionary<string, Task> checks = new();
     readonly Dictionary<string, Task> synchronizations = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, UpdateObservation> updateContacts = new();
     readonly SemaphoreSlim groupSync = new(0, 1);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> notificationSync = new();
     readonly Dictionary<string, (Task Work, long Due)> routeScans = new();
@@ -51,7 +52,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         RegisterMultiplex();
         if(db.Get("bootstrap_peer_cert") is string fp && db.Get("bootstrap_host") is string host)MultiplexPool.SetAddress(id,fp,host);
-        if(db.Self() is Node own && own.Platform!=App.Platform)db.Put(own with{Platform=App.Platform,Version=Math.Max(App.Now,own.Version+1)});
+        PublishUpdateState();
         var control = new TcpListener(IPAddress.Any, ControlPort); control.Start();
         ControlPort=((IPEndPoint)control.LocalEndpoint).Port;
         Firewall.Open(ControlPort);
@@ -350,15 +351,15 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         }
         if (!db.Consume(invite)) { await Peer.Send(peer.Stream, new Message("error", Error: "Приглашение уже использовано.")); return; }
         db.Put(new Node(m.Id, m.Name, m.Ip, m.Cert, App.Now,Platform:m.Platform=="windows"?"windows":"linux"));
-        await Peer.Send(peer.Stream, new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Update: db.Update(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),ProxyGroups:db.ProxyGroupSnapshot()));
+        await Peer.Send(peer.Stream, UpdateRollout.Advertise(new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),ProxyGroups:db.ProxyGroupSnapshot()), db.Update()));
     }
 
-    Message Sync() => new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Update: db.Update(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot());
+    Message Sync() => UpdateRollout.Advertise(new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot()), db.Update());
 
     async Task Merge(Message m)
     {
         await db.MergeState(m, stop.Token);
-        if (m.Update is not null) db.PutUpdate(m.Update);
+        if (UpdateRollout.From(m) is { } update) db.PutUpdate(update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);
         if (db.MergeProxyGroups(m.ProxyGroups))
@@ -381,6 +382,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         {
             try
             {
+                PublishUpdateState();
                 try{await ftp.Refresh();}catch(Exception e){Console.Error.WriteLine("pnt: FTPS: "+e.Message);}
                 await web.Refresh();
                 await RefreshListeners();
@@ -460,16 +462,29 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), stop.Token);
                 if (reply.Type != "sync") return;
                 await Merge(reply);db.Set("peer_sync_seen:"+node.Id,App.Now.ToString());
+                if (reply.Id == node.Id && reply.Nodes?.FirstOrDefault(member => member.Id == node.Id && member.Cert == node.Cert) is { } observed)
+                    updateContacts[node.Id] = new(observed, App.Now);
                 notificationSync[node.Id] = notices.Length == 0 ? 0 : notices[^1].Sequence;
             }
         }
         catch { }
     }
 
+    void PublishUpdateState()
+    {
+        if (db.Self() is not { Removed: false } own) return;
+        var installed = ComponentRelease.Installed;
+        var applied = db.Get("update_applied");
+        if (own.Platform != App.Platform || own.SoftwareRevision != installed || own.AppliedRollout != applied)
+            db.Put(own with { Platform = App.Platform, SoftwareRevision = installed, AppliedRollout = applied,
+                Version = Math.Max(App.Now, own.Version + 1) });
+    }
+
     void LaunchPendingUpdate()
     {
         var update = db.Update();
-        if (update is null || db.Get("update_applied") == update.Id) return;
+        if (update?.Wave is null || db.Get("update_applied") == update.Id ||
+            !UpdateRollout.CanStart(update, id, db.Nodes().ToArray(), updateContacts, App.Now)) return;
         if (db.Get("update_attempt_id") == update.Id && long.TryParse(db.Get("update_attempt_time"), out var last) && App.Now - last < 300_000) return;
         db.Set("update_attempt_id", update.Id);
         db.Set("update_attempt_time", App.Now.ToString());

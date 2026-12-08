@@ -29,7 +29,7 @@ static class Provisioning
         if(id==source.Id||previous is not null&&(previous.Removed||previous.Cert!=fingerprint))throw new IOException("Идентичность узла уже использована или исключена.");
         var target=previous??new Node(id,identity.Name,ip.ToString(),fingerprint,App.Now,BehindNat:Enrollment.Private(identity.Ip),Platform:identity.Platform);
         db.Put(target);
-        return new(cluster,key,source.Ip,source,target,new Message("welcome",source.Id,Nodes:db.Nodes().ToArray(),Rules:db.Rules().ToArray(),Web:db.Web(),Update:db.Update(),Cesium:db.Cesium(),Ftp:db.Ftp()));
+        return new(cluster,key,source.Ip,source,target,UpdateRollout.Advertise(new Message("welcome",source.Id,Nodes:db.Nodes().ToArray(),Rules:db.Rules().ToArray(),Web:db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp()),db.Update()));
     }
 
     internal static void Import(Store db,X509Certificate2 cert,ProvisionBundle bundle)
@@ -44,7 +44,7 @@ static class Provisioning
         if(bundle.State.Web is not null)db.PutWeb(bundle.State.Web);
         if(bundle.State.Ftp is not null)db.PutFtp(bundle.State.Ftp);
         if(bundle.State.Cesium is not null)db.PutCesium(bundle.State.Cesium);
-        if (bundle.State.Update is { } update)
+        if (UpdateRollout.From(bundle.State) is { } update)
         {
             db.PutUpdate(update);
             if (ComponentRelease.Installed == update.Commit) db.Set("update_applied", update.Id);

@@ -239,7 +239,8 @@ sealed partial class Store : IDisposable
     public void PutUpdate(UpdateNotice notice)
     {
         if (remote is not null) { remote.Call(nameof(PutUpdate), notice); return; }
-        if (notice.Id.Length != 32 || !notice.Id.All(Uri.IsHexDigit) || notice.Commit.Length != 40 || !notice.Commit.All(Uri.IsHexDigit)) return;
+        if (notice.Id is not { Length: 32 } || !notice.Id.All(Uri.IsHexDigit) || !UpdateRollout.Revision(notice.Commit) ||
+            !UpdateRollout.Valid(notice.Wave)) return;
         Write(c =>
         {
             using var tx = c.BeginTransaction(deferred: false);
@@ -248,14 +249,16 @@ sealed partial class Store : IDisposable
             var json = read.ExecuteScalar() as string;
             var old = json is null ? null : JsonSerializer.Deserialize<UpdateNotice>(json, App.Json);
             if (old is not null && (old.Version > notice.Version || old.Version == notice.Version && string.CompareOrdinal(old.Id, notice.Id) >= 0)) return;
+            if (old?.Wave is not null && (notice.Wave is null || notice.Wave.Previous != old.Id &&
+                UpdateRollout.Pending(old, RolloutMembers(c, tx)))) return;
             using var write = c.CreateCommand(); write.Transaction = tx;
             write.CommandText = "INSERT INTO meta(k,v) VALUES('update_notice',$notice) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
             write.Parameters.AddWithValue("$notice", JsonSerializer.Serialize(notice, App.Json)); write.ExecuteNonQuery(); tx.Commit();
         });
     }
-    public UpdateNotice AnnounceUpdate(string commit)
+    public UpdateNotice AnnounceUpdate(string commit, UpdateWave? wave = null)
     {
-        if (remote is not null) return remote.Call<UpdateNotice>(nameof(AnnounceUpdate), commit);
+        if (remote is not null) return remote.Call<UpdateNotice>(nameof(AnnounceUpdate), commit, wave);
         if (commit.Length != 40 || !commit.All(Uri.IsHexDigit)) throw new ArgumentException("Ожидается SHA-1 коммита Git.");
         return Write(c =>
         {
@@ -264,12 +267,30 @@ sealed partial class Store : IDisposable
             read.CommandText = "SELECT v FROM meta WHERE k='update_notice'";
             var json = read.ExecuteScalar() as string;
             var old = json is null ? null : JsonSerializer.Deserialize<UpdateNotice>(json, App.Json);
-            var notice = new UpdateNotice(Guid.NewGuid().ToString("N"), commit.ToLowerInvariant(), Math.Max(App.Now, (old?.Version ?? 0) + 1));
+            if (!UpdateRollout.Valid(wave)) throw new ArgumentException("Некорректный порядок обновления узлов.");
+            if (old?.Wave is not null && UpdateRollout.Pending(old, RolloutMembers(c, tx)))
+                throw new IOException("Текущая волна обновления ещё не завершена.");
+            if (wave is not null && old?.Wave is not null) wave = wave with { Previous = old.Id };
+            var notice = new UpdateNotice(Guid.NewGuid().ToString("N"), commit.ToLowerInvariant(), Math.Max(App.Now, (old?.Version ?? 0) + 1), wave);
             using var write = c.CreateCommand(); write.Transaction = tx;
             write.CommandText = "INSERT INTO meta(k,v) VALUES('update_notice',$notice),('update_applied',$id) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
             write.Parameters.AddWithValue("$notice", JsonSerializer.Serialize(notice, App.Json)); write.Parameters.AddWithValue("$id", notice.Id);
             write.ExecuteNonQuery(); tx.Commit(); return notice;
         });
+    }
+    static Dictionary<string, Node> RolloutMembers(SqliteConnection connection, SqliteTransaction transaction)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "SELECT json FROM nodes";
+        using var rows = command.ExecuteReader();
+        var nodes = new Dictionary<string, Node>(StringComparer.Ordinal);
+        while (rows.Read())
+        {
+            var node = JsonSerializer.Deserialize<Node>(rows.GetString(0), App.Json)!;
+            nodes.Add(node.Id, node);
+        }
+        return nodes;
     }
     public FtpConfig? Ftp()=>JsonSerializer.Deserialize<FtpConfig>(Get("ftp_config")??"null",App.Json);
     public void PutFtp(FtpConfig value)
