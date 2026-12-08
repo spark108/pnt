@@ -29,6 +29,7 @@ internal sealed partial class StorageFileSystem
 
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
+    internal StorageGcArea[] GcPlan(string? name) => ReadMetadata(meta => meta.GcPlan(name is null ? null : meta.Area(name).Id));
 
     internal void AllowPeer(string peer, string area, bool allowed, bool sync = false)
     {

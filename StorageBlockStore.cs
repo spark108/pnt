@@ -9,6 +9,7 @@ internal record StorageVolumeStatus(Guid Id, string Node, string Path, string Di
 internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve);
 internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool Reused);
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
+internal record StorageDrain(Guid Volume, int Moved, int Remaining, string? Error);
 internal record StorageVolumeMarker(Guid Id, string Node, string Disk);
 
 internal sealed class StorageBlockStore : IDisposable
@@ -197,52 +198,54 @@ internal sealed class StorageBlockStore : IDisposable
         layout.EnterReadLock();
         try
         {
-            lock (Stripe(id))
-            {
-                cancellation.ThrowIfCancellationRequested();
-                if (TryRead(id, out _, out var location, cancellation))
-                    return new(id, location!.Volume, location.Length, true);
-                using var metadataDisk = StorageDisk.Open(metadata);
-                if (metadataDisk.Space().Free <= metadataReserve)
-                    throw new IOException("Достигнут резерв свободного места для метаданных Storage.");
-                string? lastError = null;
-                foreach (var volume in volumes.Values.OrderByDescending(item => item.Config.Priority).ThenBy(item => item.Config.Id))
-                {
-                    if (volume.Config.Mode != StorageVolumeMode.ReadWrite || volume.Error is not null) continue;
-                    using var disk = TryOpen(volume);
-                    if (disk is null) continue;
-                    try
-                    {
-                        long allocated;
-                        lock (accounting)
-                        {
-                            var space = disk.Space();
-                            allocated = Allocate(StorageBlockFile.HeaderSize + bytes.Length, space.AllocationUnit);
-                            if (allocated > Writable(volume, space.Free, metadataDisk.Identity, domain == StorageMetadata.SystemArea)) continue;
-                            volume.Reserved += allocated;
-                        }
-                        try
-                        {
-                            Save(disk, volume, id, bytes, allocated, cancellation);
-                            return new(id, volume.Config.Id, bytes.Length, false);
-                        }
-                        finally { lock (accounting) volume.Reserved -= allocated; }
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                    {
-                        volume.Error = e.Message;
-                        lastError = e.Message;
-                    }
-                    catch (Microsoft.Data.Sqlite.SqliteException e)
-                    {
-                        volume.Error = e.Message;
-                        throw;
-                    }
-                }
-                throw new IOException(lastError ?? "На доступных областях Storage недостаточно места с учётом квот и резервов.");
-            }
+            lock (Stripe(id)) return PutLocked(id, bytes, cancellation);
         }
         finally { layout.ExitReadLock(); }
+    }
+
+    StorageReceipt PutLocked(StorageBlockId id, ReadOnlySpan<byte> bytes, CancellationToken cancellation, Guid? excluded = null)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (TryRead(id, out _, out var location, cancellation, excluded))
+            return new(id, location!.Volume, location.Length, true);
+        using var metadataDisk = StorageDisk.Open(metadata);
+        if (metadataDisk.Space().Free <= metadataReserve)
+            throw new IOException("Достигнут резерв свободного места для метаданных Storage.");
+        string? lastError = null;
+        foreach (var volume in volumes.Values.OrderByDescending(item => item.Config.Priority).ThenBy(item => item.Config.Id))
+        {
+            if (volume.Config.Id == excluded || volume.Config.Mode != StorageVolumeMode.ReadWrite || volume.Error is not null) continue;
+            using var disk = TryOpen(volume);
+            if (disk is null) continue;
+            try
+            {
+                long allocated;
+                lock (accounting)
+                {
+                    var space = disk.Space();
+                    allocated = Allocate(StorageBlockFile.HeaderSize + bytes.Length, space.AllocationUnit);
+                    if (allocated > Writable(volume, space.Free, metadataDisk.Identity, id.Domain == StorageMetadata.SystemArea)) continue;
+                    volume.Reserved += allocated;
+                }
+                try
+                {
+                    Save(disk, volume, id, bytes, allocated, cancellation);
+                    return new(id, volume.Config.Id, bytes.Length, false);
+                }
+                finally { lock (accounting) volume.Reserved -= allocated; }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                volume.Error = e.Message;
+                lastError = e.Message;
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException e)
+            {
+                volume.Error = e.Message;
+                throw;
+            }
+        }
+        throw new IOException(lastError ?? "На доступных областях Storage недостаточно места с учётом квот и резервов.");
     }
 
     internal async IAsyncEnumerable<StorageReceipt> PutStream(Guid domain, Stream input,
@@ -320,13 +323,14 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
-    bool TryRead(StorageBlockId id, out byte[]? bytes, out StorageBlockLocation? found, CancellationToken cancellation)
+    bool TryRead(StorageBlockId id, out byte[]? bytes, out StorageBlockLocation? found, CancellationToken cancellation, Guid? excluded = null)
     {
         StorageBlockLocation[] locations;
         lock (accounting) locations = index.Locations(id);
         foreach (var location in locations)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (location.Volume == excluded) continue;
             var volume = Find(location.Volume);
             using var disk = TryOpen(volume);
             if (disk is null) continue;
@@ -366,6 +370,80 @@ internal sealed class StorageBlockStore : IDisposable
         bytes = null;
         found = null;
         return false;
+    }
+
+    internal StorageDrain Drain(Guid id, CancellationToken token)
+    {
+        layout.EnterWriteLock();
+        try
+        {
+            var source = Find(id);
+            if (source.Config.Mode is not (StorageVolumeMode.ReadWrite or StorageVolumeMode.Draining))
+                throw new IOException("Для переноса том должен быть доступен для записи.");
+            using var disk = Open(source);
+            if (source.Config.Mode != StorageVolumeMode.Draining)
+            {
+                var draining = source.Config with { Mode = StorageVolumeMode.Draining };
+                index.Save(draining);
+                source.Config = draining;
+            }
+            var moved = 0;
+            string? failure = null;
+            foreach (var location in index.Blocks(id).Values.OrderByDescending(value => value.Block.Domain == StorageMetadata.SystemArea).Take(32))
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    EnsureBlockParents(disk.Root, location.Block);
+                    var path = StorageBlockFile.Name(disk.Root, location.Block);
+                    var bytes = StorageBlockFile.Read(path, location.Block);
+                    PutLocked(location.Block, bytes, token, excluded: id);
+                    if (!TryRead(location.Block, out _, out _, token, excluded: id))
+                        throw new IOException("Не удалось подтвердить копию на другом томе.");
+                    using var current = Open(source);
+                    token.ThrowIfCancellationRequested();
+                    File.Delete(path);
+                    StorageDisk.SyncDirectory(Path.GetDirectoryName(path)!);
+                    index.RemoveBlock(location);
+                    source.Used -= location.Allocated;
+                    moved++;
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+                { failure = error.Message; }
+            }
+            return new(id, moved, index.Blocks(id).Count, failure);
+        }
+        finally { layout.ExitWriteLock(); }
+    }
+
+    internal int CleanTemporary(CancellationToken token)
+    {
+        layout.EnterWriteLock();
+        try
+        {
+            var count = 0;
+            foreach (var volume in volumes.Values.Where(CanMaintain))
+            {
+                using var disk = TryOpen(volume);
+                if (disk is not null) count += DeleteStages(disk.Root, token);
+            }
+            return count;
+        }
+        finally { layout.ExitWriteLock(); }
+    }
+
+    static int DeleteStages(string root, CancellationToken token)
+    {
+        var count = 0;
+        foreach (var path in Files(Subdirectory(root, "staging"), 0))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!path.EndsWith(".part", StringComparison.Ordinal) ||
+                !Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _)) continue;
+            File.Delete(path);
+            count++;
+        }
+        return count;
     }
 
     internal StorageScrub[] Scrub(Guid? id = null, CancellationToken cancellation = default)
@@ -418,10 +496,7 @@ internal sealed class StorageBlockStore : IDisposable
         var previous = index.Blocks(volume.Config.Id);
         var visible = new List<StorageBlockLocation>();
         volume.Quarantined = Files(Subdirectory(disk.Root, "quarantine"), 0).Sum(file => Allocate(new FileInfo(file).Length, allocation));
-        if (CanMaintain(volume))
-            foreach (var path in Files(Subdirectory(disk.Root, "staging"), 0))
-                if (path.EndsWith(".part", StringComparison.Ordinal) &&
-                    Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out _)) File.Delete(path);
+        if (CanMaintain(volume)) DeleteStages(disk.Root, cancellation);
         var basePath = Subdirectory(Subdirectory(disk.Root, "blocks"), "v1");
         var verified = 0;
         var rebuilt = 0;

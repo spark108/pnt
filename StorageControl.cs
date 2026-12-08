@@ -218,8 +218,12 @@ internal sealed class StorageControl : IDisposable
             store.Remove(Id(removeId));
             return "Пустая область исключена из конфигурации Storage.";
         }
+        if (args is ["volume", "drain", var drainId, "--confirm"]) return store.Drain(Id(drainId), token);
         if (args is ["scrub"]) return store.Scrub(cancellation: token);
         if (args is ["scrub", "--volume", var scrubId]) return store.Scrub(Id(scrubId), token);
+        if (args is ["gc", "--temporary"]) return new { RemovedTemporaryFiles = store.CleanTemporary(token) };
+        if (args is ["gc", .. var gc] && gc.Contains("--dry-run") && !gc.Contains("--temporary"))
+            return files.GcPlan(Option(gc.Where(value => value != "--dry-run").ToArray(), "--area"));
         if (args is ["area", "list"]) return files.Areas();
         if (args is ["sync", "status", .. var syncOptions])
         {
@@ -311,14 +315,15 @@ internal sealed class StorageControl : IDisposable
         int port = 442, CancellationToken cancellation = default)
     {
         LocalAccess.DemandAdministrator();
-        if (args is ["volume" or "area", "remove", var id] && !Console.IsInputRedirected)
+        if (args is ["volume" or "area", "remove" or "drain", var id] && !Console.IsInputRedirected)
         {
-            Console.Error.Write($"Исключить пустую область {id}? [y/N] ");
+            var operation = args[1] == "drain" ? "Перенести блоки с тома" : "Исключить пустую область";
+            Console.Error.Write($"{operation} {id}? [y/N] ");
             if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase)) return 1;
             args = [.. args, "--confirm"];
         }
-        if (args is ["volume" or "area", "remove", _])
-            throw new ArgumentException("Для исключения области требуется --confirm или интерактивное подтверждение.");
+        if (args is ["volume" or "area", "remove" or "drain", _])
+            throw new ArgumentException("Для операции требуется --confirm или интерактивное подтверждение.");
         if (args is ["volume", "add", var path, .. _]) args[2] = Path.GetFullPath(path);
         var authorityPath = Path.Combine(data, "storage", Authority);
         if (!File.Exists(authorityPath))

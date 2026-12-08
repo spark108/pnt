@@ -37,6 +37,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             CREATE TABLE IF NOT EXISTS vfs_parts(
               version TEXT NOT NULL REFERENCES vfs_versions(id), offset INTEGER NOT NULL,
               length INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(version,offset)) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS vfs_parts_hash ON vfs_parts(hash);
             CREATE TABLE IF NOT EXISTS vfs_drafts(
               id TEXT PRIMARY KEY, area TEXT NOT NULL REFERENCES vfs_areas(id), created INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS vfs_draft_parts(
@@ -49,6 +50,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
         AddArea(new(SystemArea, "system", "protected", true));
         AddArea(new(General, "general", "balanced", true));
         InitializeJournal();
+        Execute("DELETE FROM vfs_drafts WHERE NOT EXISTS(SELECT 1 FROM vfs_incoming_manifests m WHERE m.id=vfs_drafts.id)");
     }
 
     SqliteCommand Query(string sql, params (string Name, object Value)[] parameters)

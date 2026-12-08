@@ -182,6 +182,8 @@ flowchart LR
 
 Форматы и результаты проверок описаны в отчётах [этапа 1](PNT_STORAGE_STAGE1.md), [этапа 2](PNT_STORAGE_STAGE2.md), [этапа 3](PNT_STORAGE_STAGE3.md), [синхронизации журнала](PNT_STORAGE_STAGE4.md) и [размещения блоков](PNT_STORAGE_STAGE5.md).
 
+Доступные операции и ограничения описаны отдельно для [обслуживания](PNT_STORAGE_MAINTENANCE.md) и [FTPS](PNT_STORAGE_FTPS.md).
+
 | Этап | Результат |
 | --- | --- |
 | 0 | Исследование PNT, архитектурное предложение и контрольная точка согласования. |

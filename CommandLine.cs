@@ -175,11 +175,15 @@ static class CommandLine
             [("storage_id", "ID области."), ("mode", "read-write, read-only или offline.")]);
         Leaf("storage volume remove", "Исключить пустую физическую область.",
             [("storage_id", "ID области.")], flags: ["--confirm"]);
+        Leaf("storage volume drain", "Перенести очередную порцию блоков на другие локальные тома.",
+            [("storage_id", "ID выводимого тома.")], flags: ["--confirm"]);
         Leaf("storage scrub", "Проверить хеши блоков и восстановить локальный индекс.",
             options: [("--volume", "ID проверяемой области. По умолчанию все доступные.", false)]);
         Group("storage area", "Логические области файловой системы PNT Storage.");
         Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
         var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
+        Leaf("storage gc", "Проверить локальные ссылки или убрать временные файлы блоков.",
+            options: [areaOption], flags: ["--dry-run", "--temporary"]);
         var versionOption = ("--version", "ID читаемой версии.", false);
         Group("storage node", "Доступ узлов PNT к локальным областям Storage.");
         Leaf("storage node list", "Проверить возможности и доступность допущенных узлов.");

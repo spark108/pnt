@@ -190,6 +190,20 @@ static class StorageChecks
             Directory.Delete(second);
             Directory.Move(hidden, second);
             Require(store.Read(orphan).Length == 4 && store.Scrub(b.Id).Single().Verified > 0, "Volume could not resume after returning.");
+            var failedDrain = store.Drain(b.Id, CancellationToken.None);
+            Require(failedDrain.Moved == 0 && failedDrain.Remaining > 0 && store.Read(orphan).Length == 4,
+                "A drain without destination space lost a source block.");
+            store.Configure(a.Id, limit: 20_000_000, systemReserve: 20_000_000);
+            Require(store.Status().Volumes.Single(volume => volume.Id == a.Id).Writable == 0,
+                "User writes could consume the system reserve.");
+            var system = store.Put(StorageMetadata.SystemArea, [71, 11]);
+            Require(system.Volume == a.Id, "System blocks could not use the reserved space.");
+            store.Configure(a.Id, systemReserve: 0);
+            var completeDrain = store.Drain(b.Id, CancellationToken.None);
+            Require(completeDrain.Moved > 0 && completeDrain.Remaining == 0 && store.Read(orphan).Length == 4,
+                "Drain did not preserve blocks on another volume.");
+            store.Remove(b.Id);
+            Require(store.Read(orphan).Length == 4, "Removing the evacuated volume lost its blocks.");
             await CheckFileSystem(store);
         }
         Console.WriteLine("PASS: FastCDC, multi-volume accounting, quotas, concurrent reservations, CAS, durable publish, corruption, index recovery, offline volume");

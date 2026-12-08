@@ -2,8 +2,28 @@ using System.Text.Json;
 
 namespace Pnt;
 
+internal record StorageGcArea(Guid Area, string? Name, long PhysicalBlocks, long ReferencedCopies, long PendingCopies,
+    long CopiesWithoutKnownReference, long UnreferencedBytes);
+
 internal sealed partial class StorageMetadata
 {
+    internal StorageGcArea[] GcPlan(Guid? area)
+    {
+        return Read("""
+            WITH marked AS (
+              SELECT b.domain,b.allocated,
+                EXISTS(SELECT 1 FROM vfs_parts p JOIN vfs_versions v ON v.id=p.version JOIN vfs_entries e ON e.id=v.entry
+                       WHERE e.area=b.domain AND p.hash=b.hash) AS used,
+                EXISTS(SELECT 1 FROM vfs_draft_parts p JOIN vfs_drafts d ON d.id=p.draft WHERE d.area=b.domain AND p.hash=b.hash)
+                  OR EXISTS(SELECT 1 FROM vfs_owned_placements o WHERE o.area=b.domain AND o.hash=b.hash) AS pending
+              FROM local_blocks b WHERE $area='' OR b.domain=$area)
+            SELECT m.domain,a.name,count(*),sum(m.used),sum(NOT m.used AND m.pending),sum(NOT m.used AND NOT m.pending),
+                   sum(CASE WHEN NOT m.used AND NOT m.pending THEN m.allocated ELSE 0 END)
+            FROM marked m LEFT JOIN vfs_areas a ON a.id=m.domain GROUP BY m.domain,a.name ORDER BY a.name
+            """, row => new StorageGcArea(Id(row, 0), row.IsDBNull(1) ? null : row.GetString(1), row.GetInt64(2), row.GetInt64(3),
+                row.GetInt64(4), row.GetInt64(5), row.GetInt64(6)), ("$area", area is { } id ? Id(id) : "")).ToArray();
+    }
+
     internal void NotePlacement(string peer, StorageBlockId block) => Execute("""
         INSERT OR IGNORE INTO vfs_owned_placements(area,hash,author) VALUES($area,$hash,$peer)
         """, ("$area", Id(block.Domain)), ("$hash", block.Hash), ("$peer", peer));
