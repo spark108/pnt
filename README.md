@@ -42,11 +42,16 @@ A manual update announces an event to the cluster, even for an already installed
 
 ```sh
 pnt install -r root@192.0.2.20
+pnt install -r root@192.0.2.20 --package ./pnt-linux-x64-debian13.tar.gz
 # Script alternative:
 sudo ./pnt.sh install -r root@192.0.2.20
 ```
 
 PNT chooses a reachable Linux executor with SSH access to the target and returns prompts/logs through cluster routes. After SSH authentication, the installer registers the new node and sends its cluster connection credentials and certificate-pinned bootstrap state over SSH stdin. No join request, approval polling or manual acceptance is required; the new service opens the outbound cluster connection automatically. Credentials are not written to command arguments or installation logs. Existing cluster membership is never overwritten. SSH authentication is interactive when needed; PNT does not save passwords. Install Windows targets locally.
+
+The executor detects Debian 12/13 and x64/ARM64, checks the PNT cache and downloads a missing kit on the executor. It verifies and transfers the kit over SSH. The target can install from a complete kit without GitHub or access to APT mirrors. It still needs a path to a cluster member to join. Use `--package` to supply a trusted kit from the computer running the command.
+
+GitHub Actions builds complete kits with Debian dependencies and publishes them as `pnt-kit-<full-commit-sha>` releases. To retain copies in PNT, run `sudo pnt cache release-seed installed` on several nodes or substitute the desired full commit SHA for `installed`. Each node uses cached copies when available and serves the kits it acquires. An executor can use a trusted HTTPS mirror by putting its base URL on one line in `/etc/pnt/release-source`. The mirror serves `pnt-kit-<full-commit-sha>/pnt-<platform>.tar.gz` and its `.sha256` sidecar at that URL.
 
 ## Cluster management
 
