@@ -197,6 +197,8 @@ static class CommandLine
         var syncNodeOption = ("--node", "Ограничить операцию указанным узлом.", false);
         Leaf("storage sync status", "Показать допущенных участников и известные границы журнала.", options: [syncNodeOption]);
         Leaf("storage sync start", "Запросить недостающие операции журнала.", options: [syncNodeOption]);
+        Leaf("storage sync snapshot", "Сохранить подписанный снимок журнала области.", [("file", "Путь к файлу снимка.")], [areaOption]);
+        Leaf("storage sync restore", "Проверить снимок журнала и применить недостающие операции.", [("file", "Файл снимка.")]);
         var replicaPath = ("--path", "Путь к файлу. По умолчанию проверяются области.", false);
         Leaf("storage replicate", "Проверить очередную порцию реплик и сохранить недостающие копии.", options: [areaOption, replicaPath]);
         Leaf("storage repair", "Восстановить локальные копии блоков из проверенных источников.", options: [areaOption, replicaPath]);

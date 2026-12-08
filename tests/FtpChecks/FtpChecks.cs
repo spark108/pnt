@@ -126,6 +126,37 @@ static class FtpChecks
             Assert(tree.Length==1 && tree.SequenceEqual(Tree(otherStorage)),"Concurrent directory moves caused a cycle or divergence");
             Console.WriteLine("PASS: signed journal synchronization, duplicate transfer, remote range, concurrent versions and cycle-free merge.");
 
+            using var snapshotResponse=new MemoryStream();
+            var storageSecret=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(storagePath,"storage","authority.key")));
+            await storage.Serve(snapshotResponse,new Message(StorageControl.Request,Secret:storageSecret,
+                StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"sync","snapshot","-"})),stop.Token);
+            snapshotResponse.Position=0;
+            Assert((await Peer.Read(snapshotResponse))?.Type=="storage-local-ready","Snapshot stream was not started");
+            using var snapshot=new MemoryStream();
+            await new StorageFrames(snapshotResponse).CopyToAsync(snapshot,stop.Token);
+            Assert((await Peer.Read(snapshotResponse)) is { Error:null },"Snapshot export failed");
+            var restoreRoot=Directory.CreateDirectory(Path.Combine(directory,"storage-restored")).FullName;
+            using var restored=new StorageControl(restoreRoot,ids[3],certs[3]);
+            restored.UseFiles(files=>{files.AllowPeer(ids[0],"general",true,sync:true);files.AllowPeer(ids[2],"general",true,sync:true);return true;},stop.Token);
+            var snapshotNetwork=new StorageNetwork(stores[3],certs[3]);
+            var altered=snapshot.ToArray();
+            altered[^2]=(byte)'!';
+            try
+            {
+                await restored.UseFilesAsync(files=>StorageSnapshot.Restore(files,snapshotNetwork,new MemoryStream(altered),restoreRoot,stop.Token),stop.Token);
+                throw new Exception("Storage accepted a damaged snapshot");
+            }
+            catch(Exception e) when(e is InvalidDataException or System.Text.Json.JsonException) { }
+            Assert(restored.UseFiles(files=>files.List("general","/").Length,stop.Token)==0,"Damaged snapshot changed the live namespace");
+            snapshot.Position=0;
+            var applied=await restored.UseFilesAsync(files=>StorageSnapshot.Restore(files,snapshotNetwork,snapshot,restoreRoot,stop.Token),stop.Token);
+            Assert(applied>0&&restored.UseFiles(files=>files.Stat("general","/relay.bin").Heads.Length,stop.Token)==2,
+                "Verified snapshot did not recover the namespace and its conflicting heads");
+            snapshot.Position=0;
+            Assert(await restored.UseFilesAsync(files=>StorageSnapshot.Restore(files,snapshotNetwork,snapshot,restoreRoot,stop.Token),stop.Token)==0,
+                "Replaying a snapshot duplicated metadata");
+            Console.WriteLine("PASS: signed metadata snapshot, damaged archive rejection, restore and idempotent replay.");
+
             var cachePath=Directory.CreateDirectory(Path.Combine(directory,"bootstrap-cache")).FullName;
             using var bootstrapMembers=new Store(Path.Combine(directory,"bootstrap-members.db"));
             bootstrapMembers.Set("self",ids[0]);

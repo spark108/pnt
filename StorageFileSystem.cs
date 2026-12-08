@@ -59,6 +59,23 @@ internal sealed partial class StorageFileSystem
         RequireSync(meta, peer, area);
         return meta.JournalPage(area, cursor);
     });
+    internal StorageJournalCursor[] SnapshotFrontier(Guid area) => ReadMetadata(meta => meta.Streams(area));
+    internal StorageJournalPage SnapshotPage(Guid area, StorageJournalCursor cursor) => ReadMetadata(meta => meta.JournalPage(area, cursor));
+
+    internal void SnapshotAccess(StorageArea area, string publisher) => ReadMetadata(meta =>
+    {
+        if (meta.Area(area.Name).Id != area.Id || area.Id == StorageMetadata.SystemArea)
+            throw new UnauthorizedAccessException("Снимок принадлежит другой области Storage.");
+        if (publisher != node) RequireSync(meta, publisher, area.Id);
+        return true;
+    });
+
+    internal int RestoreSnapshot(Guid area, string publisher, string author, StorageJournalPage page, byte[] key) => Change(meta =>
+    {
+        if (publisher != node) RequireSync(meta, publisher, area);
+        if (author != node) RequireSync(meta, author, area);
+        return meta.Import(area, page.Records, key);
+    });
     internal int Import(Guid area, string relay, string author, StorageJournalOperation[] operations, byte[] key) => Change(meta =>
     {
         RequireSync(meta, relay, area);

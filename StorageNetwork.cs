@@ -24,6 +24,14 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
     readonly SemaphoreSlim transfers = new(4);
     readonly SemaphoreSlim queries = new(4);
 
+    internal Node SnapshotMember(string author)
+    {
+        if (author is not { Length: 16 } || !author.All(Uri.IsHexDigit)) throw new ArgumentException("Недопустимый автор Storage.");
+        if (author == self) return new Node(self, "", "", Certificate.Fingerprint(identity), 0);
+        return members.Resolve(author) is { Removed: false } member ? member :
+            throw new UnauthorizedAccessException("Автор снимка Storage отсутствует в кластере.");
+    }
+
     static byte[] SignedBytes(StoragePeerCall call) => JsonSerializer.SerializeToUtf8Bytes(call, App.Json);
 
     internal StoragePeerEnvelope Sign(StoragePeerCall call)

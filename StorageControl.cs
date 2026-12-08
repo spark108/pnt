@@ -191,6 +191,20 @@ internal sealed partial class StorageControl : IDisposable
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
                 value = await network.Sync(this, Option(syncOptions, "--node"), token);
             }
+            else if (args is ["sync", "snapshot", _, .. var snapshotOptions])
+            {
+                if (identity is null) throw new IOException("Сертификат ядра Storage недоступен.");
+                await Peer.Send(stream, new Message(Ready), token);
+                download = new StorageFrames(stream);
+                value = await StorageSnapshot.Export(localFiles, identity, Area(snapshotOptions), download, token);
+            }
+            else if (args is ["sync", "restore", _])
+            {
+                if (network is null) throw new IOException("Проверка участников Storage недоступна.");
+                await Peer.Send(stream, new Message(Ready), token);
+                using var upload = new StorageFrames(stream);
+                value = new { Restored = await StorageSnapshot.Restore(localFiles, network, upload, directory, token) };
+            }
             else if (args is ["area", "join", var remoteNode, var remoteArea])
             {
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
@@ -380,9 +394,16 @@ internal sealed partial class StorageControl : IDisposable
         var secret = Convert.ToBase64String(ReadAuthority(authorityPath));
         if (args is ["import", var importSource, var importDestination, .. var importOptions])
             return await Import(cert, port, secret, importSource, importDestination, importOptions, cancellation);
-        using var source = args is ["write", var file, .. _]
-            ? new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true) : null;
-        if (source is not null) args[1] = "-";
+        var input = args switch { ["write", ..] => 1, ["sync", "restore", _] => 2, _ => 0 };
+        using var source = input != 0
+            ? new FileStream(args[input], FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true) : null;
+        if (source is not null) args[input] = "-";
+        string? snapshot = null;
+        if (args is ["sync", "snapshot", var snapshotPath, .. _])
+        {
+            snapshot = snapshotPath;
+            args[2] = "-";
+        }
         using var peer = await Peer.ConnectRaw(IPAddress.Loopback.ToString(), Certificate.Fingerprint(cert), cert, cancellation, port);
         await Peer.Send(peer.Stream, new Message(Request, Secret: secret,
             StoreData: JsonSerializer.SerializeToElement(args, App.Json)), cancellation);
@@ -392,6 +413,11 @@ internal sealed partial class StorageControl : IDisposable
         if (response?.Type == Ready && args is ["read", _, .. var readOptions])
         {
             await Download(peer.Stream, Option(readOptions, "--output"), cancellation);
+            return 0;
+        }
+        if (response?.Type == Ready && snapshot is not null)
+        {
+            await Download(peer.Stream, snapshot, cancellation);
             return 0;
         }
         CheckResult(response);
