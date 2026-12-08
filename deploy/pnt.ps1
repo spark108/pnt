@@ -5,7 +5,8 @@
     [string]$EventId,
     [string]$ComponentPackage,
     [switch]$SourcesReady,
-    [IO.FileStream]$UpdateLock
+    [IO.FileStream]$UpdateLock,
+    [switch]$LocalOnly
 )
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -80,10 +81,12 @@ try {
     if($Action -in @('start','stop','restart')){
         switch($Action){start{Start-Service PNT}stop{Stop-Service PNT}restart{Restart-Service PNT}};exit 0
     }
+    if($LocalOnly -and ($Action -ne 'update' -or $EventId)){throw 'LocalOnly is for a manual update without a cluster event.'}
     $operations=Join-Path $root 'operations';New-Item -ItemType Directory -Force $operations | Out-Null
     if(-not $Worker){
         $Operation=[guid]::NewGuid().ToString('N')
         $arguments="-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action $Action -Worker -Operation $Operation"
+        if($LocalOnly){$arguments+=' -LocalOnly'}
         if($EventId){if($EventId -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid update event'};$arguments+=" -EventId $EventId"}
         if($ComponentPackage){
             if($Action -ne 'install'){throw 'A local component package is an install option.'}
@@ -161,7 +164,7 @@ try {
                 if((& git -C $source rev-parse HEAD) -ne $expected){throw 'Source revision differs from the update announcement.'}
             }else{Native git -Arguments @('-C',$source,'pull','--ff-only','origin',$branch)}
             Stage 'Sources updated from GitHub'
-            & (Join-Path $source 'deploy\pnt.ps1') -Action update -Worker -Operation $Operation -EventId $EventId -SourcesReady -UpdateLock $lock
+            & (Join-Path $source 'deploy\pnt.ps1') -Action update -Worker -Operation $Operation -EventId $EventId -SourcesReady -UpdateLock $lock -LocalOnly:$LocalOnly
             if(-not (Test-Path $result)){throw 'Updated worker exited without a result.'}
             $code=[int]([IO.File]::ReadAllText($result));$success=($code -eq 0);exit $code
         }
@@ -191,8 +194,16 @@ try {
             }
             if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
             Begin-Stage 'Building PNT' 55
-            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-o',$build);Stage 'Binary built'
+            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true','-o',$build);Stage 'Binary built'
             $releaseRevision=& git -C $source rev-parse HEAD
+        }
+        # Previously published packages also serve as recovery packages for older nodes.
+        $kitWorker=if($kit){Join-Path $kit 'deploy\pnt.ps1'}else{$null}
+        if((-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
+            (Select-String -LiteralPath $kitWorker -SimpleMatch "'_prepare-windows-runtime'" -Quiet))){
+            Begin-Stage 'Preparing WinFsp and TAP-Windows6' 64
+            Native (Join-Path $build 'pnt.exe') -Arguments @('_prepare-windows-runtime',$temp)
+            Stage 'Windows drivers ready'
         }
         if($Action -eq 'update'){
             Begin-Stage 'Stopping Windows service' 70
@@ -228,7 +239,7 @@ try {
         }
         if($maintenance){Native $exe -Arguments @('node','maintenance','done');$maintenance=$false}
         if($Action -eq 'update'){
-            if($EventId){Native $exe -Arguments @('node','update','applied',$EventId)}else{
+            if($EventId){Native $exe -Arguments @('node','update','applied',$EventId)}elseif(-not $LocalOnly){
                 if((Cluster-Available) -and $releaseRevision -match '^[a-f0-9]{40}$'){Native $exe -Arguments @('node','update','announce',$releaseRevision)}
             }
         }

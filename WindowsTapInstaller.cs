@@ -157,7 +157,16 @@ static class WindowsTapInstaller
             throw new IOException("Идентификатор устройства PNT уже занят другим оборудованием.");
     }
 
-    static async Task StageDriver(ComponentCache cache, CancellationToken token)
+    internal static async Task PrepareDriver(ComponentCache? cache, CancellationToken token)
+    {
+        var drivers = Path.Combine(Environment.SystemDirectory, "DriverStore", "FileRepository");
+        if (Directory.Exists(drivers) && Directory.EnumerateDirectories(drivers, "oemvista.inf_*").Any(path =>
+            File.Exists(Path.Combine(path, "tap0901.sys")) && File.Exists(Path.Combine(path, "tap0901.cat")))) return;
+        await StageDriver(cache, token);
+        Console.WriteLine("Драйвер TAP-Windows6 подготовлен.");
+    }
+
+    static async Task StageDriver(ComponentCache? cache, CancellationToken token)
     {
         var architecture = RuntimeInformation.OSArchitecture switch
         {

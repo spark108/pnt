@@ -61,6 +61,12 @@ static class App
         try
         {
             if (a is ["_release-kit", .. var kitArgs]) return ComponentRelease.KitTool(kitArgs);
+            if (a is ["_prepare-windows-runtime", var workspace] && OperatingSystem.IsWindows())
+            {
+                LocalAccess.DemandAdministrator();
+                await WindowsRuntime.Prepare(workspace);
+                return 0;
+            }
             if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_vpn-server-setup" or "_node-provision") return await Execute(a);
             LocalAccess.Demand();
             var clustered = (a.Length == 0 || a[0] is "help" or "--help" or "-h" or "-?" ||

@@ -81,7 +81,7 @@ runtime_packages() {
         13) icu_package=libicu76; ssl_package=libssl3t64 ;;
         *) die 'Debian 12 or 13 is required.' ;;
     esac
-    RUNTIME_PACKAGES="ca-certificates curl openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g fuse3 $icu_package $ssl_package libmsquic"
+    RUNTIME_PACKAGES="ca-certificates curl openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g fuse3 kmod $icu_package $ssl_package libmsquic"
 }
 
 apt_install() { apt-get -o "Dir::Cache::archives=$TEMP_DIR/apt/" "$@"; }
@@ -114,7 +114,7 @@ install_dependencies() {
     if runtime_installed; then
         [ "${1:-}" != runtime ] || return 0
         if command -v git >/dev/null 2>&1 && command -v dotnet >/dev/null 2>&1 &&
-            command -v cc >/dev/null 2>&1 && pkg-config --exists fuse3 &&
+            command -v cc >/dev/null 2>&1 && command -v pkg-config >/dev/null 2>&1 && pkg-config --exists fuse3 &&
             dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then return 0; fi
     fi
     export DEBIAN_FRONTEND=noninteractive
@@ -228,6 +228,17 @@ configure_access() {
     chmod 750 "$BIN"
 }
 
+prepare_kernel_devices() {
+    [ -c /dev/fuse ] || modprobe fuse 2>/dev/null || true
+    [ -c /dev/net/tun ] || modprobe tun 2>/dev/null || true
+    if [ ! -c /dev/fuse ]; then
+        printf '%s\n' 'PNT: /dev/fuse недоступен. В контейнере устройство должно быть предоставлено хостом.'
+    fi
+    if [ ! -c /dev/net/tun ]; then
+        printf '%s\n' 'PNT: /dev/net/tun недоступен. В контейнере устройство должно быть предоставлено хостом.'
+    fi
+}
+
 install_local() {
     [ ! -e "$BIN" ] || die 'PNT is already installed; use update.'
     if [ -n "$PACKAGE_FILE" ]; then
@@ -238,6 +249,7 @@ install_local() {
         if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
         step 'Бинарник собран' publish_source
     fi
+    prepare_kernel_devices
     install -d -m 755 "$INSTALL_DIR"
     install -d -m 700 /var/lib/pnt
     begin_stage 'Установка бинарника и службы'
@@ -294,6 +306,7 @@ update_local() {
         if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
         step 'Бинарник собран' publish_source
     fi
+    prepare_kernel_devices
     BACKUP_BIN=$(mktemp "$INSTALL_DIR/.pnt-old.XXXXXX")
     cp -p "$BIN" "$BACKUP_BIN"
     cp -p "$UNIT" "$TEMP_DIR/pnt.service.old"

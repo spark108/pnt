@@ -1,6 +1,7 @@
 #if PNT_WINFSP
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using Fsp;
 using Fsp.Interop;
 using FileInfo = Fsp.Interop.FileInfo;
@@ -49,7 +50,14 @@ internal sealed class StorageWinFspMount : IDisposable
 
         static byte[] Security()
         {
-            var value = new RawSecurityDescriptor("O:SYG:BAD:P(A;;GRGX;;;SY)(A;;GRGX;;;BA)");
+            var sddl = "O:SYG:BAD:P(A;;GRGX;;;SY)(A;;GRGX;;;BA)";
+            try
+            {
+                var group = new NTAccount(Environment.MachineName, "PNTAdmin").Translate(typeof(SecurityIdentifier));
+                sddl += $"(A;;GRGX;;;{group.Value})";
+            }
+            catch (IdentityNotMappedException) { }
+            var value = new RawSecurityDescriptor(sddl);
             var buffer = new byte[value.BinaryLength];
             value.GetBinaryForm(buffer, 0);
             return buffer;

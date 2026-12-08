@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PntWithWinFsp Condition="'$(PntWithWinFsp)' == '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">true</PntWithWinFsp>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(PntWithWinFsp)' == 'true'">

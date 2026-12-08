@@ -71,11 +71,13 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
             token.ThrowIfCancellationRequested();
             try
             {
+                if (!WindowsRuntime.WinFspReady()) throw new IOException("Драйвер WinFsp отсутствует или требует обновления.");
                 var mount = new StorageWinFspMount(core, network, area);
                 windows.Add(area.Id, mount);
                 reports[area.Id] = new(area.Id, area.Name, mount.Path, true, null);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or DllNotFoundException or TypeInitializationException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or DllNotFoundException or
+                TypeInitializationException or EntryPointNotFoundException or BadImageFormatException)
             {
                 reports[area.Id] = new(area.Id, area.Name, null, false, error.GetBaseException().Message);
                 retryAt = Environment.TickCount64 + 30_000;

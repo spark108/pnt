@@ -2,13 +2,13 @@ $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../deploy/pnt.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Installer syntax errors.'}
-$handoff=$ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if($Action -eq ''update'' -and -not $SourcesReady)')},$true) | Select-Object -First 1
+$handoff=$ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if($Action -eq ''update'' -and -not $SourcesReady -and -not $kit)')},$true) | Select-Object -First 1
 if(-not $handoff){throw 'Update handoff not found.'}
 foreach($mode in @('success','pull-failed','child-failed')){
     $workspace=Join-Path ([IO.Path]::GetTempPath()) ('pnt-handoff-'+[guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path (Join-Path $workspace 'source/deploy') -Force | Out-Null
     $fresh=@'
-param($Action,[switch]$Worker,$Operation,$EventId,[switch]$SourcesReady,[IO.FileStream]$UpdateLock)
+param($Action,[switch]$Worker,$Operation,$EventId,[switch]$SourcesReady,[IO.FileStream]$UpdateLock,[switch]$LocalOnly)
 $root=$env:PNT_HANDOFF_TEST_ROOT
 if(-not $SourcesReady -or -not $Worker -or $Action -ne 'update' -or $EventId -ne ('a'*32) -or $Operation -ne ('b'*32)){throw 'Handoff arguments lost.'}
 if(-not $UpdateLock -or -not $UpdateLock.CanWrite){throw 'Update lock was not transferred.'}
@@ -28,6 +28,7 @@ $ErrorActionPreference='Stop'
 $root=$env:PNT_HANDOFF_TEST_ROOT
 $source=Join-Path $root 'source';$result=Join-Path $root 'result'
 $Action='update';$SourcesReady=$false;$Operation='b'*32;$EventId='a'*32;$repository='test-repository'
+$exe='Test-Pnt';$kit=$null
 $lock=[IO.File]::Open((Join-Path $root 'maintenance.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 $success=$false
 function git {
@@ -41,6 +42,7 @@ function git {
 function Native($File,$Arguments){& $File @Arguments;if($LASTEXITCODE -ne 0){throw 'Git failed.'}}
 function Stage($Message){}
 function Begin-Stage($Message,$Percent){}
+function Test-Pnt {$global:LASTEXITCODE=2}
 try{
 '@
     $ending=@'

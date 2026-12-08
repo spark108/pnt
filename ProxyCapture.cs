@@ -452,12 +452,16 @@ static class ProxyDependency
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(45), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
     internal const string TapUrl = "https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip";
     internal const string TapHash = "36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebeca8f62a5";
+    internal const string WinFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
+    internal const string WinFspHash = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
 
     internal static async Task Warm(ComponentCache cache, string target, CancellationToken token)
     {
         if (!target.StartsWith("win-", StringComparison.Ordinal)) return;
         using var archive = await GetArchive(cache, TapUrl, TapHash, token);
         Console.WriteLine("Компонент TAP-Windows6 доступен в кэше.");
+        using var winFsp = await GetInstaller(cache, WinFspUrl, WinFspHash, token);
+        Console.WriteLine("Компонент WinFsp доступен в кэше.");
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -480,10 +484,29 @@ static class ProxyDependency
         }
     }
 
-    internal static async Task<ZipArchive> GetArchive(ComponentCache cache, string url, string hash, CancellationToken token)
+    internal static async Task<ZipArchive> GetArchive(ComponentCache? cache, string url, string hash, CancellationToken token)
     {
-        var path = await cache.GetPinned(hash, 32 * 1024 * 1024, ct => Download(url, ct), token);
-        return ZipFile.OpenRead(path);
+        var input = await GetInstaller(cache, url, hash, token);
+        try { return new ZipArchive(input, ZipArchiveMode.Read); }
+        catch { await input.DisposeAsync(); throw; }
+    }
+
+    internal static async Task<Stream> GetInstaller(ComponentCache? cache, string url, string hash, CancellationToken token)
+    {
+        if (cache is not null)
+        {
+            var path = await cache.GetPinned(hash, 32 * 1024 * 1024, ct => Download(url, ct), token);
+            return File.OpenRead(path);
+        }
+        var input = await Download(url, token);
+        try
+        {
+            if (Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(input, token)) != hash)
+                throw new IOException("Контрольная сумма системного компонента PNT не совпадает.");
+            input.Position = 0;
+            return input;
+        }
+        catch { await input.DisposeAsync(); throw; }
     }
 
     static async Task<Stream> Download(string url, CancellationToken token)
