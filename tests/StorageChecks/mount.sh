@@ -35,7 +35,16 @@ until mountpoint -q /opt/pnt/storage/projects; do
     sleep 1
 done
 cmp "$fixture/input.txt" '/opt/pnt/storage/projects/reports/Отчёт.txt'
-if touch /opt/pnt/storage/general/forbidden 2>/dev/null; then exit 1; fi
+runuser -u nobody -- sh -e -c '
+    mkdir /opt/pnt/storage/general/check
+    printf original > /opt/pnt/storage/general/check/input
+    printf " update" >> /opt/pnt/storage/general/check/input
+    mv /opt/pnt/storage/general/check/input /opt/pnt/storage/general/check/output
+    test "$(cat /opt/pnt/storage/general/check/output)" = "original update"
+    df -P /opt/pnt/storage/general
+    test -r /opt/pnt/storage/system/.pnt/local/node.json
+    if (printf forbidden > /opt/pnt/storage/system/forbidden) 2>/dev/null; then exit 1; fi
+'
 stop
 service=
 start
@@ -46,4 +55,9 @@ until mountpoint -q /opt/pnt/storage/projects; do
     sleep 1
 done
 cmp "$fixture/input.txt" '/opt/pnt/storage/projects/reports/Отчёт.txt'
-echo 'PASS: independent FUSE3 mounts, versioned file read, read-only access and remount after service restart.'
+runuser -u nobody -- sh -e -c '
+    test "$(cat /opt/pnt/storage/general/check/output)" = "original update"
+    rm /opt/pnt/storage/general/check/output
+    rmdir /opt/pnt/storage/general/check
+'
+echo 'PASS: FUSE mounts, unprivileged writes, system protection, capacity, and remount after restart.'

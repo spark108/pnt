@@ -73,7 +73,14 @@ if len(sys.argv) > 4 and sys.argv[4] == "storage":
     ftp.cwd("/PNT Storage")
     assert dict(ftp.mlsd())["general"]["create"] != "19700101000000"
     assert set(ftp.nlst()) == {"system", "general"}
-    ftp.cwd("general")
+    ftp.cwd("system/.pnt")
+    assert "cluster.json" in ftp.nlst() and "local" not in ftp.nlst()
+    try:
+        ftp.cwd("local")
+        raise AssertionError("FTPS exposed owner-only system files")
+    except ftplib.error_perm:
+        pass
+    ftp.cwd("/PNT Storage/general")
     ftp.mkd("Общие отчёты")
     created = dict(ftp.mlsd())["Общие отчёты"]["create"]
     assert created.isdigit() and len(created) == 14 and created != "19700101000000"

@@ -12,11 +12,13 @@ internal sealed partial class StorageNetwork
         try
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
-            while (await timer.WaitForNextTickAsync(token))
+            do
             {
                 if (!core.IsConfigured) continue;
                 try
                 {
+                    var nodes = core.UseFiles(files => files.SyncTargets().Select(peer => peer.Node).Distinct().ToArray(), token);
+                    core.RefreshPool(await Discover(nodes, token));
                     await Sync(core, null, token);
                     using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
                     budget.CancelAfter(TimeSpan.FromSeconds(24));
@@ -26,6 +28,7 @@ internal sealed partial class StorageNetwork
                 catch (Exception error) when (error is not OperationCanceledException)
                 { Console.Error.WriteLine("pnt: Storage: " + error.Message); }
             }
+            while (await timer.WaitForNextTickAsync(token));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }

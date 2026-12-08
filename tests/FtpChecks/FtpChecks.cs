@@ -98,7 +98,26 @@ static class FtpChecks
                 Assert(recovered.ToArray().SequenceEqual(remotePayload),"Write through a zero-capacity coordinator was not readable before synchronization");
             }
 
+            var changed=await otherStorage.UseFilesAsync(files=>files.Write("general","/remote-only.bin",new MemoryStream([42]),
+                remoteRead.Version.Id,stop.Token,caller),stop.Token);
+            var rollback=await otherStorage.UseFilesAsync(files=>files.RestoreDistributed("general",remoteRead.Version.Id,
+                "/remote-only.bin",caller,stop.Token),stop.Token);
+            Assert(rollback.Size==remotePayload.Length && rollback.Parents.SequenceEqual(new[]{changed.Id}),
+                "Rollback did not publish a new version using remote blocks");
+
             await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
+            var hotBytes=new byte[]{78,9,33,44};
+            var hot=await storage.UseFilesAsync(files=>files.Write("general","/hot.bin",new MemoryStream(hotBytes),null,stop.Token),stop.Token);
+            await caller.Sync(otherStorage,ids[2],stop.Token);
+            var hotRead=otherStorage.UseFiles(files=>files.Open("general","/hot.bin"),stop.Token);
+            for(var attempt=0;attempt<2;attempt++)
+                await foreach(var part in otherStorage.UseFiles(files=>files.ReadDistributed(hotRead,0,null,caller,stop.Token),stop.Token))
+                    Assert(part.Span.SequenceEqual(hotBytes),"Repeated read changed the file contents");
+            var hotHash=Convert.ToHexStringLower(SHA256.HashData(hotBytes));
+            Assert(await reverse.HasBlock(ids[0],area,hot.Id,hotHash,stop.Token) &&
+                !await reverse.HasBlock(ids[0],area,hot.Id,hotHash,stop.Token,stable:true),
+                "Repeated reads failed to cache a disposable local copy");
+            Console.WriteLine("PASS: remote revision rollback and local on-demand replica placement.");
             gateway.Storage=new FtpStorage(otherStorage,caller);
             var repaired=await otherStorage.UseFilesAsync(files=>files.Replicate(caller,"general","/relay.bin",true,stop.Token),stop.Token);
             Assert(repaired is [{ Saved:1,Insufficient:0 }],"Storage failed to restore an independent replica");

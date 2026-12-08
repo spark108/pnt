@@ -6,6 +6,7 @@ internal record StorageMountStatus(Guid Area, string Name, string? Path, bool Mo
 
 internal sealed class StorageMounts(StorageControl core, StorageNetwork network, string root, string directory)
 {
+    static readonly ConcurrentDictionary<string, byte> windowsPaths = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<Guid, StorageMountStatus> reports = new();
     readonly Dictionary<Guid, StorageFuseMount> linux = new();
 #if PNT_WINFSP
@@ -13,6 +14,16 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
 #endif
     StorageFuseLibrary? fuse;
     long retryAt;
+
+    internal static bool IsMountedPath(string path) => OperatingSystem.IsWindows()
+        ? Path.GetPathRoot(path) is { } drive && windowsPaths.ContainsKey(drive)
+        : IsWithin(path, StorageControl.LinuxMountRoot);
+
+    internal static bool IsWithin(string path, string root)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(path, root, comparison) || path.StartsWith(root + Path.DirectorySeparatorChar, comparison);
+    }
 
     internal StorageMountStatus[] Status(StorageArea[] areas) => areas.Select(area => reports.GetValueOrDefault(area.Id) ??
         new StorageMountStatus(area.Id, area.Name, OperatingSystem.IsLinux() ? Path.Combine(root, area.Name) : null, false,
@@ -46,7 +57,7 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
         {
             foreach (var mount in linux.Values) mount.Dispose();
 #if PNT_WINFSP
-            if (OperatingSystem.IsWindows()) foreach (var mount in windows.Values) mount.Dispose();
+            if (OperatingSystem.IsWindows()) foreach (var id in windows.Keys.ToArray()) UnmountWindows(id);
 #endif
             fuse?.Dispose();
             linux.Clear();
@@ -56,15 +67,19 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
 
 #if PNT_WINFSP
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    void UnmountWindows(Guid id)
+    {
+        windows[id].Dispose();
+        windows.Remove(id);
+        if (reports.TryRemove(id, out var report) && report.Path is { } path) windowsPaths.TryRemove(path + '\\', out _);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     void RefreshWindows(CancellationToken token)
     {
         var areas = core.UseFiles(files => files.Areas(), token);
         foreach (var id in windows.Keys.Where(id => !areas.Any(area => area.Id == id)).ToArray())
-        {
-            windows[id].Dispose();
-            windows.Remove(id);
-            reports.TryRemove(id, out _);
-        }
+            UnmountWindows(id);
         foreach (var area in areas.OrderByDescending(area => area.Id == StorageMetadata.SystemArea))
         {
             if (windows.ContainsKey(area.Id)) continue;
@@ -74,6 +89,7 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
                 if (!WindowsRuntime.WinFspReady()) throw new IOException("Драйвер WinFsp отсутствует или требует обновления.");
                 var mount = new StorageWinFspMount(core, network, area);
                 windows.Add(area.Id, mount);
+                windowsPaths.TryAdd(mount.Path + '\\', 0);
                 reports[area.Id] = new(area.Id, area.Name, mount.Path, true, null);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or DllNotFoundException or
@@ -86,6 +102,7 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
     }
 #endif
 
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     void RefreshLinux(CancellationToken token)
     {
         var areas = core.UseFiles(files => files.Areas(), token);
@@ -101,7 +118,9 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
             fuse ??= new StorageFuseLibrary(directory);
             StorageDisk.CheckPath(Path.GetDirectoryName(root)!);
             Directory.CreateDirectory(root);
-            StorageDisk.ProtectDirectory(root);
+            StorageDisk.CheckPath(root);
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {

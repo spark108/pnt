@@ -70,6 +70,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         using var term = OperatingSystem.IsLinux() ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, x => { x.Cancel = true; stop.Cancel(); }) : null;
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
         proxy.GroupChanged = WakeGroupSync;
+        Storage?.Attach(storageNetwork);
         Storage?.Start(stop.Token);
         var maintenanceWork = Task.Run(Maintain);
         var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;

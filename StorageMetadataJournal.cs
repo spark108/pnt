@@ -16,6 +16,8 @@ internal sealed partial class StorageMetadata
         CREATE TABLE IF NOT EXISTS vfs_peer_sync(
           node TEXT NOT NULL, area TEXT NOT NULL REFERENCES vfs_areas(id) ON DELETE CASCADE,
           PRIMARY KEY(node,area)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS vfs_general_access(
+          node TEXT PRIMARY KEY, read_allowed INTEGER NOT NULL, sync_allowed INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS vfs_entry_intents(
           id TEXT PRIMARY KEY REFERENCES vfs_entries(id), parent TEXT NOT NULL, name TEXT NOT NULL,
           clock INTEGER NOT NULL, author TEXT NOT NULL, deleted INTEGER NOT NULL);
@@ -30,14 +32,26 @@ internal sealed partial class StorageMetadata
           area TEXT PRIMARY KEY, version TEXT NOT NULL, offset INTEGER NOT NULL) WITHOUT ROWID;
         """);
 
+    string[] DefaultGeneralPeers(bool sync)
+    {
+        if (members is null) return [];
+        var blocked = Read("""
+            SELECT node FROM vfs_general_access WHERE CASE WHEN $sync THEN sync_allowed ELSE read_allowed END=0
+            UNION SELECT p.node FROM vfs_peer_read p WHERE p.area=$general AND $sync AND NOT EXISTS
+              (SELECT 1 FROM vfs_peer_sync s WHERE s.area=p.area AND s.node=p.node)
+            """, row => row.GetString(0), ("$sync", sync), ("$general", Id(General))).ToHashSet(StringComparer.Ordinal);
+        return members().Where(node => !blocked.Contains(node)).Distinct().ToArray();
+    }
+
     internal StorageSyncTarget[] SyncTargets() => Read("SELECT node,area FROM vfs_peer_sync ORDER BY node,area",
-        row => new StorageSyncTarget(row.GetString(0), Id(row, 1))).ToArray();
+        row => new StorageSyncTarget(row.GetString(0), Id(row, 1)))
+        .Union(DefaultGeneralPeers(sync: true).Select(node => new StorageSyncTarget(node, General))).ToArray();
 
     internal bool SyncAllowed(string peer, Guid area)
     {
         using var command = Query("SELECT 1 FROM vfs_peer_sync WHERE area=$area AND node=$peer",
             ("$area", Id(area)), ("$peer", peer));
-        return command.ExecuteScalar() is not null;
+        return command.ExecuteScalar() is not null || area == General && DefaultGeneralPeers(sync: true).Contains(peer);
     }
 
     internal StorageJournalCursor[] Streams(Guid area) => Read("""

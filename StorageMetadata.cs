@@ -13,7 +13,7 @@ internal record StorageExtent(long Offset, int Length, string Hash);
 internal record StorageDraft(Guid Id, Guid Area, Guid Parent, Guid? File, string Name, Guid? Base);
 
 // All transactions run on the owner's connection, shared with the local block index.
-internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransaction? transaction = null)
+internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransaction? transaction = null, Func<string[]>? members = null)
 {
     internal static readonly Guid General = Guid.Parse("3505e65d-8f95-4bc7-89df-83f5c63b4911");
     internal static readonly Guid SystemArea = Guid.Parse("f862fe65-caef-4aca-84c9-dd5f1bb95753");
@@ -182,28 +182,40 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
     internal StorageVersion Version(Guid id) => Read(VersionsSql + " WHERE id=$id", VersionRow, ("$id", Id(id))).SingleOrDefault() ??
         throw new FileNotFoundException("Версия файла PNT Storage не найдена.");
 
-    internal void AllowPeer(string peer, Guid area, bool allowed, bool sync) => Execute(allowed
+    internal void AllowPeer(string peer, Guid area, bool allowed, bool sync)
+    {
+        if (area == General)
+            Execute("""
+                INSERT INTO vfs_general_access(node,read_allowed,sync_allowed) VALUES($node,$read,$sync)
+                ON CONFLICT(node) DO UPDATE SET read_allowed=excluded.read_allowed,sync_allowed=excluded.sync_allowed
+                """, ("$node", peer), ("$read", allowed), ("$sync", allowed && sync));
+        Execute(allowed
         ? """
           INSERT OR IGNORE INTO vfs_peer_read(node,area) VALUES($node,$area);
           INSERT INTO vfs_peer_sync(node,area) SELECT $node,$area WHERE $sync ON CONFLICT DO NOTHING;
+          DELETE FROM vfs_peer_sync WHERE node=$node AND area=$area AND NOT $sync;
           """
         : "DELETE FROM vfs_peer_sync WHERE node=$node AND area=$area; DELETE FROM vfs_peer_read WHERE node=$node AND area=$area",
-        ("$node", peer), ("$area", Id(area)), ("$sync", sync));
+            ("$node", peer), ("$area", Id(area)), ("$sync", sync));
+    }
 
     internal string[] Peers(string? area)
     {
         if (area is null)
-            return Read("SELECT DISTINCT node FROM vfs_peer_read ORDER BY node", row => row.GetString(0)).ToArray();
+            return Read("SELECT DISTINCT node FROM vfs_peer_read ORDER BY node", row => row.GetString(0))
+                .Union(DefaultGeneralPeers(sync: false)).Order(StringComparer.Ordinal).ToArray();
         return Peers(Area(area).Id);
     }
 
     internal string[] Peers(Guid area) => Read("SELECT node FROM vfs_peer_read WHERE area=$area ORDER BY node",
-        row => row.GetString(0), ("$area", Id(area))).ToArray();
+        row => row.GetString(0), ("$area", Id(area))).Union(area == General ? DefaultGeneralPeers(sync: false) : [])
+        .Order(StringComparer.Ordinal).ToArray();
 
     internal StorageArea[] AreasFor(string peer) => Read("""
         SELECT a.id,a.name,a.policy,a.fixed FROM vfs_areas a
         JOIN vfs_peer_read p ON p.area=a.id WHERE p.node=$node ORDER BY a.name_key
-        """, AreaRow, ("$node", peer)).ToArray();
+        """, AreaRow, ("$node", peer)).Concat(DefaultGeneralPeers(sync: false).Contains(peer) ? [Area("general")] : [])
+        .DistinctBy(area => area.Id).OrderBy(area => area.Name, StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal int ReferencedLength(Guid area, Guid version, string hash)
     {

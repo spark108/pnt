@@ -8,6 +8,7 @@ namespace Pnt;
 
 internal sealed partial class StorageControl : IDisposable
 {
+    internal const string LinuxMountRoot = "/opt/pnt/storage";
     internal const string Request = "storage-local";
     const string Result = "storage-local-result";
     const string Ready = "storage-local-ready";
@@ -18,6 +19,7 @@ internal sealed partial class StorageControl : IDisposable
     readonly string mountRoot;
     readonly string? defaultVolume;
     readonly bool automaticMount;
+    readonly StorageOwnerFiles ownerFiles;
     readonly object gate = new();
     readonly byte[]? authority;
     readonly string? initializationError;
@@ -31,13 +33,14 @@ internal sealed partial class StorageControl : IDisposable
         string? installationDirectory = null)
     {
         directory = Path.Combine(data, "storage");
+        ownerFiles = new StorageOwnerFiles(Path.Combine(directory, "owner"));
         this.node = node;
         this.identity = identity;
         this.automaticMount = automaticMount;
         defaultVolume = installationDirectory is null ? null : Path.GetFullPath(Path.Combine(installationDirectory, "blocks"));
         mountRoot = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT", "mount", "storage")
-            : "/opt/pnt/storage";
+            : LinuxMountRoot;
         try
         {
             StorageDisk.CheckPath(data);
@@ -53,9 +56,19 @@ internal sealed partial class StorageControl : IDisposable
             initializationError = e.Message;
             Console.Error.WriteLine("pnt: Storage: " + initializationError);
         }
+        if (authority is not null)
+        {
+            try { ownerFiles.Write("node.json", JsonSerializer.SerializeToUtf8Bytes(new { Owner = node, Platform = App.Platform }, App.Json)); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { Console.Error.WriteLine("pnt: Storage owner files: " + error.Message); }
+        }
     }
 
     StorageMounts? mounts;
+    volatile StoragePeerStatus[] poolPeers = [];
+    StorageNetwork? clusterNetwork;
+
+    internal void Attach(StorageNetwork network) => clusterNetwork = network;
 
     internal void Start(CancellationToken token)
     {
@@ -108,7 +121,8 @@ internal sealed partial class StorageControl : IDisposable
             if (stopped || authority is null) throw new IOException(initializationError ?? "Служба PNT Storage недоступна.");
             var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
-            var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity);
+            var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
+                () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"));
             active++;
             return (localBlocks, localFiles);
         }
@@ -133,25 +147,35 @@ internal sealed partial class StorageControl : IDisposable
         finally { Leave(); }
     }
 
-    internal async Task<int> ReadMounted(StorageRead read, long offset, int size, IntPtr output, StorageNetwork network,
-        CancellationToken token) => await UseFilesAsync(async files =>
-    {
-        var count = 0;
-        await foreach (var bytes in files.ReadDistributed(read, offset, size, network, token))
-        {
-            var part = bytes.ToArray();
-            System.Runtime.InteropServices.Marshal.Copy(part, 0, IntPtr.Add(output, count), part.Length);
-            count += part.Length;
-        }
-        return count;
-    }, token);
-
     internal StorageStatus VolumeStatus(CancellationToken token)
     {
         var core = Enter(token);
         try { return core.Blocks.Status(); }
         finally { Leave(); }
     }
+
+    internal StoragePoolSpace LocalPoolSpace(CancellationToken token)
+    {
+        var core = Enter(token);
+        try { return core.Blocks.PoolSpace(); }
+        finally { Leave(); }
+    }
+
+    internal void RefreshPool(StoragePeerStatus[] peers) => poolPeers = peers;
+
+    internal (long Total, long Free) MountedSpace(string area, CancellationToken token)
+    {
+        var local = LocalPoolSpace(token);
+        var (id, used) = UseFiles(files => (files.Area(area).Id, files.UniqueBytes()), token);
+        var poolArea = id == StorageMetadata.SystemArea ? StorageMetadata.General : id;
+        var contributions = poolPeers.Where(peer => peer.Storage?.WritableAreas?.Contains(poolArea) == true)
+            .Select(peer => peer.Storage!.Space).OfType<StoragePoolSpace>().Prepend(local).ToArray();
+        var total = StorageBlockStore.SumCapped(contributions.Select(space => space.Capacity));
+        return (total, Math.Max(0, total - used));
+    }
+
+    internal FileStream CreateMountStaging() => new(Path.Combine(directory, "mount-" + Guid.NewGuid().ToString("N") + ".part"),
+        FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose | FileOptions.RandomAccess);
 
     internal bool IsConfigured
     {
@@ -237,6 +261,8 @@ internal sealed partial class StorageControl : IDisposable
             }
             else if (args is ["volume", "mode", var offlineVolume, "offline"])
                 value = await localFiles.DetachVolume(Id(offlineVolume), network, token);
+            else if (network is not null && args is ["versions", "restore", var restoreVersion, var restorePath, .. var restoreOptions])
+                value = await localFiles.RestoreDistributed(Area(restoreOptions), Id(restoreVersion), restorePath, network, token);
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
         }
@@ -262,6 +288,14 @@ internal sealed partial class StorageControl : IDisposable
     static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
         if (args is ["status"] or ["volume", "list"]) return store.Status();
+        if (args is ["reserve"]) return store.PoolSpace();
+        if (args is ["reserve", var percent])
+        {
+            if (!int.TryParse(percent, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+                throw new ArgumentException("Укажите процент от 0 до 100.");
+            store.PoolReserve(value);
+            return store.PoolSpace();
+        }
         if (args is ["volume", "status", var which])
             return store.Status().Volumes.SingleOrDefault(item => item.Id == Id(which)) ??
                 throw new ArgumentException("Область Storage не найдена.");

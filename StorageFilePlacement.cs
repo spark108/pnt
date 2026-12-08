@@ -9,6 +9,41 @@ internal record StorageReplicaRun(string Area, int Checked, int Saved, int Unava
 internal sealed partial class StorageFileSystem
 {
     readonly SemaphoreSlim replication = new(1);
+    readonly Dictionary<StorageBlockId, long> reads = new();
+    const long HotReadWindow = 5 * 60 * 1000;
+
+    bool RecordRead(StorageBlockId block)
+    {
+        var now = Environment.TickCount64;
+        lock (reads)
+        {
+            if (reads.TryGetValue(block, out var previous))
+            {
+                reads[block] = now;
+                return now - previous < HotReadWindow;
+            }
+            if (reads.Count >= 8192) reads.Remove(reads.Take(64).MinBy(entry => entry.Value).Key);
+            reads.Add(block, now);
+            return false;
+        }
+    }
+
+    StorageCachedReplica[] CandidatesForReclaim()
+    {
+        var candidates = blocks.CachedReplicas();
+        lock (reads) return candidates.OrderBy(replica => reads.GetValueOrDefault(replica.Block.Block)).ToArray();
+    }
+
+    async Task CacheHotRead(StorageNetwork network, StorageRead read, StorageBlockId block, string source, byte[] bytes, CancellationToken token)
+    {
+        try
+        {
+            if (!ReadMetadata(meta => meta.MayCache(block)) ||
+                !await network.HasBlock(source, block.Domain, read.Version.Id, block.Hash, token, stable: true)) return;
+            blocks.Put(block.Domain, bytes, token, cache: (source, read.Version.Id));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) { }
+    }
 
     internal Task<StorageVolume> DetachVolume(Guid volume, StorageNetwork? network, CancellationToken token) =>
         blocks.Detach(volume, token, network is null ? null :
@@ -75,7 +110,13 @@ internal sealed partial class StorageFileSystem
                             try
                             {
                                 var bytes = await network.FindBlock(sources, area.Id, item.Version, item.Extent, token, placed);
-                                blocks.Put(area.Id, bytes, token);
+                                string? stable = null;
+                                if (!repair && ReadMetadata(meta => meta.MayCache(block)))
+                                    foreach (var source in holders)
+                                        if (await network.HasBlock(source, area.Id, item.Version, block.Hash, token, stable: true))
+                                        { stable = source; break; }
+                                if (stable is not null) blocks.Put(area.Id, bytes, token, cache: (stable, item.Version));
+                                else await PutWithReclaim(block.Domain, bytes, network, token);
                                 saved++;
                                 if (durable == 0) unavailable--;
                                 durable++;
@@ -101,10 +142,10 @@ internal sealed partial class StorageFileSystem
         return true;
     });
 
-    internal StorageReceipt AcceptPlacement(string peer, Guid area, byte[] bytes, CancellationToken token)
+    internal async Task<StorageReceipt> AcceptPlacement(string peer, Guid area, byte[] bytes, CancellationToken token, StorageNetwork network)
     {
         CanAcceptPlacement(peer, area);
-        var receipt = blocks.Put(area, bytes, token, stableOnly: true);
+        var receipt = await PutWithReclaim(area, bytes, network, token, stableOnly: true);
         Change(meta =>
         {
             RequireSync(meta, peer, area);
@@ -112,6 +153,37 @@ internal sealed partial class StorageFileSystem
             return true;
         });
         return receipt;
+    }
+
+    internal bool HasStableBlock(string peer, Guid area, Guid version, string hash, CancellationToken token)
+    {
+        AuthorizeBlock(peer, area, version, hash);
+        return blocks.HasStable(new(area, hash), token);
+    }
+
+    async Task<StorageReceipt> PutWithReclaim(Guid area, byte[] bytes, StorageNetwork? network, CancellationToken token,
+        bool stableOnly = false)
+    {
+        try { return blocks.Put(area, bytes, token, stableOnly); }
+        catch (StorageCapacityException) when (network is not null)
+        {
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            budget.CancelAfter(TimeSpan.FromSeconds(5));
+            try
+            {
+                foreach (var replica in CandidatesForReclaim())
+                {
+                    var block = replica.Block.Block;
+                    if (!ReadMetadata(meta => meta.MayCache(block)) ||
+                        !await network.HasBlock(replica.Source, block.Domain, replica.Version, block.Hash, budget.Token, stable: true)) continue;
+                    if (!blocks.Evict(replica, index => new StorageMetadata(index).MayCache(block), budget.Token)) continue;
+                    try { return blocks.Put(area, bytes, token, stableOnly); }
+                    catch (StorageCapacityException) { }
+                }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+            throw;
+        }
     }
 
     internal Task<byte[]> OpenPlacedBlockDistributed(string peer, Guid area, string hash, StorageNetwork network, int hops,
@@ -151,7 +223,7 @@ internal sealed partial class StorageFileSystem
     {
         var stored = 0;
         Exception? error = null;
-        try { blocks.Put(draft.Area, bytes, token); stored++; }
+        try { await PutWithReclaim(draft.Area, bytes, network, token); stored++; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { error = e; }
         if (stored >= minimum) return;
         if (network is not null)
@@ -168,6 +240,7 @@ internal sealed partial class StorageFileSystem
                 if (++stored >= minimum) return;
             }
         }
+        if (error is StorageCapacityException) throw error;
         throw new IOException(error?.Message ?? "Недостаточно доступных независимых копий блока Storage.", error);
     }
 

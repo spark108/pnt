@@ -7,6 +7,28 @@ internal record StorageGcArea(Guid Area, string? Name, long PhysicalBlocks, long
 
 internal sealed partial class StorageMetadata
 {
+    internal long UniqueBytes()
+    {
+        using var query = Query("""
+            SELECT coalesce(sum(length),0) FROM (
+              SELECT max(p.length) AS length FROM vfs_parts p
+              JOIN vfs_versions v ON v.id=p.version JOIN vfs_entries e ON e.id=v.entry
+              GROUP BY e.area,p.hash
+            )
+            """);
+        return (long)query.ExecuteScalar()!;
+    }
+
+    internal bool MayCache(StorageBlockId block)
+    {
+        if (block.Domain == SystemArea) return false;
+        var area = Areas().Single(value => value.Id == block.Domain);
+        var files = Read("""
+            SELECT DISTINCT e.id FROM vfs_parts p JOIN vfs_versions v ON v.id=p.version
+            JOIN vfs_entries e ON e.id=v.entry WHERE e.area=$area AND p.hash=$hash
+            """, row => Id(row, 0), ("$area", Id(block.Domain)), ("$hash", block.Hash));
+        return files.Count != 0 && files.All(file => Policy(area, file).Minimum == 1);
+    }
     internal StorageGcArea[] GcPlan(Guid? area)
     {
         return Read("""

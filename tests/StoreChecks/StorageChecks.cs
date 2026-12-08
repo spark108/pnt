@@ -81,6 +81,14 @@ static class StorageChecks
     internal static async Task Run(string directory)
     {
         await CheckChunking();
+        var ownerDirectory = Path.Combine(directory, "owner-fixture");
+        var owner = new StorageOwnerFiles(ownerDirectory);
+        var ownerData = "owner-local"u8.ToArray();
+        owner.Write("first.json", ownerData);
+        owner.Write("second.json", ownerData);
+        Require(Directory.GetFiles(Path.Combine(ownerDirectory, "blocks")).Length == 1 &&
+            owner.Read("first.json")!.SequenceEqual(ownerData) && owner.Read("second.json")!.SequenceEqual(ownerData),
+            "Owner files did not deduplicate their local block without losing independent manifests.");
         var root = Path.Combine(directory, "blocks-fixture");
         Directory.CreateDirectory(root);
         var metadata = Path.Combine(root, "metadata");
@@ -108,6 +116,22 @@ static class StorageChecks
             var status = store.Status();
             Require(status.Volumes.Length == 2 && status.Volumes.All(v => v.Disk == status.Volumes[0].Disk) &&
                 status.Capacity == device.Space().Total, "Physical capacity was counted twice.");
+            var pool = store.PoolSpace();
+            Require(pool.ReservePercent == 10 && pool.Capacity == 36_000_000 && pool.Reserve == 4_000_000,
+                "The reserve was calculated separately for directories on the same disk.");
+            Require(StorageBlockStore.PercentOf(50_000_000, 10) + StorageBlockStore.PercentOf(27_000_000, 10) == 7_700_000,
+                "The two-node example did not reserve 7.7 out of 77.");
+            var replica = store.Put(domain, "cache"u8, cache: ("0000000000000001", Guid.NewGuid()));
+            Require(!store.HasStable(replica.Block, default) && store.CachedReplicas().Length == 1,
+                "A disposable copy was advertised as permanent.");
+            var reclaimable = store.CachedReplicas().Single();
+            Require(!store.Evict(reclaimable, _ => false, default) && store.Read(replica.Block).Length == 5,
+                "A copy was removed without a positive safety check.");
+            Require(store.Evict(reclaimable, _ => true, default), "A verified disposable copy did not release space.");
+            Reject(() => store.Read(replica.Block));
+            replica = store.Put(domain, "cache"u8, cache: ("0000000000000001", Guid.NewGuid()));
+            Require(store.Put(domain, "cache"u8).Reused && store.HasStable(replica.Block, default) && store.CachedReplicas().Length == 0,
+                "A deduplicated primary write did not protect its physical copy from eviction.");
             using (var stream = new ShortReads(new byte[StorageChunker.Maximum + 1]))
             {
                 using var reconstructed = new MemoryStream();
@@ -148,6 +172,7 @@ static class StorageChecks
             var unit = device.Space().AllocationUnit;
             var allowed = (65_536L + StorageBlockFile.HeaderSize + unit - 1) / unit * unit;
             var before = store.Status().Volumes.Single(v => v.Id == b.Id).Used;
+            store.PoolReserve(0);
             store.Configure(b.Id, limit: before + 2 * allowed);
             var outcomes = await Task.WhenAll(Enumerable.Range(1, 8).Select(value => Task.Run(() =>
             {
@@ -157,6 +182,7 @@ static class StorageChecks
                 catch (IOException) { return false; }
             })));
             Require(outcomes.Count(success => success) == 2, "Concurrent reservations exceeded the quota.");
+            store.PoolReserve(10);
             store.Configure(b.Id, limit: 20_000_000, mode: StorageVolumeMode.ReadOnly);
             Require(store.Read(redirected.Block).SequenceEqual(new byte[] { 2, 4, 9 }), "Read-only area rejected existing data.");
             Reject(() => store.Put(domain, [42]));
@@ -239,6 +265,7 @@ static class StorageChecks
                 Require(volume.Path == path && volume.Mode == StorageVolumeMode.ReadWrite && volume.Writable > 0,
                     "The default volume is not writable.");
                 id = volume.Id;
+                await CheckMountedWrites(service, new StorageNetwork(db, identity), timeout.Token);
                 read = await service.UseFilesAsync(async files =>
                 {
                     await files.Write("general", "/boot.bin", new MemoryStream([17, 9, 34]), null, timeout.Token);
@@ -297,6 +324,46 @@ static class StorageChecks
                 "Restart recreated a removed default volume.");
         }
         Console.WriteLine("PASS: default Storage volume startup, write, detachment, restart, reattachment and permanent removal.");
+    }
+
+    static async Task CheckMountedWrites(StorageControl core, StorageNetwork network, CancellationToken token)
+    {
+        var initial = await core.UseFilesAsync(async files =>
+        {
+            await files.Write("general", "/editing", new MemoryStream("abcdef"u8.ToArray()), null, token);
+            return files.Open("general", "/editing");
+        }, token);
+        using var edit = new StorageMountedFile(core, network, "general", initial, token);
+        using var old = new StorageMountedFile(core, network, "general", initial, token);
+        var pointer = System.Runtime.InteropServices.Marshal.AllocHGlobal(8);
+        try
+        {
+            System.Runtime.InteropServices.Marshal.Copy("XYZ"u8.ToArray(), 0, pointer, 3);
+            edit.Write(pointer, 1, 3);
+            edit.Resize(5);
+            edit.Write(pointer, 7, 1);
+            Require(edit.Read(pointer, 0, 8) == 8, "The edit handle returned a short read.");
+            var actual = new byte[8];
+            System.Runtime.InteropServices.Marshal.Copy(pointer, actual, 0, 8);
+            Require(actual.SequenceEqual("aXYZe\0\0X"u8.ToArray()), "A write, truncate or sparse read changed bytes outside its range.");
+            core.UseFiles(files => files.Move("general", "/editing", "/renamed"), token);
+            edit.Flush();
+            old.Resize(1);
+            RequireFailure(() => old.Flush());
+            var published = core.UseFiles(files => files.Open("general", "/renamed"), token);
+            Require(published.Version.File == initial.Version.File && published.Version.Size == 8, "Flushing after a rename lost the file identity.");
+            var owner = core.UseFiles(files => files.Open("system", "/.pnt/local/node.json"), token);
+            Require(owner.Content is { Length: > 0 }, "The owner-local record is missing.");
+            Reject(() => core.UseFiles(files => files.Open("system", "/.pnt/local/node.json", includeLocal: false), token));
+        }
+        finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(pointer); }
+
+        static void RequireFailure(Action action)
+        {
+            try { action(); }
+            catch (StorageWriteConflictException) { return; }
+            throw new Exception("A stale writable handle replaced a concurrently published version.");
+        }
     }
 
     static async Task CheckFileSystem(StorageBlockStore blocks)

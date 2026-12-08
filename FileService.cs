@@ -23,15 +23,33 @@ static class FileService
         {
             var target=Path.GetFullPath(Path.Combine(root,path.TrimStart('/')));var basePath=Path.GetFullPath(root)+Path.DirectorySeparatorChar;
             if(target!=Path.GetFullPath(root)&&!target.StartsWith(basePath,OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))throw new IOException("Путь вне файлового корня.");
-            return target;
+            return AvailableNativePath(target);
         }
-        if(!OperatingSystem.IsWindows())return Path.GetFullPath(path);
+        if(!OperatingSystem.IsWindows())return AvailableNativePath(Path.GetFullPath(path));
         var parts=path.Split('/',StringSplitOptions.RemoveEmptyEntries);
         if(parts.Length==0)return "";
         if(parts[0].Length!=1||!char.IsAsciiLetter(parts[0][0])||parts.Any(p=>p.Contains(':')||p.EndsWith('.')||p.EndsWith(' ')))throw new IOException("Используйте путь /C/каталог/файл.");
         var result=char.ToUpperInvariant(parts[0][0])+":\\"+string.Join('\\',parts.Skip(1));
         if(!DriveInfo.GetDrives().Any(d=>d.Name.Equals(result[..3],StringComparison.OrdinalIgnoreCase)))throw new IOException("Диск не найден.");
-        return Path.GetFullPath(result);
+        return AvailableNativePath(Path.GetFullPath(result));
+    }
+
+    static string AvailableNativePath(string path)
+    {
+        var owner = Path.GetFullPath(Path.Combine(App.Dir, "storage", "owner"));
+        bool Restricted(string value) => StorageMounts.IsMountedPath(value) || StorageMounts.IsWithin(value, owner);
+        var root = Path.GetPathRoot(path)!;
+        var resolved = root;
+        if (Restricted(resolved)) throw new UnauthorizedAccessException("Используйте PNT Storage для доступа к областям.");
+        foreach (var part in path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            resolved = Path.Combine(resolved, part);
+            if (Restricted(resolved)) throw new UnauthorizedAccessException("Используйте PNT Storage для доступа к областям.");
+            if (new FileInfo(resolved).LinkTarget is not null)
+                resolved = new FileInfo(resolved).ResolveLinkTarget(returnFinalTarget: true)!.FullName;
+            if (Restricted(resolved)) throw new UnauthorizedAccessException("Используйте PNT Storage для доступа к областям.");
+        }
+        return path;
     }
     static string Stamp(FileSystemInfo info)=>info.Exists?(info is FileInfo f?f.Length:0)+":"+info.LastWriteTimeUtc.Ticks:"missing";
     static string Version(string path)=>Stamp(Directory.Exists(path)?new DirectoryInfo(path):new FileInfo(path));
@@ -75,7 +93,7 @@ static class FileService
             var since=FtpTime.Format(db.Ftp()?.Version ?? 0);
             if(request.Operation=="stat")return (new(Entry:new("/",true,0,since,"drives",since)),null);
             if(request.Operation!="list")throw new IOException("Корень дисков доступен только для просмотра.");
-            return (new(Entries:DriveInfo.GetDrives().Select(d=>d.IsReady
+            return (new(Entries:DriveInfo.GetDrives().Where(d=>!StorageMounts.IsMountedPath(d.Name)).Select(d=>d.IsReady
                 ? Entry(d.RootDirectory) with { Name=d.Name[..1] }
                 : new FileEntry(d.Name[..1],true,0,since,"drive",since)).ToArray()),null);
         }

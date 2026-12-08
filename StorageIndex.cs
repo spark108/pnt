@@ -8,6 +8,7 @@ internal sealed record StorageVolume(Guid Id, string Path, string Disk, string L
     StorageVolumeMode Mode, long SystemReserve = 0);
 internal readonly record struct StorageBlockId(Guid Domain, string Hash);
 internal sealed record StorageBlockLocation(StorageBlockId Block, Guid Volume, int Length, long Allocated);
+internal sealed record StorageCachedReplica(StorageBlockLocation Block, string Source, Guid Version);
 
 // Calls are serialized by the block store. This connection lives only inside the PNT core.
 internal sealed class StorageIndex : IDisposable
@@ -37,6 +38,11 @@ internal sealed class StorageIndex : IDisposable
                   volume TEXT PRIMARY KEY REFERENCES local_volumes(id) ON DELETE CASCADE, bytes INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS local_default_volume(
                   singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+                CREATE TABLE IF NOT EXISTS local_pool_reserve(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1), percent INTEGER NOT NULL CHECK(percent BETWEEN 0 AND 100));
+                CREATE TABLE IF NOT EXISTS local_replica_cache(
+                  volume TEXT NOT NULL, domain TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL, version TEXT NOT NULL,
+                  PRIMARY KEY(volume,domain,hash), FOREIGN KEY(volume,domain,hash) REFERENCES local_blocks(volume,domain,hash) ON DELETE CASCADE);
                 """);
             schema.ExecuteNonQuery();
         }
@@ -52,6 +58,21 @@ internal sealed class StorageIndex : IDisposable
     }
 
     internal SqliteTransaction Begin() => connection.BeginTransaction();
+
+    internal int PoolReserve(int? percent = null)
+    {
+        if (percent is { } value)
+        {
+            using var save = Command("""
+                INSERT INTO local_pool_reserve(singleton,percent) VALUES(1,$percent)
+                ON CONFLICT(singleton) DO UPDATE SET percent=excluded.percent
+                """, ("$percent", value));
+            save.ExecuteNonQuery();
+            return value;
+        }
+        using var read = Command("SELECT percent FROM local_pool_reserve WHERE singleton=1");
+        return read.ExecuteScalar() is long stored ? (int)stored : 10;
+    }
 
     internal StorageVolume[] Volumes()
     {
@@ -140,6 +161,53 @@ internal sealed class StorageIndex : IDisposable
         return (long)command.ExecuteScalar()!;
     }
 
+    internal long CachedBytes(Guid id)
+    {
+        using var command = Command("""
+            SELECT coalesce(sum(b.allocated),0) FROM local_blocks b
+            JOIN local_replica_cache c USING(volume,domain,hash) WHERE b.volume=$id
+            """, ("$id", id.ToString("N")));
+        return (long)command.ExecuteScalar()!;
+    }
+
+    internal StorageCachedReplica[] CachedReplicas(Guid? volume = null, int limit = 64)
+    {
+        using var command = Command("""
+            SELECT c.domain,c.hash,c.volume,b.length,b.allocated,c.source,c.version FROM local_replica_cache c
+            JOIN local_blocks b USING(volume,domain,hash) WHERE $volume='' OR c.volume=$volume
+            ORDER BY b.allocated DESC,c.hash LIMIT $limit
+            """, ("$volume", volume?.ToString("N") ?? ""), ("$limit", limit));
+        using var rows = command.ExecuteReader();
+        var replicas = new List<StorageCachedReplica>();
+        while (rows.Read()) replicas.Add(new(new(new(Guid.ParseExact(rows.GetString(0), "N"), rows.GetString(1)),
+            Guid.ParseExact(rows.GetString(2), "N"), rows.GetInt32(3), rows.GetInt64(4)), rows.GetString(5), Guid.ParseExact(rows.GetString(6), "N")));
+        return replicas.ToArray();
+    }
+
+    internal bool IsCached(StorageBlockLocation block)
+    {
+        using var command = ReplicaCommand("SELECT 1 FROM local_replica_cache WHERE volume=$volume AND domain=$domain AND hash=$hash", block);
+        return command.ExecuteScalar() is not null;
+    }
+
+    internal void Promote(StorageBlockLocation block)
+    {
+        using var command = ReplicaCommand("DELETE FROM local_replica_cache WHERE volume=$volume AND domain=$domain AND hash=$hash", block);
+        command.ExecuteNonQuery();
+    }
+
+    internal void Cache(StorageCachedReplica replica, SqliteTransaction transaction)
+    {
+        using var command = ReplicaCommand("""
+            INSERT OR IGNORE INTO local_replica_cache(volume,domain,hash,source,version) VALUES($volume,$domain,$hash,$source,$version)
+            """, replica.Block, ("$source", replica.Source), ("$version", replica.Version.ToString("N")));
+        command.Transaction = transaction;
+        command.ExecuteNonQuery();
+    }
+
+    SqliteCommand ReplicaCommand(string sql, StorageBlockLocation block, params (string Name, object Value)[] values) => Command(sql,
+        [("$volume", block.Volume.ToString("N")), ("$domain", block.Block.Domain.ToString("N")), ("$hash", block.Block.Hash), .. values]);
+
     internal void SaveBlock(StorageBlockLocation block, SqliteTransaction? transaction = null)
     {
         using var command = Command("""
@@ -160,11 +228,16 @@ internal sealed class StorageIndex : IDisposable
 
     internal void Reconcile(Guid volume, IReadOnlyCollection<StorageBlockLocation> present)
     {
+        var cached = CachedReplicas(volume, limit: -1).ToDictionary(replica => replica.Block.Block);
         using var transaction = connection.BeginTransaction();
         using var delete = Command("DELETE FROM local_blocks WHERE volume=$volume", ("$volume", volume.ToString("N")));
         delete.Transaction = transaction;
         delete.ExecuteNonQuery();
-        foreach (var block in present) SaveBlock(block, transaction);
+        foreach (var block in present)
+        {
+            SaveBlock(block, transaction);
+            if (cached.TryGetValue(block.Block, out var replica)) Cache(replica with { Block = block }, transaction);
+        }
         transaction.Commit();
     }
 

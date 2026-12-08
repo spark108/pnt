@@ -79,20 +79,3 @@ function Repair-PntAccess {
     if(-not $group){$group=New-LocalGroup -Name PNTAdmin -Description 'PNT cluster administrators'}
     Set-PntDirectoryAcl -DataPath $DataPath -GroupSid $group.SID
 }
-
-function Register-PntStorageReader {
-    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
-    if($identity.IsSystem){return}
-    $principal=[Security.Principal.WindowsPrincipal]::new($identity)
-    if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Registering a Storage reader requires an elevated Administrator terminal.'}
-    $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
-    try{
-        $settings=$machine.CreateSubKey('SOFTWARE\PNT\Storage')
-        try{
-            $readers=[string[]]$settings.GetValue('Readers',[string[]]@())
-            if($identity.User.Value -notin $readers){
-                $settings.SetValue('Readers',[string[]]($readers + $identity.User.Value),[Microsoft.Win32.RegistryValueKind]::MultiString)
-            }
-        }finally{$settings.Dispose()}
-    }finally{$machine.Dispose()}
-}

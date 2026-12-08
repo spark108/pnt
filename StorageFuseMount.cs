@@ -8,11 +8,13 @@ namespace Pnt;
 internal sealed class StorageFuseLibrary : IDisposable
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Stat(IntPtr name, ulong handle,
-        out int directory, out long size, out long modified);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Open(IntPtr path, int directory, out ulong handle);
+        out int mode, out long size, out long modified);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Open(IntPtr path, int flags, out ulong handle);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Read(ulong handle, IntPtr output, int size, long offset);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Entry(ulong handle, long offset, IntPtr output, int size);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate void Close(ulong handle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Change(int operation, IntPtr path, IntPtr target, ulong handle, long argument);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int Space(out long total, out long free);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr MountNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         IntPtr callbacks, out int error);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int RunNative(IntPtr session);
@@ -76,7 +78,9 @@ internal sealed class StorageFuseLibrary : IDisposable
 
 internal sealed class StorageFuseMount : IDisposable
 {
-    sealed record Descriptor(StorageRead? File, string[]? Directory);
+    const int DirectoryFlag = 1, WriteFlag = 2, CreateFlag = 4, TruncateFlag = 8, AppendFlag = 16;
+    enum FileOperation { Flush, Resize, MakeDirectory, RemoveFile, RemoveDirectory, Rename }
+    sealed record Descriptor(StorageMountedFile? File, string[]? Directory, bool Write, bool Append);
     readonly Dictionary<ulong, Descriptor> descriptors = new();
     readonly StorageControl core;
     readonly StorageNetwork network;
@@ -96,7 +100,8 @@ internal sealed class StorageFuseMount : IDisposable
         this.library = library;
         this.area = area;
         delegates = [new StorageFuseLibrary.Stat(Stat), new StorageFuseLibrary.Open(Open), new StorageFuseLibrary.Read(Read),
-            new StorageFuseLibrary.Entry(Entry), new StorageFuseLibrary.Close(Close)];
+            new StorageFuseLibrary.Entry(Entry), new StorageFuseLibrary.Close(Close), new StorageFuseLibrary.Read(Write),
+            new StorageFuseLibrary.Change(Change), new StorageFuseLibrary.Space(Space)];
         callbacks = Marshal.AllocHGlobal(IntPtr.Size * delegates.Length);
         try
         {
@@ -117,40 +122,51 @@ internal sealed class StorageFuseMount : IDisposable
 
     internal bool Running => !work.IsCompleted;
 
-    int Stat(IntPtr pointer, ulong handle, out int directory, out long size, out long modified)
+    int Stat(IntPtr pointer, ulong handle, out int mode, out long size, out long modified)
     {
-        directory = 0;
+        mode = 0;
         size = modified = 0;
         try
         {
             if (handle != 0 && descriptors.TryGetValue(handle, out var descriptor))
             {
-                directory = descriptor.Directory is not null ? 1 : 0;
-                size = descriptor.File?.Version.Size ?? 0;
-                modified = (descriptor.File?.Version.Created ?? 0) / 1000;
+                mode = Mode(descriptor.Directory is not null);
+                var info = descriptor.File?.Info;
+                size = info?.Size ?? 0;
+                modified = (info?.Version.Created ?? 0) / 1000;
                 return 0;
             }
             var path = Decode(pointer);
             var item = core.UseFiles(files => files.Stat(area, path), lifetime.Token);
-            directory = item.Entry.Directory ? 1 : 0;
+            mode = Mode(item.Entry.Directory);
             var version = item.Heads.FirstOrDefault();
             size = version?.Size ?? 0;
-            modified = (version?.Created ?? 0) / 1000;
+            modified = (version?.Created ?? item.Created) / 1000;
             return 0;
         }
         catch (Exception error) { return Failure(error); }
     }
 
-    int Open(IntPtr pointer, int directory, out ulong handle)
+    int Mode(bool directory) => (directory ? 0x4000 : 0x8000) |
+        (area == "system" ? (directory ? 0x16d : 0x124) : (directory ? 0x1ff : 0x1b6));
+
+    int Open(IntPtr pointer, int flags, out ulong handle)
     {
         handle = 0;
         try
         {
             var path = Decode(pointer);
             if (descriptors.Count >= 4096) return -24;
-            var value = core.UseFiles(files => directory != 0
-                ? new Descriptor(null, [".", "..", .. files.List(area, path).Select(item => item.Entry.Name)])
-                : new Descriptor(files.Open(area, path), null), lifetime.Token);
+            var write = (flags & WriteFlag) != 0;
+            if (write && area == "system") return -30;
+            if ((flags & CreateFlag) != 0)
+                core.UseFilesAsync(files => files.Write(area, path, Stream.Null, null, lifetime.Token, network, createOnly: true),
+                    lifetime.Token).GetAwaiter().GetResult();
+            var value = (flags & DirectoryFlag) != 0
+                ? new Descriptor(null, core.UseFiles(files => new[] { ".", ".." }.Concat(files.List(area, path)
+                    .Select(item => item.Entry.Name)).ToArray(), lifetime.Token), false, false)
+                : new Descriptor(OpenFile(path), null, write, (flags & AppendFlag) != 0);
+            if ((flags & TruncateFlag) != 0) { value.File!.Resize(0); value.File.Flush(); }
             handle = ++next;
             descriptors.Add(handle, value);
             return 0;
@@ -158,15 +174,76 @@ internal sealed class StorageFuseMount : IDisposable
         catch (Exception error) { return Failure(error); }
     }
 
+    StorageMountedFile OpenFile(string path) => new(core, network, area,
+        core.UseFiles(files => files.Open(area, path), lifetime.Token), lifetime.Token);
+
     int Read(ulong handle, IntPtr output, int size, long offset)
     {
         try
         {
             if (!descriptors.TryGetValue(handle, out var entry) || entry.File is not { } file) return -9;
             if (offset < 0 || size < 0 || size > 1024 * 1024) return -22;
-            if (offset >= file.Version.Size || size == 0) return 0;
-            return core.ReadMounted(file, offset, size, output, network, lifetime.Token).GetAwaiter().GetResult();
+            return file.Read(output, offset, size);
         }
+        catch (Exception error) { return Failure(error); }
+    }
+
+    int Write(ulong handle, IntPtr input, int size, long offset)
+    {
+        try
+        {
+            if (!descriptors.TryGetValue(handle, out var descriptor) || descriptor.File is not { } file || !descriptor.Write)
+                return -9;
+            return file.Write(input, offset, size, descriptor.Append);
+        }
+        catch (Exception error) { return Failure(error); }
+    }
+
+    int Change(int operation, IntPtr path, IntPtr target, ulong handle, long argument)
+    {
+        try
+        {
+            switch ((FileOperation)operation)
+            {
+                case FileOperation.Flush:
+                    if (descriptors.TryGetValue(handle, out var descriptor)) descriptor.File?.Flush();
+                    break;
+                case FileOperation.Resize:
+                    if (area == "system") return -30;
+                    if (descriptors.TryGetValue(handle, out var opened) && opened.File is { } existing)
+                        existing.Resize(argument);
+                    else
+                    {
+                        using var file = OpenFile(Decode(path));
+                        file.Resize(argument);
+                        file.Flush();
+                    }
+                    break;
+                case FileOperation.MakeDirectory:
+                    core.UseFiles(files => files.Mkdir(area, Decode(path)), lifetime.Token);
+                    break;
+                case FileOperation.RemoveFile:
+                case FileOperation.RemoveDirectory:
+                    core.UseFiles(files =>
+                    {
+                        files.Remove(area, Decode(path), false, directory: (FileOperation)operation == FileOperation.RemoveDirectory);
+                        return true;
+                    }, lifetime.Token);
+                    break;
+                case FileOperation.Rename:
+                    core.UseFiles(files => files.Move(area, Decode(path), Decode(target), replace: argument == 0), lifetime.Token);
+                    break;
+                default: return -22;
+            }
+            return 0;
+        }
+        catch (Exception error) { return Failure(error); }
+    }
+
+    int Space(out long total, out long free)
+    {
+        total = free = 0;
+        try { (total, free) = core.MountedSpace(area, lifetime.Token); return 0; }
         catch (Exception error) { return Failure(error); }
     }
 
@@ -186,13 +263,20 @@ internal sealed class StorageFuseMount : IDisposable
         catch (Exception error) { return Failure(error); }
     }
 
-    void Close(ulong handle) => descriptors.Remove(handle);
+    void Close(ulong handle)
+    {
+        if (descriptors.Remove(handle, out var descriptor)) descriptor.File?.Dispose();
+    }
     static string Decode(IntPtr pointer) => Marshal.PtrToStringUTF8(pointer) ?? throw new ArgumentException("Путь не задан.");
     static int Failure(Exception error) => error switch
     {
         FileNotFoundException or DirectoryNotFoundException => -2,
+        StoragePathOccupiedException => -17,
+        StorageDirectoryNotEmptyException => -39,
+        StorageWriteConflictException => -11,
+        StorageCapacityException => -28,
         UnauthorizedAccessException => -13,
-        ArgumentException => -22,
+        ArgumentException or OverflowException => -22,
         OperationCanceledException => -4,
         _ => -5
     };
@@ -204,6 +288,7 @@ internal sealed class StorageFuseMount : IDisposable
         try { work.GetAwaiter().GetResult(); }
         finally
         {
+            foreach (var descriptor in descriptors.Values) descriptor.File?.Dispose();
             library.Finish(session);
             Marshal.FreeHGlobal(callbacks);
             lifetime.Dispose();

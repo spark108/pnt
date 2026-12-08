@@ -10,11 +10,11 @@ internal record StoragePlacementProof(StoragePlacement Placement, byte[] Certifi
 
 internal sealed partial class StorageNetwork
 {
-    internal async Task<bool> HasBlock(string target, Guid area, Guid version, string hash, CancellationToken token)
+    internal async Task<bool> HasBlock(string target, Guid area, Guid version, string hash, CancellationToken token, bool stable = false)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(3));
-        try { return (await Locate(target, area, version, [hash], budget.Token)).Length == 1; }
+        try { return (await Locate(target, area, version, [hash], budget.Token, stable)).Length == 1; }
         catch (Exception error) when (Unavailable(error, token)) { return false; }
     }
 

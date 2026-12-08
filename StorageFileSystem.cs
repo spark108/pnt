@@ -3,34 +3,40 @@ using System.Security.Cryptography;
 namespace Pnt;
 
 internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads, long Created);
-internal record StorageRead(Guid Area, StorageVersion Version);
+internal record StorageRead(Guid Area, StorageVersion Version, byte[]? Content = null);
 
 internal sealed partial class StorageFileSystem
 {
     readonly StorageBlockStore blocks;
     readonly string node;
     readonly System.Security.Cryptography.X509Certificates.X509Certificate2? identity;
+    readonly Func<string[]> generalMembers;
+    readonly StorageSystemView systemView;
 
     internal StorageFileSystem(StorageBlockStore blocks, string node,
-        System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null)
+        System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
+        Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null)
     {
         this.blocks = blocks;
         this.node = node;
         this.identity = identity;
+        generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
+        systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode);
         Change(meta => { meta.Initialize(); meta.BootstrapJournal(identity); return true; });
     }
 
-    T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index)));
+    T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index, members: generalMembers)));
     T Change<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index =>
     {
         using var transaction = index.Begin();
-        var result = operation(new StorageMetadata(index, transaction));
+        var result = operation(new StorageMetadata(index, transaction, generalMembers));
         transaction.Commit();
         return result;
     });
 
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
+    internal long UniqueBytes() => ReadMetadata(meta => meta.UniqueBytes());
     internal StorageGcArea[] GcPlan(string? name) => ReadMetadata(meta => meta.GcPlan(name is null ? null : meta.Area(name).Id));
 
     internal void AllowPeer(string peer, string area, bool allowed, bool sync = false)
@@ -201,11 +207,41 @@ internal sealed partial class StorageFileSystem
     static StorageFileInfo Info(StorageMetadata meta, StorageEntry entry) =>
         new(entry, entry.Directory ? [] : meta.Versions(entry.Id).Where(version => version.Head).ToArray(), meta.Birth(entry.Id));
 
-    internal StorageFileInfo[] List(string area, string path) => ReadMetadata(meta =>
-        meta.Children(Folder(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))).Id).Select(entry => Info(meta, entry)).ToArray());
+    internal StorageFileInfo[] List(string area, string path, bool includeLocal = true)
+    {
+        if (IsSystem(area) && StorageSystemView.Contains(path))
+        {
+            var resource = systemView.Resolve(path, includeLocal);
+            return VirtualChildren(resource.Info.Entry, includeLocal);
+        }
+        var actual = ReadMetadata(meta => meta.Children(Folder(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))).Id)
+            .Select(entry => Info(meta, entry)).ToArray());
+        return IsSystem(area) && StoragePath.Parse(path).Length == 0
+            ? [.. actual, systemView.Resolve(StorageSystemView.Root, includeLocal).Info] : actual;
+    }
 
-    internal StorageFileInfo Stat(string area, string path) =>
-        ReadMetadata(meta => Info(meta, meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))));
+    internal StorageFileInfo Stat(string area, string path, bool includeLocal = true) => IsSystem(area) && StorageSystemView.Contains(path)
+        ? systemView.Resolve(path, includeLocal).Info : ReadMetadata(meta => Info(meta, meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))));
+
+    internal StorageFileInfo[] List(Guid id)
+    {
+        if (id == StorageMetadata.SystemArea) return List("system", "/");
+        try { return ReadMetadata(meta => meta.Children(Folder(meta.Entry(id)).Id).Select(entry => Info(meta, entry)).ToArray()); }
+        catch (FileNotFoundException)
+        {
+            var item = systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id);
+            if (item is null) throw;
+            return VirtualChildren(item.Info.Entry, includeLocal: true);
+        }
+    }
+
+    static bool IsSystem(string area) => area.Equals("system", StringComparison.OrdinalIgnoreCase);
+
+    StorageFileInfo[] VirtualChildren(StorageEntry entry, bool includeLocal)
+    {
+        Folder(entry);
+        return systemView.Resources(includeLocal).Where(resource => resource.Info.Entry.Parent == entry.Id).Select(resource => resource.Info).ToArray();
+    }
 
     internal StorageEntry Mkdir(string name, string path) => Change(meta =>
     {
@@ -218,35 +254,45 @@ internal sealed partial class StorageFileSystem
         return meta.Entry(entry.Id);
     });
 
-    internal StorageEntry Move(string name, string from, string to) => Change(meta =>
+    internal StorageEntry Move(string name, string from, string to, bool replace = false, Guid? file = null) => Change(meta =>
     {
         var area = Writable(meta, name);
-        var source = meta.Resolve(area.Id, StoragePath.Parse(from));
-        if (source.Parent is null) throw new IOException("Корень области PNT Storage защищён.");
+        var source = file is { } id ? meta.Entry(id) : meta.Resolve(area.Id, StoragePath.Parse(from));
+        if (source.Area != area.Id || source.Parent is null || source.Deleted)
+            throw new UnauthorizedAccessException("Объект PNT Storage нельзя переместить.");
         var target = Target(meta, area.Id, to);
+        for (Guid? ancestor = target.Parent.Id; ancestor is { } parent; ancestor = meta.Entry(parent).Parent)
+            if (parent == source.Id) throw new IOException("Перемещение создало бы цикл каталогов.");
         if (meta.Child(target.Parent.Id, target.Name) is { } exists && exists.Id != source.Id)
-            throw new IOException("Путь назначения уже занят.");
-        for (Guid? ancestor = target.Parent.Id; ancestor is { } id; ancestor = meta.Entry(id).Parent)
-            if (id == source.Id) throw new IOException("Перемещение создало бы цикл каталогов.");
+        {
+            if (!replace || exists.Directory != source.Directory) throw new StoragePathOccupiedException();
+            Delete(meta, exists, recursive: false);
+        }
         meta.Move(source, target.Parent.Id, target.Name);
         meta.RecordEntry(source with { Parent = target.Parent.Id, Name = target.Name }, identity);
         meta.ReconcileIfShared(area.Id, identity);
         return meta.Entry(source.Id);
     });
 
-    internal void Remove(string name, string path, bool recursive, bool? directory = null) => Change(meta =>
+    internal void Remove(string name, string path, bool recursive, bool? directory = null, Guid? file = null) => Change(meta =>
     {
         var area = Writable(meta, name);
-        var entry = meta.Resolve(area.Id, StoragePath.Parse(path));
-        if (entry.Parent is null) throw new IOException("Корень области PNT Storage защищён.");
+        var entry = file is { } id ? meta.Entry(id) : meta.Resolve(area.Id, StoragePath.Parse(path));
+        if (entry.Area != area.Id || entry.Parent is null) throw new UnauthorizedAccessException("Корень области PNT Storage защищён.");
         if (directory is { } required && entry.Directory != required)
             throw new IOException(required ? "Указанный путь не является каталогом." : "Указанный путь является каталогом.");
-        var removed = identity is not null ? meta.Subtree(entry) : [];
-        meta.Delete(entry, recursive);
-        foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);
+        if (!entry.Deleted) Delete(meta, entry, recursive);
         meta.ReconcileIfShared(area.Id, identity);
         return true;
     });
+
+    void Delete(StorageMetadata meta, StorageEntry entry, bool recursive)
+    {
+        if (!recursive && entry.Directory && meta.Children(entry.Id).Length != 0) throw new StorageDirectoryNotEmptyException();
+        var removed = identity is not null ? meta.Subtree(entry) : [];
+        meta.Delete(entry, recursive);
+        foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);
+    }
 
     internal StorageVersion[] Versions(string area, string path, bool deleted) => ReadMetadata(meta =>
         meta.Versions(FileEntry(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path), deleted)).Id));
@@ -268,14 +314,24 @@ internal sealed partial class StorageFileSystem
         };
     }
 
-    internal StorageRead Open(string name, string path, Guid? version = null) => ReadMetadata(meta =>
+    internal StorageRead Open(string name, string path, Guid? version = null, bool includeLocal = true)
     {
-        var area = meta.Area(name);
-        var entry = FileEntry(meta.Resolve(area.Id, StoragePath.Parse(path)));
-        var value = Select(meta, entry.Id, version);
-        meta.Verify(area.Id, value);
-        return new StorageRead(area.Id, value);
-    });
+        if (IsSystem(name) && StorageSystemView.Contains(path))
+        {
+            var resource = systemView.Resolve(path, includeLocal);
+            var view = resource.Info.Heads.SingleOrDefault();
+            if (view is null || (version is not null && view.Id != version)) throw new FileNotFoundException("Версия ресурса PNT не найдена.");
+            return new(StorageMetadata.SystemArea, view, resource.Content);
+        }
+        return ReadMetadata(meta =>
+        {
+            var area = meta.Area(name);
+            var entry = FileEntry(meta.Resolve(area.Id, StoragePath.Parse(path)));
+            var value = Select(meta, entry.Id, version);
+            meta.Verify(area.Id, value);
+            return new StorageRead(area.Id, value);
+        });
+    }
 
     IEnumerable<(StorageExtent Extent, int Start, int Count)> Range(StorageRead read, long offset, long? length, CancellationToken token)
     {
@@ -302,6 +358,11 @@ internal sealed partial class StorageFileSystem
 
     internal IEnumerable<ReadOnlyMemory<byte>> Read(StorageRead read, long offset, long? length, CancellationToken token)
     {
+        if (read.Content is { } content)
+        {
+            yield return VirtualRange(content, offset, length, token);
+            yield break;
+        }
         foreach (var (extent, start, count) in Range(read, offset, length, token))
             yield return Slice(blocks.Read(new(read.Area, extent.Hash), token), extent.Length, start, count);
     }
@@ -309,20 +370,36 @@ internal sealed partial class StorageFileSystem
     internal async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadDistributed(StorageRead read, long offset, long? length,
         StorageNetwork? network, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
     {
+        if (read.Content is { } content)
+        {
+            yield return VirtualRange(content, offset, length, token);
+            yield break;
+        }
         string[]? peers = null;
         foreach (var (extent, start, count) in Range(read, offset, length, token))
         {
             byte[] bytes;
-            try { bytes = blocks.Read(new(read.Area, extent.Hash), token); }
+            var block = new StorageBlockId(read.Area, extent.Hash);
+            var hot = RecordRead(block);
+            try { bytes = blocks.Read(block, token); }
             catch (Exception e) when (network is not null && e is IOException or InvalidDataException)
             {
                 peers ??= ReadMetadata(meta => meta.Peers(read.Area));
                 if (peers.Length == 0) throw;
-                var placed = ReadMetadata(meta => meta.PlacementHolders(new(read.Area, extent.Hash)));
-                bytes = await network.FindBlock(peers, read.Area, read.Version.Id, extent, token, placed);
+                var placed = ReadMetadata(meta => meta.PlacementHolders(block));
+                var downloaded = await network.FindBlockSource(peers, read.Area, read.Version.Id, extent, token, placed);
+                bytes = downloaded.Bytes;
+                if (hot) await CacheHotRead(network, read, block, downloaded.Source, bytes, token);
             }
             yield return Slice(bytes, extent.Length, start, count);
         }
+    }
+
+    static ReadOnlyMemory<byte> VirtualRange(byte[] content, long offset, long? length, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (offset < 0 || offset > content.Length || length is < 0) throw new ArgumentException("Недопустимый диапазон ресурса PNT.");
+        return content.AsMemory((int)offset, (int)Math.Min(length ?? long.MaxValue, content.Length - offset));
     }
 
     static ReadOnlyMemory<byte> Slice(byte[] bytes, int length, int start, int count) => bytes.Length == length
@@ -330,6 +407,9 @@ internal sealed partial class StorageFileSystem
 
     internal Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token,
         StorageNetwork? network = null, bool createOnly = false) => WriteCore(name, path, data, basis, token, network, null, createOnly);
+
+    internal Task<StorageVersion> WriteMounted(string name, Guid file, Guid basis, Stream data, StorageNetwork network,
+        CancellationToken token) => WriteCore(name, "", data, basis, token, network, null, false, file);
 
     internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
     {
@@ -341,7 +421,7 @@ internal sealed partial class StorageFileSystem
     }
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network, CachedComponent? component, bool createOnly)
+        StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null)
     {
         var minimum = 1;
         StorageSyncTarget[] peers = [];
@@ -355,9 +435,13 @@ internal sealed partial class StorageFileSystem
                 foreach (var subdir in StoragePath.Parse(path)[..^1])
                     parent = Folder(meta.Child(parent.Id, subdir) ?? meta.Insert(area.Id, parent.Id, subdir, true));
             }
-            var target = Target(meta, area.Id, path);
-            var current = meta.Child(target.Parent.Id, target.Name);
-            if (createOnly && current is not null) throw new IOException("Путь назначения уже занят.");
+            var current = file is { } id ? meta.Entry(id) : null;
+            if (current is not null && (current.Area != area.Id || current.Parent is null))
+                throw new UnauthorizedAccessException("Файл принадлежит другой области PNT Storage.");
+            var target = current?.Parent is { } currentParent ? (Parent: meta.Entry(currentParent), Name: current.Name) : Target(meta, area.Id, path);
+            current ??= meta.Child(target.Parent.Id, target.Name);
+            if (createOnly && current is not null) throw new StoragePathOccupiedException();
+            if (file is not null && Select(meta, FileEntry(current!).Id, null).Id != basis) throw new StorageWriteConflictException();
             minimum = component is not null ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
             if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
@@ -395,6 +479,7 @@ internal sealed partial class StorageFileSystem
                 var entry = draft.File is { } id ? meta.Entry(id) :
                     meta.Child(Folder(meta.Entry(draft.Parent)).Id, draft.Name) ??
                     NewFile(meta, draft.Area, draft.Parent, draft.Name);
+                if (file is not null && Select(meta, entry.Id, null).Id != draft.Base) throw new StorageWriteConflictException();
                 if (component is null && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
@@ -429,17 +514,26 @@ internal sealed partial class StorageFileSystem
 
     internal StorageVersion Restore(string name, Guid version, string path, CancellationToken token)
     {
-        var read = ReadMetadata(meta =>
-        {
-            var area = Writable(meta, name);
-            var source = meta.Version(version);
-            if (meta.Entry(source.File).Area != area.Id) throw new IOException("Версия относится к другой области.");
-            meta.Verify(area.Id, source);
-            return new StorageRead(area.Id, source);
-        });
+        var read = OpenForRestore(name, version);
         Verify(read, token);
         return PublishCopy(name, path, read.Version, true);
     }
+
+    internal async Task<StorageVersion> RestoreDistributed(string name, Guid version, string path, StorageNetwork network, CancellationToken token)
+    {
+        var read = OpenForRestore(name, version);
+        await using var input = new StorageInput(ReadDistributed(read, 0, null, network, token));
+        return await Write(name, path, input, null, token, network);
+    }
+
+    StorageRead OpenForRestore(string name, Guid version) => ReadMetadata(meta =>
+    {
+        var area = Writable(meta, name);
+        var source = meta.Version(version);
+        if (meta.Entry(source.File).Area != area.Id) throw new IOException("Версия относится к другой области.");
+        meta.Verify(area.Id, source);
+        return new StorageRead(area.Id, source);
+    });
 
     void Verify(StorageRead read, CancellationToken token)
     {

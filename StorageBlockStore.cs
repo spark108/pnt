@@ -11,6 +11,8 @@ internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
 internal record StorageDrain(Guid Volume, int Moved, int Remaining, string? Error);
 internal record StorageVolumeMarker(Guid Id, string Node, string Disk);
+internal record StoragePoolSpace(long Capacity, long Reserve, long Free, int ReservePercent);
+internal sealed class StorageCapacityException(string message) : IOException(message);
 
 internal sealed class StorageBlockStore : IDisposable
 {
@@ -209,6 +211,51 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
+    internal int PoolReserve(int? percent = null)
+    {
+        if (percent is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(percent), "Укажите процент от 0 до 100.");
+        return Metadata(index => index.PoolReserve(percent));
+    }
+
+    internal StoragePoolSpace PoolSpace()
+    {
+        layout.EnterReadLock();
+        try
+        {
+            using var metadataDisk = StorageDisk.Open(metadata);
+            lock (accounting)
+            {
+                var percent = index.PoolReserve();
+                var reports = volumes.Values.Select(volume => Report(volume, metadataDisk.Identity)).ToArray();
+                long capacity = 0, reserve = 0, free = 0;
+                foreach (var group in reports.Where(report => report.State is StorageVolumeMode.ReadWrite or StorageVolumeMode.ReadOnly)
+                    .GroupBy(report => report.Disk))
+                {
+                    var disk = group.Select(report => volumes[report.Id]).ToArray();
+                    var writable = group.Where(report => report.State == StorageVolumeMode.ReadWrite).ToArray();
+                    var raw = writable.Length == 0 ? group.Sum(report => report.Used) : Budget(disk, writable[0].Free);
+                    var withheld = PercentOf(raw, percent);
+                    var cache = writable.Sum(report => index.CachedBytes(report.Id));
+                    var available = writable.Length == 0 ? 0 : Math.Min(SumCapped(writable.Select(report => report.Writable)),
+                        writable[0].Free);
+                    capacity += raw - withheld;
+                    reserve += withheld;
+                    free += Math.Min(raw - withheld, SumCapped([available, cache]));
+                }
+                return new(capacity, reserve, free, percent);
+            }
+        }
+        finally { layout.ExitReadLock(); }
+    }
+
+    static long Budget(Volume[] disk, long free) => Math.Min(SumCapped([free, .. disk.Select(volume => volume.Used)]),
+        SumCapped(disk.Select(volume => volume.Config.Mode == StorageVolumeMode.ReadWrite
+            ? Math.Max(volume.Config.Limit, volume.Used) : volume.Used)));
+
+    internal static long PercentOf(long bytes, int percent) => bytes / 100 * percent + bytes % 100 * percent / 100;
+
+    internal static long SumCapped(IEnumerable<long> values) => values.Aggregate(0L, (sum, value) => sum + Math.Min(value, long.MaxValue - sum));
+
     StorageVolumeStatus Report(Volume volume, string metadataDisk)
     {
         var config = volume.Config;
@@ -236,24 +283,28 @@ internal sealed class StorageBlockStore : IDisposable
             config.Priority, volume.Used + volume.Quarantined, volume.Reserved, total, free, writable, error, config.SystemReserve);
     }
 
-    internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default, bool stableOnly = false)
+    internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default, bool stableOnly = false,
+        (string Source, Guid Version)? cache = null)
     {
         var id = StorageBlockFile.Identify(domain, bytes);
         RetryRecovery(cancellation);
         layout.EnterReadLock();
         try
         {
-            lock (Stripe(id)) return PutLocked(id, bytes, cancellation, stableOnly: stableOnly);
+            lock (Stripe(id)) return PutLocked(id, bytes, cancellation, stableOnly: stableOnly, cache: cache);
         }
         finally { layout.ExitReadLock(); }
     }
 
     StorageReceipt PutLocked(StorageBlockId id, ReadOnlySpan<byte> bytes, CancellationToken cancellation, Guid? excluded = null,
-        bool stableOnly = false)
+        bool stableOnly = false, (string Source, Guid Version)? cache = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (TryRead(id, out _, out var location, cancellation, excluded, stableOnly))
+        {
+            if (cache is null) lock (accounting) index.Promote(location!);
             return new(id, location!.Volume, location.Length, true);
+        }
         using var metadataDisk = StorageDisk.Open(metadata);
         if (metadataDisk.Space().Free <= metadataReserve)
             throw new IOException("Достигнут резерв свободного места для метаданных Storage.");
@@ -270,12 +321,13 @@ internal sealed class StorageBlockStore : IDisposable
                 {
                     var space = disk.Space();
                     allocated = Allocate(StorageBlockFile.HeaderSize + bytes.Length, space.AllocationUnit);
-                    if (allocated > Writable(volume, space.Free, metadataDisk.Identity, id.Domain == StorageMetadata.SystemArea)) continue;
+                    if (allocated > Writable(volume, space.Free, metadataDisk.Identity, id.Domain == StorageMetadata.SystemArea,
+                        cache: cache is not null)) continue;
                     volume.Reserved += allocated;
                 }
                 try
                 {
-                    Save(disk, volume, id, bytes, allocated, cancellation);
+                    Save(disk, volume, id, bytes, allocated, cancellation, cache);
                     return new(id, volume.Config.Id, bytes.Length, false);
                 }
                 finally { lock (accounting) volume.Reserved -= allocated; }
@@ -291,7 +343,7 @@ internal sealed class StorageBlockStore : IDisposable
                 throw;
             }
         }
-        throw new IOException(lastError ?? "На доступных областях Storage недостаточно места с учётом квот и резервов.");
+        throw new StorageCapacityException(lastError ?? "На доступных областях Storage недостаточно места с учётом квот и резервов.");
     }
 
     internal async IAsyncEnumerable<StorageReceipt> PutStream(Guid domain, Stream input,
@@ -309,7 +361,7 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
-    long Writable(Volume volume, long free, string metadataDisk, bool system = false)
+    long Writable(Volume volume, long free, string metadataDisk, bool system = false, bool cache = false)
     {
         var sameDisk = volumes.Values.Where(item => item.Config.Disk == volume.Config.Disk).ToArray();
         var reserve = sameDisk.Max(item => item.Config.Reserve);
@@ -326,11 +378,18 @@ internal sealed class StorageBlockStore : IDisposable
                 if (item == volume) quota = Math.Max(0, quota - withheld);
             }
         }
+        if (!cache)
+        {
+            var active = sameDisk.Where(item => item.Config.Mode != StorageVolumeMode.Offline && item.Error is null).ToArray();
+            var budget = Budget(active, free);
+            var used = active.Sum(item => item.Used);
+            filesystem = Math.Min(filesystem, Math.Max(0, budget - PercentOf(budget, index.PoolReserve()) - used));
+        }
         return Math.Min(quota, Math.Max(0, filesystem - pending));
     }
 
     void Save(StorageDisk disk, Volume volume, StorageBlockId id, ReadOnlySpan<byte> bytes, long allocated,
-        CancellationToken cancellation)
+        CancellationToken cancellation, (string Source, Guid Version)? cache = null)
     {
         var staging = EnsureDirectory(disk.Root, "staging");
         var temp = Path.Combine(staging, Guid.NewGuid().ToString("N") + ".part");
@@ -346,11 +405,50 @@ internal sealed class StorageBlockStore : IDisposable
             StorageDisk.SyncDirectory(staging);
             lock (accounting)
             {
-                index.SaveBlock(new(id, volume.Config.Id, bytes.Length, allocated));
+                using var transaction = index.Begin();
+                var location = new StorageBlockLocation(id, volume.Config.Id, bytes.Length, allocated);
+                index.SaveBlock(location, transaction);
+                if (cache is { } replica) index.Cache(new(location, replica.Source, replica.Version), transaction);
+                transaction.Commit();
                 volume.Used += allocated;
             }
         }
         finally { File.Delete(temp); }
+    }
+
+    internal bool HasStable(StorageBlockId id, CancellationToken token)
+    {
+        layout.EnterReadLock();
+        try { lock (Stripe(id)) return TryRead(id, out _, out _, token, stableOnly: true, excludeCache: true); }
+        finally { layout.ExitReadLock(); }
+    }
+
+    internal StorageCachedReplica[] CachedReplicas() => Metadata(index => index.CachedReplicas());
+
+    internal bool Evict(StorageCachedReplica replica, Func<StorageIndex, bool> permitted, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var location = replica.Block;
+        layout.EnterReadLock();
+        try
+        {
+            lock (Stripe(location.Block))
+            lock (accounting)
+            {
+                if (!index.IsCached(location) || !permitted(index) ||
+                    !volumes.TryGetValue(location.Volume, out var volume) || volume.Config.Mode != StorageVolumeMode.ReadWrite)
+                    return false;
+                using var disk = Open(volume);
+                var file = StorageBlockFile.Name(disk.Root, location.Block);
+                EnsureBlockParents(disk.Root, location.Block);
+                File.Delete(file);
+                StorageDisk.SyncDirectory(Path.GetDirectoryName(file)!);
+                index.RemoveBlock(location);
+                volume.Used -= location.Allocated;
+                return true;
+            }
+        }
+        finally { layout.ExitReadLock(); }
     }
 
     internal byte[] Read(StorageBlockId id, CancellationToken cancellation = default)
@@ -370,10 +468,10 @@ internal sealed class StorageBlockStore : IDisposable
     }
 
     bool TryRead(StorageBlockId id, out byte[]? bytes, out StorageBlockLocation? found, CancellationToken cancellation, Guid? excluded = null,
-        bool stableOnly = false)
+        bool stableOnly = false, bool excludeCache = false)
     {
         StorageBlockLocation[] locations;
-        lock (accounting) locations = index.Locations(id);
+        lock (accounting) locations = index.Locations(id).Where(location => !excludeCache || !index.IsCached(location)).ToArray();
         foreach (var location in locations)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -497,7 +595,7 @@ internal sealed class StorageBlockStore : IDisposable
         {
             lock (Stripe(block))
             {
-                if (TryRead(block, out _, out var existing, token, sourceId, stableOnly: true))
+                if (TryRead(block, out _, out var existing, token, sourceId, stableOnly: true, excludeCache: true))
                     return (existing!.Volume, null);
                 using var disk = Open(Find(sourceId));
                 EnsureBlockParents(disk.Root, block);
@@ -567,7 +665,7 @@ internal sealed class StorageBlockStore : IDisposable
                     var path = StorageBlockFile.Name(disk.Root, location.Block);
                     var bytes = StorageBlockFile.Read(path, location.Block);
                     PutLocked(location.Block, bytes, token, excluded: id, stableOnly: true);
-                    if (!TryRead(location.Block, out _, out _, token, excluded: id, stableOnly: true))
+                    if (!TryRead(location.Block, out _, out _, token, excluded: id, stableOnly: true, excludeCache: true))
                         throw new IOException("Не удалось подтвердить копию на другом томе.");
                     using var current = Open(source);
                     token.ThrowIfCancellationRequested();
