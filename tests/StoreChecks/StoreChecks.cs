@@ -177,6 +177,17 @@ static class StoreChecks
         var status = (await Invoke(key, ["status"]))?.StoreData;
         Assert(status?.GetProperty("volumes")[0].GetProperty("limit").GetInt64() == 16 * 1024 * 1024,
             "Storage volume did not persist through the core's API.");
+        var source = Directory.CreateDirectory(Path.Combine(directory, "import-source", "отчёты"));
+        File.WriteAllText(Path.Combine(source.FullName, "Report.txt"), "imported contents");
+        var importPath = source.Parent!.FullName;
+        Assert(await StorageControl.Import(cert, port, key, importPath, "/imported", ["--dry-run"], default) == 0,
+            "Storage could not plan an import.");
+        Assert((await Invoke(key, ["stat", "/imported"]))?.Error is not null, "Dry-run import changed the namespace.");
+        Assert(await StorageControl.Import(cert, port, key, importPath, "/imported", [], default) == 0,
+            "Storage could not import a local tree through the core.");
+        Assert((await Invoke(key, ["stat", "/imported/отчёты/Report.txt"]))?.Error is null, "The imported file is missing.");
+        Assert(await StorageControl.Import(cert, port, key, importPath, "/imported", [], default) == 1,
+            "Storage import did not report the conflicting destination.");
         using (var upload = await OpenFileRequest(["write", "-", "/stream.bin"]))
         {
             Assert((await Peer.Read(upload.Stream))?.Type == "storage-local-ready", "Core did not start the write stream.");

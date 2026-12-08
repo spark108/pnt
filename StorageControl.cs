@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace Pnt;
 
-internal sealed class StorageControl : IDisposable
+internal sealed partial class StorageControl : IDisposable
 {
     internal const string Request = "storage-local";
     const string Result = "storage-local-result";
@@ -175,7 +175,9 @@ internal sealed class StorageControl : IDisposable
             {
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
-                value = await localFiles.Write(Area(writeOptions), writePath, upload, OptionalId(writeOptions, "--base"), token, network);
+                var createOnly = writeOptions.Contains("--new", StringComparer.Ordinal);
+                var parameters = writeOptions.Where(option => option != "--new").ToArray();
+                value = await localFiles.Write(Area(parameters), writePath, upload, OptionalId(parameters, "--base"), token, network, createOnly);
             }
             else if (args is ["node", "list"])
             {
@@ -258,6 +260,13 @@ internal sealed class StorageControl : IDisposable
         if (args is ["gc", .. var gc] && gc.Contains("--dry-run") && !gc.Contains("--temporary"))
             return files.GcPlan(Option(gc.Where(value => value != "--dry-run").ToArray(), "--area"));
         if (args is ["area", "list"]) return files.Areas();
+        if (args is ["import-probe", var importPath, "--area", var importArea])
+        {
+            var areaValue = files.Area(importArea);
+            if (areaValue.Id == StorageMetadata.SystemArea) throw new UnauthorizedAccessException("Импорт в system выполняет только служба PNT.");
+            try { return new ImportDestination(true, files.Stat(importArea, importPath).Entry.Directory); }
+            catch (FileNotFoundException) { return new ImportDestination(false, false); }
+        }
         if (args is ["policy", "show", var policyArea, .. var showPolicy])
             return files.Policy(policyArea, Option(showPolicy, "--path") ?? "/");
         if (args is ["policy", "set", var setArea, var storagePolicy, .. var setPolicy])
@@ -369,6 +378,8 @@ internal sealed class StorageControl : IDisposable
         if (!File.Exists(authorityPath))
             throw new IOException("Ключ управления Storage недоступен. Проверьте запуск обновлённой службы PNT и права администратора.");
         var secret = Convert.ToBase64String(ReadAuthority(authorityPath));
+        if (args is ["import", var importSource, var importDestination, .. var importOptions])
+            return await Import(cert, port, secret, importSource, importDestination, importOptions, cancellation);
         using var source = args is ["write", var file, .. _]
             ? new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true) : null;
         if (source is not null) args[1] = "-";

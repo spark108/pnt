@@ -223,7 +223,10 @@ static class CommandLine
              ("--output", "Путь локальной копии. По умолчанию stdout.", false)]);
         Leaf("storage write", "Опубликовать новую версию из локального файла.",
             [("local_file", "Источник на локальной машине."), ("path", "Путь назначения в области.")],
-            [areaOption, ("--base", "ID базовой версии.", false)]);
+            [areaOption, ("--base", "ID базовой версии.", false)], ["--new"]);
+        Leaf("storage import", "Импортировать содержимое каталога через ядро PNT Storage.",
+            [("local_directory", "Каталог с исходными файлами."), ("path", "Существующий или новый каталог назначения.")],
+            [areaOption], ["--dry-run"]);
         Leaf("storage move", "Переместить или переименовать объект внутри области.",
             [("source", "Исходный путь."), ("destination", "Путь назначения.")], [areaOption]);
         Leaf("storage copy", "Скопировать файл внутри области.",

@@ -297,7 +297,7 @@ internal sealed partial class StorageFileSystem
         ? bytes.AsMemory(start, count) : throw new InvalidDataException("Длина блока не совпадает с манифестом.");
 
     internal Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network = null) => WriteCore(name, path, data, basis, token, network, null);
+        StorageNetwork? network = null, bool createOnly = false) => WriteCore(name, path, data, basis, token, network, null, createOnly);
 
     internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
     {
@@ -305,11 +305,11 @@ internal sealed partial class StorageFileSystem
         if (parts.Length < 2 || parts[0] != "pnt" || !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
             component.Size is <= 0 or > ComponentCache.MaxSize)
             throw new ArgumentException("Недопустимый системный компонент PNT Storage.");
-        return WriteCore("system", path, data, null, token, null, component);
+        return WriteCore("system", path, data, null, token, null, component, createOnly: false);
     }
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network, CachedComponent? component)
+        StorageNetwork? network, CachedComponent? component, bool createOnly)
     {
         var minimum = 1;
         StorageSyncTarget[] peers = [];
@@ -325,6 +325,7 @@ internal sealed partial class StorageFileSystem
             }
             var target = Target(meta, area.Id, path);
             var current = meta.Child(target.Parent.Id, target.Name);
+            if (createOnly && current is not null) throw new IOException("Путь назначения уже занят.");
             minimum = component is not null ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
             if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
@@ -356,6 +357,8 @@ internal sealed partial class StorageFileSystem
             return Change(meta =>
             {
                 meta.Stage(draft.Id, batch);
+                if (createOnly && meta.Child(draft.Parent, draft.Name) is not null)
+                    throw new IOException("Путь назначения заняли во время импорта.");
                 // The open handle identifies the file even across a concurrent rename or deletion.
                 var entry = draft.File is { } id ? meta.Entry(id) :
                     meta.Child(Folder(meta.Entry(draft.Parent)).Id, draft.Name) ??
