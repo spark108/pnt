@@ -451,7 +451,7 @@ static class ProxyDependency
 {
     static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(45), MaxResponseContentBufferSize = 32 * 1024 * 1024 };
     internal const string TapUrl = "https://github.com/OpenVPN/tap-windows6/releases/download/9.27.0/dist.win10.zip";
-    internal const string TapHash = "36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebeca8f62a5";
+    internal const string TapHash = "36e2609b7ceefedcb978ce5c48caf9e0e5af83423717c4e2e3c1d7ebca8f62a5";
     internal const string WinFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
     internal const string WinFspHash = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
 
