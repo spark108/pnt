@@ -180,7 +180,7 @@ flowchart LR
 
 ## 9. Этапы реализации после согласования
 
-Форматы и результаты проверок описаны в отчётах [этапа 1](PNT_STORAGE_STAGE1.md), [этапа 2](PNT_STORAGE_STAGE2.md) и [этапа 3](PNT_STORAGE_STAGE3.md).
+Форматы и результаты проверок описаны в отчётах [этапа 1](PNT_STORAGE_STAGE1.md), [этапа 2](PNT_STORAGE_STAGE2.md), [этапа 3](PNT_STORAGE_STAGE3.md) и [синхронизации журнала](PNT_STORAGE_STAGE4.md).
 
 | Этап | Результат |
 | --- | --- |

@@ -8,12 +8,12 @@ using System.Text.Json;
 namespace Pnt;
 
 internal record StoragePeerCall(int Protocol, string Sender, string Target, string Kind, Guid Nonce, long Expires,
-    Guid Area, Guid Version, string[] Hashes);
+    Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null);
 internal record StoragePeerEnvelope(StoragePeerCall Call, byte[] Certificate, byte[] Signature);
 internal record StoragePeerInfo(int Protocol, StorageArea[] Areas);
 internal record StoragePeerStatus(string Node, StoragePeerInfo? Storage, string? Error);
 
-internal sealed class StorageNetwork(Store members, X509Certificate2 identity)
+internal sealed partial class StorageNetwork(Store members, X509Certificate2 identity)
 {
     internal const string Request = "storage-peer";
     const int Protocol = 1;
@@ -71,6 +71,14 @@ internal sealed class StorageNetwork(Store members, X509Certificate2 identity)
             slot = limit;
             switch (call.Kind)
             {
+                case "journal-streams" when call.Hashes.Length == 0 && call.Cursor is null:
+                    var streams = core.UseFiles(files => files.Streams(call.Area, call.Sender), token);
+                    await Send("storage-journal-streams", streams);
+                    break;
+                case "journal-page" when call.Hashes.Length == 0 && ValidCursor(call.Cursor):
+                    var page = core.UseFiles(files => files.JournalPage(call.Area, call.Sender, call.Cursor!), token);
+                    await Send("storage-journal-page", page);
+                    break;
                 case "hello" when call.Hashes.Length == 0:
                     var areas = core.UseFiles(files => files.AreasFor(call.Sender).Take(256).ToArray(), token);
                     if (areas.Length == 0) throw new UnauthorizedAccessException("Узел не допущен к областям Storage.");

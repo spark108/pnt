@@ -57,6 +57,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         Console.CancelKeyPress += (_, x) => { x.Cancel = true; stop.Cancel(); };
         proxy.GroupChanged = WakeGroupSync;
         _ = Task.Run(Maintain);
+        var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
@@ -76,6 +77,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             MultiplexPool.CloseLocal(id);
             await tapWork;
             await proxyWork;
+            await storageWork;
             await ftp.Stop();
             await web.Stop();
             control.Stop();

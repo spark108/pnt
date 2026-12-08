@@ -31,8 +31,10 @@ static class FtpChecks
             for(var i=0;i<4;i++)db.Put(new Node(ids[i],"Узел "+i,"unreachable invalid host",Certificate.Fingerprint(certs[i]),App.Now,BehindNat:i==2,Platform:App.Platform));return db;
         }).ToArray();
         var storagePath=Directory.CreateDirectory(Path.Combine(directory,"storage-node")).FullName;
-        using var storage=new StorageControl(storagePath,ids[2]);
-        var services=stores.Select((db,i)=>new Service(db,certs[i],0){Storage=i==2?storage:null}).ToArray();var links=new List<Task>();
+        var otherStoragePath=Directory.CreateDirectory(Path.Combine(directory,"storage-peer")).FullName;
+        using var storage=new StorageControl(storagePath,ids[2],certs[2]);
+        using var otherStorage=new StorageControl(otherStoragePath,ids[0],certs[0]);
+        var services=stores.Select((db,i)=>new Service(db,certs[i],0){Storage=i==2?storage:i==0?otherStorage:null}).ToArray();var links=new List<Task>();
         var register=typeof(Service).GetMethod("RegisterMultiplex",BindingFlags.NonPublic|BindingFlags.Instance)!;foreach(var service in services)register.Invoke(service,null);
         async Task Link(int left,int right)
         {
@@ -49,12 +51,8 @@ static class FtpChecks
             var volume=Directory.CreateDirectory(Path.Combine(directory,"storage-volume")).FullName;
             using(var disk=StorageDisk.Open(volume))
                 if(!disk.SupportsBlocks){Console.WriteLine("SKIP: routed Storage test needs a supported data volume.");return;}
-            using var response=new MemoryStream();
-            var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(storagePath,"storage","authority.key")));
-            await storage.Serve(response,new Message(StorageControl.Request,Secret:authority,
-                StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","add",volume})),stop.Token);
-            response.Position=0;
-            Assert((await Peer.Read(response)) is { Error:null },"Storage volume was not added");
+            await AddVolume(storage,storagePath,volume);
+            await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
             var content=RandomNumberGenerator.GetBytes(19_500);
             var version=storage.UseFiles(files=>files.Write("general","/relay.bin",new MemoryStream(content),null,stop.Token)
                 .GetAwaiter().GetResult(),stop.Token);
@@ -73,6 +71,60 @@ static class FtpChecks
             storage.UseFiles(files=>{files.AllowPeer(ids[0],"general",false);return true;},stop.Token);
             await Denied(()=>caller.Download(ids[2],area,version.Id,hash,stop.Token),"Revoked Storage peer accepted");
             Console.WriteLine("PASS: signed Storage discovery, inventory, block download and revocation across a PNT relay.");
+
+            storage.UseFiles(files=>{files.AllowPeer(ids[0],"general",true,sync:true);return true;},stop.Token);
+            otherStorage.UseFiles(files=>{files.AllowPeer(ids[2],"general",true,sync:true);return true;},stop.Token);
+            stores[2].ChangeRoutes(ids[0],_=>[new(ids[0],[ids[2],ids[1],ids[0]],10,App.Now,1,0,1,true)]);
+            var reverse=new StorageNetwork(stores[2],certs[2]);
+            await Synchronize(caller,otherStorage,ids[2],true);
+            await Synchronize(caller,otherStorage,ids[2],false);
+            var read=otherStorage.UseFiles(files=>files.Open("general","/relay.bin"),stop.Token);
+            using(var recovered=new MemoryStream())
+            {
+                var reader=otherStorage.UseFiles(files=>files.ReadDistributed(read,5,29,caller,stop.Token),stop.Token);
+                await foreach(var part in reader) await recovered.WriteAsync(part,stop.Token);
+                Assert(recovered.ToArray().SequenceEqual(content.AsSpan(5,29).ToArray()),"Distributed range did not use original block holder");
+            }
+
+            Write(otherStorage,"different writer");
+            Write(storage,"original writer");
+            await Synchronize(caller,otherStorage,ids[2],true);
+            await Synchronize(reverse,storage,ids[0],true);
+            var a=otherStorage.UseFiles(files=>files.Stat("general","/relay.bin").Heads.Select(head=>head.Id).Order().ToArray(),stop.Token);
+            var b=storage.UseFiles(files=>files.Stat("general","/relay.bin").Heads.Select(head=>head.Id).Order().ToArray(),stop.Token);
+            Assert(a.Length==2 && a.SequenceEqual(b),"Concurrent versions did not converge");
+
+            storage.UseFiles(files=>{files.Mkdir("general","/one");files.Mkdir("general","/two");return true;},stop.Token);
+            await Synchronize(caller,otherStorage,ids[2],true);
+            otherStorage.UseFiles(files=>files.Move("general","/two","/one/two"),stop.Token);
+            storage.UseFiles(files=>files.Move("general","/one","/two/one"),stop.Token);
+            await Synchronize(caller,otherStorage,ids[2],true);
+            await Synchronize(reverse,storage,ids[0],true);
+            string[] Tree(StorageControl core)=>core.UseFiles(files=>files.List("general","/").Where(file=>file.Entry.Directory)
+                .SelectMany(parent=>files.List("general","/"+parent.Entry.Name).Select(child=>parent.Entry.Name+"/"+child.Entry.Name)).ToArray(),stop.Token);
+            var tree=Tree(storage);
+            Assert(tree.Length==1 && tree.SequenceEqual(Tree(otherStorage)),"Concurrent directory moves caused a cycle or divergence");
+            Console.WriteLine("PASS: signed journal synchronization, duplicate transfer, remote range, concurrent versions and cycle-free merge.");
+
+            async Task AddVolume(StorageControl core,string root,string path)
+            {
+                using var response=new MemoryStream();
+                var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(root,"storage","authority.key")));
+                await core.Serve(response,new Message(StorageControl.Request,Secret:authority,
+                    StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","add",path})),stop.Token);
+                response.Position=0;
+                Assert((await Peer.Read(response)) is { Error:null },"Storage volume was not added");
+            }
+
+            async Task Synchronize(StorageNetwork transport,StorageControl core,string target,bool changed)
+            {
+                var reply=(await transport.Sync(core,target,stop.Token)).Single();
+                Assert(reply.Error is null,reply.Error??"Storage sync failed");
+                Assert((reply.Received>0)==changed,"Unexpected count of synchronized records");
+            }
+
+            void Write(StorageControl core,string text)=>core.UseFiles(files=>files.Write("general","/relay.bin",
+                new MemoryStream(Encoding.UTF8.GetBytes(text)),version.Id,stop.Token).GetAwaiter().GetResult(),stop.Token);
         }
         try
         {

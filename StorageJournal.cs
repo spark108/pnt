@@ -1,0 +1,39 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace Pnt;
+
+internal record StorageJournalCursor(string Author, Guid Epoch, long Sequence);
+internal record StorageJournalChange(Guid Area, StorageJournalCursor Cursor, long Clock, StorageEntry? Entry = null,
+    StorageVersion? Version = null, Guid? PartsVersion = null, StorageExtent[]? Parts = null);
+internal record StorageJournalOperation(StorageJournalChange Change, byte[] Proof);
+internal record StorageSyncTarget(string Node, Guid Area);
+internal record StorageSyncStatus(StorageSyncTarget Target, int Received, string? Error);
+
+internal static class StorageJournal
+{
+    internal const int Page = 16;
+    internal const int PartBatch = 64;
+    internal const int ParentLimit = 512;
+
+    static byte[] Encode(StorageJournalChange change) => JsonSerializer.SerializeToUtf8Bytes(change, App.Json);
+
+    internal static StorageJournalOperation Sign(StorageJournalChange change, X509Certificate2 identity)
+    {
+        using var signer = identity.GetECDsaPrivateKey() ?? throw new CryptographicException("Сертификат PNT не поддерживает подпись Storage.");
+        return new(change, signer.SignData(Encode(change), HashAlgorithmName.SHA256));
+    }
+
+    internal static bool Verify(StorageJournalOperation operation, Node member, byte[] certificate)
+    {
+        if (operation.Change.Cursor.Author != member.Id || operation.Proof is not { Length: > 0 and <= 256 } ||
+            certificate is not { Length: > 0 and <= 4096 }) return false;
+        using var identity = X509CertificateLoader.LoadCertificate(certificate);
+        using var signer = identity.GetECDsaPublicKey();
+        return Certificate.Id(identity) == member.Id && Certificate.Fingerprint(identity) == member.Cert &&
+            signer?.VerifyData(Encode(operation.Change), operation.Proof, HashAlgorithmName.SHA256) == true;
+    }
+}
+
+internal record StorageJournalPage(StorageJournalOperation[] Records, Dictionary<string, byte[]> Keys);

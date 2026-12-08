@@ -7,12 +7,15 @@ internal sealed class StorageFileSystem
 {
     readonly StorageBlockStore blocks;
     readonly string node;
+    readonly System.Security.Cryptography.X509Certificates.X509Certificate2? identity;
 
-    internal StorageFileSystem(StorageBlockStore blocks, string node)
+    internal StorageFileSystem(StorageBlockStore blocks, string node,
+        System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null)
     {
         this.blocks = blocks;
         this.node = node;
-        Change(meta => { meta.Initialize(); return true; });
+        this.identity = identity;
+        Change(meta => { meta.Initialize(); meta.BootstrapJournal(identity); return true; });
     }
 
     T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index)));
@@ -27,14 +30,44 @@ internal sealed class StorageFileSystem
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
 
-    internal void AllowPeer(string peer, string area, bool allowed)
+    internal void AllowPeer(string peer, string area, bool allowed, bool sync = false)
     {
         if (peer.Length != 16 || !peer.All(Uri.IsHexDigit)) throw new ArgumentException("Укажите ID узла PNT.");
-        Change(meta => { meta.AllowPeer(peer.ToLowerInvariant(), meta.Area(area).Id, allowed); return true; });
+        Change(meta =>
+        {
+            var id = meta.Area(area).Id;
+            if (sync && id == StorageMetadata.SystemArea)
+                throw new UnauthorizedAccessException("Область system публикуется только службой PNT.");
+            meta.AllowPeer(peer.ToLowerInvariant(), id, allowed, sync);
+            return true;
+        });
     }
 
     internal string[] Peers(string? area = null) => ReadMetadata(meta => meta.Peers(area));
     internal StorageArea[] AreasFor(string peer) => ReadMetadata(meta => meta.AreasFor(peer));
+    internal StorageSyncTarget[] SyncTargets() => ReadMetadata(meta => meta.SyncTargets());
+    internal StorageJournalCursor[] Streams(Guid area, string peer) => ReadMetadata(meta =>
+    {
+        RequireSync(meta, peer, area);
+        return meta.Streams(area);
+    });
+    internal StorageJournalPage JournalPage(Guid area, string peer, StorageJournalCursor cursor) => ReadMetadata(meta =>
+    {
+        RequireSync(meta, peer, area);
+        return meta.JournalPage(area, cursor);
+    });
+    internal int Import(Guid area, string relay, string author, StorageJournalOperation[] operations, byte[] key) => Change(meta =>
+    {
+        RequireSync(meta, relay, area);
+        if (author != node) RequireSync(meta, author, area);
+        else throw new UnauthorizedAccessException("Собственный журнал Storage восстанавливается только из проверенной резервной копии.");
+        return meta.Import(area, operations, key);
+    });
+
+    static void RequireSync(StorageMetadata meta, string peer, Guid area)
+    {
+        if (!meta.SyncAllowed(peer, area)) throw new UnauthorizedAccessException("Узел не допущен к записи журнала этой области.");
+    }
 
     internal byte[] OpenBlock(string peer, Guid area, Guid version, string hash, CancellationToken token)
     {
@@ -55,7 +88,7 @@ internal sealed class StorageFileSystem
     internal StorageArea CreateArea(string name, string policy)
     {
         name = StoragePath.Name(name);
-        if (policy is not ("capacity" or "balanced" or "protected" or "strict"))
+        if (!KnownPolicy(policy))
             throw new ArgumentException("Неизвестная политика PNT Storage.");
         return Change(meta =>
         {
@@ -66,6 +99,20 @@ internal sealed class StorageFileSystem
             return area;
         });
     }
+
+    internal StorageArea JoinArea(StorageArea area, string peer) => Change(meta =>
+    {
+        if (area.Id == Guid.Empty || area.Id == StorageMetadata.SystemArea || area.Fixed ||
+            StoragePath.Name(area.Name) != area.Name || !KnownPolicy(area.Policy))
+            throw new ArgumentException("Указана неверная пользовательская область Storage.");
+        var existing = meta.Areas().SingleOrDefault(value => StoragePath.Key(value.Name) == StoragePath.Key(area.Name) || value.Id == area.Id);
+        if (existing is not null && existing != area) throw new IOException("Имя или ID области Storage уже заняты.");
+        meta.AddArea(area);
+        meta.AllowPeer(peer, area.Id, true, sync: true);
+        return area;
+    });
+
+    static bool KnownPolicy(string policy) => policy is "capacity" or "balanced" or "protected" or "strict";
 
     internal void RemoveArea(string name) => Change(meta => { meta.RemoveArea(meta.Area(name)); return true; });
 
@@ -115,7 +162,10 @@ internal sealed class StorageFileSystem
         var area = Writable(meta, name);
         var target = Target(meta, area.Id, path);
         if (meta.Child(target.Parent.Id, target.Name) is not null) throw new IOException("Путь PNT Storage уже занят.");
-        return meta.Insert(area.Id, target.Parent.Id, target.Name, true);
+        var entry = meta.Insert(area.Id, target.Parent.Id, target.Name, true);
+        meta.RecordEntry(entry, identity);
+        meta.ReconcileIfShared(area.Id, identity);
+        return meta.Entry(entry.Id);
     });
 
     internal StorageEntry Move(string name, string from, string to) => Change(meta =>
@@ -129,7 +179,9 @@ internal sealed class StorageFileSystem
         for (Guid? ancestor = target.Parent.Id; ancestor is { } id; ancestor = meta.Entry(id).Parent)
             if (id == source.Id) throw new IOException("Перемещение создало бы цикл каталогов.");
         meta.Move(source, target.Parent.Id, target.Name);
-        return source with { Parent = target.Parent.Id, Name = target.Name };
+        meta.RecordEntry(source with { Parent = target.Parent.Id, Name = target.Name }, identity);
+        meta.ReconcileIfShared(area.Id, identity);
+        return meta.Entry(source.Id);
     });
 
     internal void Remove(string name, string path, bool recursive) => Change(meta =>
@@ -137,7 +189,10 @@ internal sealed class StorageFileSystem
         var area = Writable(meta, name);
         var entry = meta.Resolve(area.Id, StoragePath.Parse(path));
         if (entry.Parent is null) throw new IOException("Корень области PNT Storage защищён.");
+        var removed = identity is not null ? meta.Subtree(entry) : [];
         meta.Delete(entry, recursive);
+        foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);
+        meta.ReconcileIfShared(area.Id, identity);
         return true;
     });
 
@@ -253,9 +308,11 @@ internal sealed class StorageFileSystem
                 // The open handle identifies the file even across a concurrent rename or deletion.
                 var entry = draft.File is { } id ? meta.Entry(id) :
                     meta.Child(Folder(meta.Entry(draft.Parent)).Id, draft.Name) ??
-                    meta.Insert(draft.Area, draft.Parent, draft.Name, false);
-                return meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
+                    NewFile(meta, draft.Area, draft.Parent, draft.Name);
+                var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
                     draft.Base is { } parent ? [parent] : []);
+                meta.RecordVersion(draft.Area, version, identity);
+                return version;
             });
         }
         catch
@@ -265,6 +322,14 @@ internal sealed class StorageFileSystem
             catch (Microsoft.Data.Sqlite.SqliteException) { }
             throw;
         }
+    }
+
+    StorageEntry NewFile(StorageMetadata meta, Guid area, Guid parent, string name)
+    {
+        var entry = meta.Insert(area, parent, name, false);
+        meta.RecordEntry(entry, identity);
+        meta.ReconcileIfShared(area, identity);
+        return meta.Entry(entry.Id);
     }
 
     internal StorageVersion Copy(string name, string from, string to, Guid? version, CancellationToken token)
@@ -300,10 +365,12 @@ internal sealed class StorageFileSystem
         var target = Target(meta, area.Id, to);
         var entry = meta.Child(target.Parent.Id, target.Name);
         if (entry is not null && !restore) throw new IOException("Путь назначения уже занят.");
-        entry ??= meta.Insert(area.Id, target.Parent.Id, target.Name, false);
+        entry ??= NewFile(meta, area.Id, target.Parent.Id, target.Name);
         var current = meta.Versions(FileEntry(entry).Id).Where(value => value.Head).Select(value => value.Id).ToArray();
         if (current.Length > 1) throw new IOException("Сначала укажите, как разрешить конфликт в файле назначения.");
-        return meta.PublishCopy(entry, source, node, current);
+        var version = meta.PublishCopy(entry, source, node, current);
+        meta.RecordVersion(area.Id, version, identity);
+        return version;
     });
 
     internal StorageVersion Resolve(string name, string path, Guid chosen, CancellationToken token)
@@ -318,7 +385,9 @@ internal sealed class StorageFileSystem
             var heads = meta.Versions(entry.Id).Where(value => value.Head).Select(value => value.Id).Order().ToArray();
             if (heads.Length < 2 || !heads.Contains(chosen))
                 throw new IOException("Выберите одну из текущих конфликтующих версий.");
-            return meta.PublishCopy(entry, Select(meta, entry.Id, chosen), node, heads);
+            var version = meta.PublishCopy(entry, Select(meta, entry.Id, chosen), node, heads);
+            meta.RecordVersion(area.Id, version, identity);
+            return version;
         });
     }
 }

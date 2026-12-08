@@ -158,7 +158,7 @@ static class CommandLine
         Leaf("node maintenance done", "Завершить обслуживание.", dispatch:"cluster maintenance done");
         Group("forward", "Проброс TCP-портов через сеть PNT.");
         Group("ftp", "Файловый FTPS-шлюз к узлам кластера.");
-        Group("storage", "Локальное блочное хранилище PNT.");
+        Group("storage", "Распределённое блочное хранилище PNT.");
         Group("storage volume", "Физические области блочного хранилища.");
         Leaf("storage status", "Показать состояние локального хранилища, ёмкость и резервы.");
         Leaf("storage volume list", "Показать настроенные физические области.");
@@ -182,13 +182,19 @@ static class CommandLine
         Group("storage node", "Доступ узлов PNT к локальным областям Storage.");
         Leaf("storage node list", "Проверить возможности и доступность допущенных узлов.");
         Leaf("storage node admit", "Разрешить узлу чтение блоков указанной области.",
-            [("node_id", "ID узла PNT.")], [areaOption]);
+            [("node_id", "ID узла PNT.")], [areaOption], ["--sync"]);
         Leaf("storage node revoke", "Отозвать у узла право чтения области.",
             [("node_id", "ID узла PNT.")], [areaOption]);
+        Group("storage sync", "Обмен журналом Storage с допущенными узлами.");
+        var syncNodeOption = ("--node", "Ограничить операцию указанным узлом.", false);
+        Leaf("storage sync status", "Показать допущенных участников и известные границы журнала.", options: [syncNodeOption]);
+        Leaf("storage sync start", "Запросить недостающие операции журнала.", options: [syncNodeOption]);
         Leaf("storage area list", "Показать локально известные области.");
         Leaf("storage area status", "Показать настройки области.", [("area", "Имя области.")]);
         Leaf("storage area create", "Создать пользовательскую область.", [("name", "Имя области.")],
             [("--policy", "capacity, balanced, protected или strict.", false)]);
+        Leaf("storage area join", "Подключить пользовательскую область, предоставленную другим узлом.",
+            [("node_id", "Узел с областью."), ("area", "Имя области.")]);
         Leaf("storage area remove", "Исключить пустую пользовательскую область.",
             [("area", "Имя области.")], flags: ["--confirm"]);
         Leaf("storage ls", "Показать файлы и каталоги.", [("path?", "Путь к каталогу.")], [areaOption]);

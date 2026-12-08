@@ -14,6 +14,7 @@ internal sealed class StorageControl : IDisposable
     const string Authority = "authority.key";
     readonly string directory;
     readonly string node;
+    readonly X509Certificate2? identity;
     readonly string mountRoot;
     readonly object gate = new();
     readonly byte[]? authority;
@@ -23,10 +24,11 @@ internal sealed class StorageControl : IDisposable
     int active;
     bool stopped;
 
-    internal StorageControl(string data, string node)
+    internal StorageControl(string data, string node, X509Certificate2? identity = null)
     {
         directory = Path.Combine(data, "storage");
         this.node = node;
+        this.identity = identity;
         mountRoot = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT", "mount", "storage")
             : "/opt/pnt/storage";
@@ -80,7 +82,7 @@ internal sealed class StorageControl : IDisposable
             token.ThrowIfCancellationRequested();
             if (stopped || authority is null) throw new IOException(initializationError ?? "Служба PNT Storage недоступна.");
             var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
-            var localFiles = files ??= new StorageFileSystem(localBlocks, node);
+            var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity);
             active++;
             return (localBlocks, localFiles);
         }
@@ -96,6 +98,12 @@ internal sealed class StorageControl : IDisposable
         var core = Enter(token);
         try { return action(core.Files); }
         finally { Leave(); }
+    }
+
+    internal bool IsConfigured
+    {
+        get { lock (gate) return !stopped && authority is not null &&
+            (files is not null || File.Exists(Path.Combine(directory, "metadata", "storage.db"))); }
     }
 
     internal async Task Serve(Stream stream, Message request, CancellationToken token, StorageNetwork? network = null)
@@ -135,6 +143,19 @@ internal sealed class StorageControl : IDisposable
             {
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
                 value = await network.Discover(localFiles.Peers(), token);
+            }
+            else if (args is ["sync", "start", .. var syncOptions])
+            {
+                if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
+                value = await network.Sync(this, Option(syncOptions, "--node"), token);
+            }
+            else if (args is ["area", "join", var remoteNode, var remoteArea])
+            {
+                if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
+                var advertised = await network.Probe(remoteNode, token);
+                var area = advertised.Areas.SingleOrDefault(candidate => StoragePath.Key(candidate.Name) == StoragePath.Key(StoragePath.Name(remoteArea))) ??
+                    throw new DirectoryNotFoundException("Указанный узел не предоставил область Storage.");
+                value = localFiles.JoinArea(area, remoteNode);
             }
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
@@ -185,10 +206,17 @@ internal sealed class StorageControl : IDisposable
         if (args is ["scrub"]) return store.Scrub(cancellation: token);
         if (args is ["scrub", "--volume", var scrubId]) return store.Scrub(Id(scrubId), token);
         if (args is ["area", "list"]) return files.Areas();
+        if (args is ["sync", "status", .. var syncOptions])
+        {
+            var node = Option(syncOptions, "--node");
+            return files.SyncTargets().Where(peer => node is null || node == peer.Node)
+                .Select(peer => new { peer.Node, peer.Area, Streams = files.Streams(peer.Area, peer.Node) }).ToArray();
+        }
         if (args is ["node", "admit" or "revoke", var member, .. var membership])
         {
-            var membershipArea = Area(membership);
-            files.AllowPeer(member, membershipArea, args[1] == "admit");
+            var sync = membership.Contains("--sync", StringComparer.Ordinal);
+            var membershipArea = Area(membership.Where(arg => arg != "--sync").ToArray());
+            files.AllowPeer(member, membershipArea, args[1] == "admit", sync);
             return files.Peers(membershipArea);
         }
         if (args is ["area", "status", var area]) return files.Area(area);
