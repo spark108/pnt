@@ -12,18 +12,23 @@ namespace Pnt;
 record CachedComponent(string Name, string Sha256, long Size, string Publisher, byte[] Certificate, byte[] Signature);
 record ComponentOffer(string Sha256, long Size, CachedComponent? Component);
 
-sealed partial class ComponentCache(Store db, X509Certificate2 certificate, string? directory = null)
+sealed partial class ComponentCache(Store db, X509Certificate2 certificate, string? directory = null) : IDisposable
 {
     internal const string Info = "component-info";
     internal const string Download = "component-download";
+    internal const string Catalog = "component-catalog";
     internal const long MaxSize = 2L * 1024 * 1024 * 1024;
     readonly RouteTransport routes = new(db, certificate);
     readonly string self = Certificate.Id(certificate);
     readonly SemaphoreSlim downloads = new(4);
-    string DirectoryPath => directory ?? Path.Combine(App.ConfigDir, "components");
+    readonly Lazy<DirectoryInfo> workspace = new(() => Directory.CreateTempSubdirectory("pnt-distribution-"));
+    bool UsesStorage => directory is null;
+    static string LegacyDirectory => Path.Combine(App.ConfigDir, "components");
+    string DirectoryPath => directory ?? workspace.Value.FullName;
     string Blob(string sha) => Path.Combine(DirectoryPath, sha + ".blob");
-    string Manifest(string name) =>
-        Path.Combine(DirectoryPath, Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(name))).ToLowerInvariant() + ".json");
+    string Manifest(string name) => ManifestPath(DirectoryPath, name);
+    static string ManifestPath(string folder, string name) =>
+        Path.Combine(folder, Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(name))).ToLowerInvariant() + ".json");
 
     [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,119}$", RegexOptions.CultureInvariant)]
     private static partial Regex ComponentName();
@@ -34,6 +39,7 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
 
     void Prepare()
     {
+        if (UsesStorage) { _ = workspace.Value; return; }
         if (OperatingSystem.IsWindows())
         {
             if (directory is null) ProxyDependency.PrepareWindowsDirectory(DirectoryPath);
@@ -52,7 +58,7 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
     static byte[] Payload(CachedComponent component) =>
         JsonSerializer.SerializeToUtf8Bytes(new { component.Name, component.Sha256, component.Size, component.Publisher }, App.Json);
 
-    bool Valid(CachedComponent? component)
+    internal bool Valid(CachedComponent? component)
     {
         if (component is null || !NameIsValid(component.Name) || !HashIsValid(component.Sha256) || !SizeIsValid(component.Size) ||
             component.Certificate is not { Length: > 0 and <= 4096 } || component.Signature is not { Length: > 0 and <= 256 }) return false;
@@ -70,11 +76,11 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
         catch (CryptographicException) { return false; }
     }
 
-    CachedComponent? ReadManifest(string name)
+    CachedComponent? ReadManifest(string name, string? folder = null)
     {
         try
         {
-            var path = Manifest(name);
+            var path = folder is null ? Manifest(name) : ManifestPath(folder, name);
             if (!File.Exists(path) || new FileInfo(path).Length > 16_384) return null;
             var candidate = JsonSerializer.Deserialize<CachedComponent>(File.ReadAllBytes(path), App.Json);
             return candidate?.Name == name && Valid(candidate) ? candidate : null;
@@ -156,11 +162,18 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
         if (!NameIsValid(name)) throw new ArgumentException("Недопустимое имя компонента PNT.");
         await using var input = Open(file);
         if (!SizeIsValid(input.Length)) throw new IOException("Недопустимый размер компонента PNT.");
+        if (UsesStorage)
+        {
+            var hash = Convert.ToHexStringLower(await SHA256.HashDataAsync(input, token));
+            if (expectedHash is not null && expectedHash != hash) throw new IOException("Контрольная сумма дистрибутива PNT не совпала.");
+            var distribution = Sign(name, hash, input.Length);
+            input.Position = 0;
+            await CommitToStorage(distribution, input, token);
+            return distribution;
+        }
         var sha = await Save(input, expectedHash, input.Length, MaxSize, token);
-        using var key = certificate.GetECDsaPrivateKey() ?? throw new IOException("Сертификат узла не позволяет подписать компонент.");
-        var manifest = new CachedComponent(name, sha, input.Length, self, certificate.RawData, []);
-        manifest = manifest with { Signature = key.SignData(Payload(manifest), HashAlgorithmName.SHA256) };
-        StoreManifest(manifest);
+        var manifest = Sign(name, sha, input.Length);
+        await Commit(manifest, token);
         return manifest;
     }
 
@@ -169,16 +182,29 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
     {
         sha = sha.ToLowerInvariant();
         if (!HashIsValid(sha)) throw new ArgumentException("Недопустимая контрольная сумма компонента PNT.");
+        if (UsesStorage)
+        {
+            if (await TryLoadDistribution(null, sha, limit, token) is not null) return Blob(sha);
+            var legacySize = LegacySize(sha);
+            if (legacySize is > 0 and <= MaxSize && legacySize <= limit &&
+                await ImportLegacy(Sign("sha256-" + sha, sha, legacySize), token)) return Blob(sha);
+        }
         if (await IsLocal(sha, null, token)) return Blob(sha);
         if (await Find(null, sha, limit, token) is not null) return Blob(sha);
         await using var stream = await origin(token);
         await Save(stream, sha, null, limit, token);
+        if (UsesStorage) await Commit(Sign("sha256-" + sha, sha, Size(sha)), token);
         return Blob(sha);
     }
 
     internal async Task<string?> GetNamed(string name, CancellationToken token)
     {
         if (!NameIsValid(name)) throw new ArgumentException("Недопустимое имя компонента PNT.");
+        if (UsesStorage)
+        {
+            if (await TryLoadDistribution(name, null, MaxSize, token) is { } stored) return Blob(stored.Sha256);
+            if (ReadManifest(name, LegacyDirectory) is { } legacy && await ImportLegacy(legacy, token)) return Blob(legacy.Sha256);
+        }
         if (ReadManifest(name) is { } local && await IsLocal(local.Sha256, local.Size, token)) return Blob(local.Sha256);
         return await Find(name, null, MaxSize, token) is { } remote ? Blob(remote) : null;
     }
@@ -236,7 +262,8 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
                         if (reply.Type != "component-data") continue;
                         await Save(peer.Stream, offer.Sha256, offer.Size, limit, transfer.Token);
                     }
-                    if (manifest is not null && name is not null) StoreManifest(manifest);
+                    if (manifest is not null && name is not null) await CommitDownloaded(manifest, token);
+                    else if (UsesStorage) await CommitDownloaded(Sign("sha256-" + offer.Sha256, offer.Sha256, offer.Size), token);
                     return offer.Sha256;
                 }
                 catch (Exception e) when (!token.IsCancellationRequested &&
@@ -254,12 +281,20 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
 
     internal async Task Serve(Stream stream, Message request, CancellationToken token)
     {
+        if (request.Type == Catalog && UsesStorage && storage is { IsConfigured: true } core)
+        {
+            var catalog = core.UseFiles(files => files.DistributionCatalog(), token).Where(component => Valid(component)).ToArray();
+            await Peer.Send(stream, new Message(Catalog, RequestId: request.RequestId,
+                StoreData: JsonSerializer.SerializeToElement(catalog, App.Json)), token);
+            return;
+        }
         if (request.Type == Info)
         {
-            var component = NameIsValid(request.Name) ? ReadManifest(request.Name!) : null;
+            var component = NameIsValid(request.Name) ? ServedDistribution(request.Name, null)?.Manifest ??
+                ReadManifest(request.Name!, UsesStorage ? LegacyDirectory : null) : null;
             var sha = component?.Sha256 ?? request.Host;
             var size = HashIsValid(sha) ? StoredSize(sha!) : 0;
-            if (size == 0 && HashIsValid(sha)) size = Size(sha!);
+            if (size == 0 && HashIsValid(sha)) size = UsesStorage ? LegacySize(sha!) : Size(sha!);
             if (SizeIsValid(size) && (component is null || component.Size == size))
             {
                 await Peer.Send(stream, new Message("component-offer", RequestId: request.RequestId,
@@ -274,9 +309,9 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
                 lifetime.CancelAfter(TimeSpan.FromMinutes(5));
                 if (await SendStorageComponent(request.Host!, stream, request, lifetime.Token)) return;
-                if (SizeIsValid(Size(request.Host!)))
+                if (SizeIsValid(UsesStorage ? LegacySize(request.Host!) : Size(request.Host!)))
                 {
-                    await using var file = Open(Blob(request.Host!));
+                    await using var file = Open(UsesStorage ? LegacyBlob(request.Host!) : Blob(request.Host!));
                     await Peer.Send(stream, new Message("component-data", RequestId: request.RequestId), lifetime.Token);
                     await file.CopyToAsync(stream, lifetime.Token);
                     await stream.FlushAsync(lifetime.Token);
@@ -286,5 +321,13 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
             finally { downloads.Release(); }
         }
         await Peer.Send(stream, new Message("component-missing", RequestId: request.RequestId), token);
+    }
+
+    public void Dispose()
+    {
+        if (!UsesStorage || !workspace.IsValueCreated) return;
+        try { workspace.Value.Delete(recursive: true); }
+        catch (IOException error) { Console.Error.WriteLine("pnt: distribution cleanup: " + error.Message); }
+        catch (UnauthorizedAccessException error) { Console.Error.WriteLine("pnt: distribution cleanup: " + error.Message); }
     }
 }

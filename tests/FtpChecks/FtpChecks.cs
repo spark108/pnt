@@ -202,6 +202,63 @@ static class FtpChecks
             Assert(componentBytes.ToArray().SequenceEqual(content),"The bootstrap component changed in Storage");
             Console.WriteLine("PASS: signed bootstrap component in system, reopen and download without the legacy blob.");
 
+            var distributionName="pnt-release-"+revision+"-linux-x64-debian13-offline";
+            var bytesBefore=otherStorage.UseFiles(files=>files.UniqueBytes(),stop.Token);
+            CachedComponent signedDistribution;
+            using(var distribution=new ComponentCache(stores[0],certs[0]))
+            {
+                distribution.BindStorage(otherStorage);
+                signedDistribution=await distribution.Publish(distributionName,artifact,stop.Token);
+                var record=otherStorage.UseFiles(files=>files.Distribution(distributionName,signedDistribution.Sha256),stop.Token);
+                Assert(record?.Path.StartsWith(StorageFileSystem.DistributionRoot+"releases/",StringComparison.Ordinal)==true,
+                    "Distribution is absent from the system area.");
+                var legacyDirectory=Path.Combine(directory,"distribution-legacy");
+                using var legacy=new ComponentCache(stores[0],certs[0],legacyDirectory);
+                var old=await legacy.Publish("fixture-migrated-component",artifact,stop.Token);
+                Assert(await distribution.MigrateDistribution(stop.Token,legacyDirectory)==1 && !Directory.EnumerateFiles(legacyDirectory).Any(),
+                    "Verified legacy distribution was not retired after migration.");
+                Assert(otherStorage.UseFiles(files=>files.Distribution(old.Name,old.Sha256),stop.Token) is not null,
+                    "Legacy distribution was removed before the Storage copy was readable.");
+            }
+            using(var listener=new TcpListener(IPAddress.Loopback,0))
+            {
+                listener.Start();
+                var port=((IPEndPoint)listener.LocalEndpoint).Port;
+                var handle=typeof(Service).GetMethod("Handle",BindingFlags.NonPublic|BindingFlags.Instance)!;
+                async Task AcceptStorage()
+                {
+                    using var socket=await listener.AcceptTcpClientAsync(stop.Token);
+                    await (Task)handle.Invoke(services[0],[socket])!;
+                }
+                var upload=AcceptStorage();
+                using(var input=new MemoryStream(content))
+                    await StorageControl.PutDistribution(otherStoragePath,certs[0],signedDistribution,input,stop.Token,port);
+                await upload;
+                var download=AcceptStorage();
+                using var result=new MemoryStream();
+                var verified=await StorageControl.GetDistribution(otherStoragePath,certs[0],distributionName,null,
+                    (_,input)=>input.CopyToAsync(result,stop.Token),stop.Token,port);
+                await download;
+                Assert(verified?.Sha256==signedDistribution.Sha256 && result.ToArray().SequenceEqual(content),
+                    "Authenticated local distribution IPC did not return the committed bytes.");
+            }
+            string exported;
+            var distributionRoot=Directory.CreateDirectory(Path.Combine(directory,"distribution-node")).FullName;
+            var distributionVolume=Directory.CreateDirectory(Path.Combine(directory,"distribution-volume")).FullName;
+            using var cloneStorage=new StorageControl(distributionRoot,ids[2],certs[2]);
+            await AddVolume(cloneStorage,distributionRoot,distributionVolume);
+            using(var distribution=new ComponentCache(stores[2],certs[2]))
+            {
+                distribution.BindStorage(cloneStorage);
+                exported=await distribution.GetNamed(distributionName,stop.Token) ?? throw new IOException("Storage clone not found.");
+                Assert((await File.ReadAllBytesAsync(exported,stop.Token)).SequenceEqual(content),"Routed clone changed distribution data.");
+                Assert(cloneStorage.UseFiles(files=>files.Distribution(distributionName,signedDistribution.Sha256),stop.Token) is not null,
+                    "Receiver did not store the clone in its system area.");
+            }
+            Assert(!File.Exists(exported),"Distribution export survived the transfer scope.");
+            Assert(otherStorage.UseFiles(files=>files.UniqueBytes(),stop.Token)==bytesBefore,"A second name duplicated the physical distribution blocks.");
+            Console.WriteLine("PASS: system distribution publication, authenticated routed clone, block deduplication and temporary export cleanup.");
+
             var evacuated=RandomNumberGenerator.GetBytes(40_001);
             var unique=await storage.UseFilesAsync(files=>files.Write("general","/evacuated.bin",new MemoryStream(evacuated),null,stop.Token),stop.Token);
             var uniqueHash=Convert.ToHexStringLower(SHA256.HashData(evacuated));

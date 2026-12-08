@@ -86,7 +86,8 @@ static class Management
             await using (var input = File.OpenRead(path))
                 digest = Convert.ToHexString(await SHA256.HashDataAsync(input, deadline.Token)).ToLowerInvariant();
             var name = "pnt-install-" + digest;
-            await new ComponentCache(db, cert).Publish(name, path, deadline.Token, expectedHash: digest);
+            using var distribution = new ComponentCache(db, cert);
+            await distribution.Publish(name, path, deadline.Token, expectedHash: digest);
             command += " --cached-package " + name;
         }
         return await RemoteCommands.Run(db, cert, best.Node.Id, command, true);

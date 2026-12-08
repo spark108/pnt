@@ -62,6 +62,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
               FROM vfs_entries e WHERE NOT EXISTS(SELECT 1 FROM vfs_entry_births b WHERE b.entry=e.id)
             """, ("$created", App.Now));
         InitializeJournal();
+        InitializeDistribution();
         Execute("DELETE FROM vfs_drafts WHERE NOT EXISTS(SELECT 1 FROM vfs_incoming_manifests m WHERE m.id=vfs_drafts.id)");
     }
 

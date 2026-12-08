@@ -495,8 +495,7 @@ static class ProxyDependency
     {
         if (cache is not null)
         {
-            var path = await cache.GetPinned(hash, 32 * 1024 * 1024, ct => Download(url, ct), token);
-            return File.OpenRead(path);
+            return await cache.OpenPinned(hash, 32 * 1024 * 1024, ct => Download(url, ct), token);
         }
         var input = await Download(url, token);
         try

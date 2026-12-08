@@ -492,6 +492,8 @@ internal sealed partial class StorageFileSystem
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
                     draft.Base is { } parent ? [parent] : []);
+                if (component is not null && path.StartsWith(DistributionRoot, StringComparison.Ordinal))
+                    meta.RecordDistribution(path, component);
                 meta.RecordVersion(draft.Area, version, identity);
                 return version;
             });

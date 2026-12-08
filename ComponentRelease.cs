@@ -33,7 +33,7 @@ static class ComponentRelease
     internal static async Task<int> Command(Store db, X509Certificate2 certificate, string[] args)
     {
         LocalAccess.DemandAdministrator();
-        var cache = new ComponentCache(db, certificate);
+        using var cache = new ComponentCache(db, certificate);
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(args is ["release-seed", _] ? 30 : 8));
         if (args is ["release-resolve", var release, var platform, var archive])
         {
@@ -202,6 +202,11 @@ static class ComponentRelease
             case ["verify", var path, var target, var revision]:
                 if (!ReleaseKit.LinuxTargets.Contains(target)) throw new ArgumentException("Укажите поддерживаемую платформу Debian.");
                 ReleaseKit.InspectLinux(path, target, ResolveRevision(revision));
+                return 0;
+            case ["verify-complete", var path, var target, var revision]:
+                if (!ReleaseKit.LinuxTargets.Contains(target)) throw new ArgumentException("Укажите поддерживаемую платформу Debian.");
+                if (!ReleaseKit.InspectLinux(path, target, ResolveRevision(revision), requireTarget: true).Complete)
+                    throw new InvalidDataException("Комплект не содержит всех зависимостей Debian.");
                 return 0;
             default: throw new ArgumentException("Недопустимая операция с комплектом PNT.");
         }

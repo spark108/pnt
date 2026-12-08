@@ -53,10 +53,34 @@ function Move-Managed([string]$From,[string]$To){
 }
 function Remove-Managed([string]$Path){
     if(-not $Path -or -not (Test-Path -LiteralPath $Path)){return}
-    $resolved=[IO.Path]::GetFullPath($Path);$base=[IO.Path]::GetFullPath($root).TrimEnd('\')+'\'
+    $resolved=[IO.Path]::GetFullPath($Path);$base=[IO.Path]::GetFullPath($root).TrimEnd('\')
     $name=Split-Path $resolved -Leaf
-    if(-not $resolved.StartsWith($base,[StringComparison]::OrdinalIgnoreCase) -or ($name -notlike 'build-*' -and $name -notlike 'app-backup-*')){throw 'Refusing cleanup outside PNT build/backup directories.'}
+    if((Split-Path $resolved -Parent) -ne $base -or $name -notmatch '^(build|app-backup|app-failed)-[a-f0-9]{32}$'){
+        throw 'Refusing cleanup outside the current PNT update directories.'
+    }
+    if((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){return}
     Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
+    if(-not (Test-Path -LiteralPath $resolved)){return}
+    # The CLI that launched the installer may still have the previous executable open.
+    $retry=@'
+$root=Join-Path $env:ProgramData 'PNT'
+$name='PNT_MANAGED_NAME'
+if($name -notmatch '^(build|app-backup|app-failed)-[a-f0-9]{32}$'){exit 1}
+$candidate=[IO.Path]::GetFullPath((Join-Path $root $name))
+if((Split-Path $candidate -Parent) -ne [IO.Path]::GetFullPath($root)){exit 1}
+for($attempt=0;$attempt -lt 24;$attempt++){
+    $item=Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+    if(-not $item){exit 0}
+    if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){exit 1}
+    Remove-Item -LiteralPath $candidate -Recurse -Force -ErrorAction SilentlyContinue
+    if(-not (Test-Path -LiteralPath $candidate)){exit 0}
+    Start-Sleep -Seconds 5
+}
+exit 1
+'@
+    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($retry.Replace('PNT_MANAGED_NAME',$name)))
+    try{Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-EncodedCommand',$encoded) -ErrorAction Stop}
+    catch{Write-Output ('Deferred cleanup could not be started: '+$_.Exception.Message)}
 }
 try {
     $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -103,7 +127,7 @@ try {
     if($Operation -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid operation ID'}
     $progress=Join-Path $operations "$Operation.progress";$result=Join-Path $operations "$Operation.result"
     $state=Join-Path $operations "$Operation.stage"
-    $lock=$null;$temp=$null;$backup=$null;$stopped=$false;$maintenance=$false;$success=$false;$createdService=$false;$installedApp=$false
+    $lock=$null;$temp=$null;$backup=$null;$failed=$null;$stopped=$false;$maintenance=$false;$success=$false;$createdService=$false;$installedApp=$false
     try{
         if($SourcesReady){
             if($Action -ne 'update' -or -not $UpdateLock -or $UpdateLock.Name -ne (Join-Path $root 'maintenance.lock')){throw 'Invalid update handoff.'}
@@ -128,6 +152,7 @@ try {
             try{$ErrorActionPreference='Continue';& $exe @fetch;$found=$LASTEXITCODE -eq 0}
             finally{$ErrorActionPreference=$previous}
             if($found){$cachedArchive=$archive}
+            elseif($EventId){throw 'The rollout kit is unavailable in PNT Storage. The installed version has been kept.'}
         }
         if($cachedArchive){
             Begin-Stage 'Staging the cached PNT release' 5
@@ -135,6 +160,10 @@ try {
             $releaseRevision=[IO.File]::ReadAllText((Join-Path $kit 'revision')).Trim()
             if($releaseRevision -notmatch '^[a-f0-9]{40}$' -or !(Test-Path -LiteralPath (Join-Path $kit 'pnt.exe') -PathType Leaf)){
                 throw 'Incomplete Windows PNT release kit.'
+            }
+            if($EventId){
+                $expected=& $exe cache release-version $EventId
+                if($LASTEXITCODE -ne 0 -or $releaseRevision -ne $expected){throw 'Kit revision differs from the update announcement.'}
             }
             New-Item -ItemType Directory $build | Out-Null
             Copy-Item -LiteralPath (Join-Path $kit 'pnt.exe') -Destination $build
@@ -219,7 +248,7 @@ try {
         if(Test-Path $app){$backup=Join-Path $root ('app-backup-'+$Operation);Move-Managed $app $backup}
         Move-Managed $build $app;$installedApp=$true
         Native $exe -Arguments @('_prepare-access')
-        if($kit -and $Action -eq 'install'){
+        if($kit -and ($Action -eq 'install' -or !(Test-Path -LiteralPath (Join-Path $source '.git')))){
             $source=Join-Path $root 'deployment'
             New-Item -ItemType Directory -Force $source,(Join-Path $source 'deploy') | Out-Null
             foreach($relative in @('pnt.bat','deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1')){
@@ -259,13 +288,14 @@ try {
                 if(Test-Path $app){$failed=Join-Path $root ('app-failed-'+$Operation);Move-Managed $app $failed}
                 Move-Managed $backup $app
             }
-            elseif($Action -eq 'install' -and $installedApp -and (Test-Path $app)){Move-Managed $app (Join-Path $root ('app-failed-'+$Operation))}
+            elseif($Action -eq 'install' -and $installedApp -and (Test-Path $app)){$failed=Join-Path $root ('app-failed-'+$Operation);Move-Managed $app $failed}
             if($stopped){Start-Service PNT -ErrorAction SilentlyContinue}
             if($maintenance -and (Test-Path $exe)){try{Native $exe -Arguments @('node','maintenance','done')}catch{Write-Output $_.Exception.Message}}
         }
         if($lock){$lock.Dispose()}
         Remove-Managed $temp
         if($success){Remove-Managed $backup}
+        elseif(!$backup -or !(Test-Path -LiteralPath $backup)){Remove-Managed $failed}
         [IO.File]::WriteAllText($result,$(if($success){'0'}else{'1'}))
     }
 }catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}

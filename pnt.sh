@@ -161,7 +161,12 @@ prepare_cached_runtime() {
 stage_kit() {
     KIT_DIR=$TEMP_DIR/kit
     install -d -m 700 "$KIT_DIR" "$TEMP_DIR/build"
-    tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR"
+    runtime_packages
+    if runtime_installed; then
+        tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR" pnt pnt.sh deploy/pnt.service deploy/operation-ui.sh revision
+    else
+        tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR"
+    fi
     [ -s "$KIT_DIR/pnt" ] && [ -f "$KIT_DIR/deploy/pnt.service" ] && [ -f "$KIT_DIR/pnt.sh" ] &&
         [ -f "$KIT_DIR/deploy/operation-ui.sh" ] || die 'Incomplete Linux release kit.'
     RELEASE_COMMIT=$(cat "$KIT_DIR/revision")
@@ -371,12 +376,40 @@ remote_install_target() {
     esac
 }
 
+build_remote_kit() (
+    set -eu
+    [ "$(debian_target)" = "$target" ] || exit 1
+    install_dependencies || exit 1
+    sources="$TEMP_DIR/initiator-source"
+    install -d -m 755 -o "$(invoker)" "$sources"
+    as_invoker git -C "$sources" init -q || exit 1
+    as_invoker git -C "$sources" fetch --depth 1 "$REPOSITORY" "$revision" || exit 1
+    as_invoker git -C "$sources" checkout -q --detach FETCH_HEAD || exit 1
+    [ "$(as_invoker git -C "$sources" rev-parse HEAD)" = "$revision" ] || exit 1
+    SCRIPT_DIR=$sources
+    if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
+    publish_source || exit 1
+    dependencies=$TEMP_DIR/runtime-kit
+    install -d -m 755 "$dependencies"
+    download_kit_dependencies "$dependencies" || exit 1
+    "$BIN" _release-kit pack "$archive" "$revision" "$target" "$TEMP_DIR/build/pnt" "$sources" "$dependencies/apt" || exit 1
+    "$BIN" _release-kit verify-complete "$archive" "$target" "$revision" || exit 1
+    name="pnt-release-$revision-$target-offline"
+    "$BIN" cache publish "$name" "$archive" || exit 1
+    rm -f -- "$archive"
+    "$BIN" cache fetch "$name" "$archive" || exit 1
+)
+
 prepare_remote_package() {
     remote_install_target
     archive=$TEMP_DIR/remote.tar.gz
     case "$PACKAGE_SOURCE" in
         --package)
-            cp -- "$PACKAGE_FILE" "$archive"
+            "$BIN" _release-kit verify "$PACKAGE_FILE" "$target"
+            digest=$(sha256sum < "$PACKAGE_FILE" | cut -d ' ' -f1)
+            name="pnt-install-$digest"
+            "$BIN" cache publish "$name" "$PACKAGE_FILE"
+            "$BIN" cache fetch "$name" "$archive"
             ;;
         --cached-package)
             "$BIN" cache fetch "$PACKAGE_FILE" "$archive"
@@ -386,11 +419,19 @@ prepare_remote_package() {
         *)
             if revision=$("$BIN" cache release-get announced "$target" "$archive") &&
                 "$BIN" _release-kit verify "$archive" "$target" "$revision"; then
-                printf '%s\n' 'Комплект объявленной версии получен из кэша PNT.'
+                printf '%s\n' 'Комплект объявленной версии получен из PNT Storage.'
                 return
             fi
-            "$BIN" cache release-resolve installed "$target" "$archive" ||
+            revision=$("$BIN" --version | sed -n 's/.*+\([a-f0-9]\{40\}\)$/\1/p')
+            [ -n "$revision" ] || die 'Не удалось определить установленную версию PNT.'
+            if "$BIN" cache release-get "$revision" "$target" "$archive" &&
+                "$BIN" _release-kit verify-complete "$archive" "$target" "$revision"; then return; fi
+            rm -f -- "$archive"
+            if build_remote_kit; then return; fi
+            rm -f -- "$archive"
+            "$BIN" cache release-resolve "$revision" "$target" "$archive" ||
                 die "Не удалось получить комплект $target. Укажите проверенный архив через --package."
+            "$BIN" _release-kit verify-complete "$archive" "$target" "$revision"
             return
             ;;
     esac
@@ -399,23 +440,22 @@ prepare_remote_package() {
 
 send_remote_package() {
     digest=$(sha256sum < "$archive" | cut -d ' ' -f1)
-    staging=$(remote_ssh 'umask 077; mktemp -d /tmp/pnt-package.XXXXXXXX')
-    printf '%s\n' "$staging" | grep -Eq '^/tmp/pnt-package\.[a-zA-Z0-9]{8}$' || die 'Недопустимый путь временного каталога на сервере.'
+    staging=$(remote_ssh 'umask 077; mktemp -d /var/tmp/pnt-package.XXXXXXXX')
+    printf '%s\n' "$staging" | grep -Eq '^/var/tmp/pnt-package\.[a-zA-Z0-9]{8}$' || die 'Недопустимый путь временного каталога на сервере.'
     REMOTE_STAGE=$staging
     remote_ssh "umask 077; cat > '$staging/release.tar.gz'" < "$archive"
-    tar -czf - -C "$SCRIPT_DIR" pnt.sh deploy/operation-ui.sh > "$TEMP_DIR/bootstrap.tar.gz"
     remote_ssh "
         set -eu
         cd '$staging'
         printf '%s  release.tar.gz\n' '$digest' | sha256sum --check --status
-        tar -xzf -
+        tar --no-same-owner --no-same-permissions -xzf release.tar.gz pnt.sh deploy/operation-ui.sh
         touch /etc/default/pnt
         sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt
         printf '%s\n' 'PNT_ADVERTISE_IP=$remote_ip' >> /etc/default/pnt
         action=install
         if [ -x /usr/local/bin/pnt ]; then action=update; fi
         sh ./pnt.sh \"\$action\" --package '$staging/release.tar.gz'
-    " < "$TEMP_DIR/bootstrap.tar.gz"
+    " </dev/null
 }
 
 install_remote() {
@@ -541,6 +581,9 @@ worker() {
             step 'Комплект обновления получен из PNT' stage_kit "$TEMP_DIR/release.tar.gz"
             update_local
             return
+        fi
+        if [ -n "$EVENT_ID" ]; then
+            die 'Комплект волны недоступен в PNT Storage. Работающая версия сохранена.'
         fi
         step 'Исходники обновлены из GitHub' refresh_update_sources
         rmdir "$TEMP_DIR"

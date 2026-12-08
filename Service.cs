@@ -137,13 +137,18 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request)
+        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or StorageControl.DistributionRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == StorageControl.DistributionRequest)
+            {
+                if (Storage is { } distribution) await distribution.ServeDistribution(peer.Stream, request, components, stop.Token);
+                else await Peer.Send(peer.Stream, new Message("error", Error: "Локальное хранилище PNT недоступно."));
+            }
             else if (request.Type == StorageControl.Request)
             {
                 if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token, storageNetwork);
@@ -275,7 +280,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
-            case ComponentCache.Info or ComponentCache.Download when routed:
+            case ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog when routed:
                 await components.Serve(stream, request, stop.Token);
                 break;
             case StorageNetwork.Request when routed && Storage is { } storage:
@@ -323,7 +328,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or StorageNetwork.Request))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or StorageNetwork.Request))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }

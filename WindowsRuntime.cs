@@ -19,7 +19,9 @@ internal static class WindowsRuntime
         var token = deadline.Token;
         using var identity = GetIdentity();
         using var members = Connect(identity);
-        var cache = members is null ? null : new ComponentCache(members, identity!);
+        // A new installer may prepare drivers while the previous core is still running.
+        using var cache = members is not null && await StorageControl.DistributionAvailable(identity!, token)
+            ? new ComponentCache(members, identity!) : null;
         await EnsureWinFsp(workspace, cache, token);
         await WindowsTapInstaller.PrepareDriver(cache, token);
     }
