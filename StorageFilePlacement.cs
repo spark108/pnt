@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Pnt;
 
-internal record StorageReplicaItem(Guid Version, StorageExtent Extent);
+internal record StorageReplicaItem(Guid Version, StorageExtent Extent, Guid File);
 internal record StorageReplicaRun(string Area, int Checked, int Saved, int Unavailable, int Insufficient, string? Error);
 
 internal sealed partial class StorageFileSystem
@@ -22,7 +22,6 @@ internal sealed partial class StorageFileSystem
             {
                 var peers = ReadMetadata(meta => meta.Peers(area.Id));
                 if (peers.Length == 0 && !repair) continue;
-                var target = area.Policy switch { "capacity" => 1, "protected" => 3, _ => 2 };
                 var file = path is null ? (Guid?)null : FileEntry(ReadMetadata(meta => meta.Resolve(area.Id, StoragePath.Parse(path)))).Id;
                 var candidates = ReadMetadata(meta => meta.ReplicaBatch(area.Id, file));
                 var checkedBlocks = 0;
@@ -32,6 +31,7 @@ internal sealed partial class StorageFileSystem
                 string? error = null;
                 foreach (var item in candidates)
                 {
+                    var target = ReadMetadata(meta => meta.Policy(area, item.File)).Target;
                     byte[]? local;
                     var block = new StorageBlockId(area.Id, item.Extent.Hash);
                     try { local = blocks.Read(block, token); }

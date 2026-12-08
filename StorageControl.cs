@@ -258,6 +258,13 @@ internal sealed class StorageControl : IDisposable
         if (args is ["gc", .. var gc] && gc.Contains("--dry-run") && !gc.Contains("--temporary"))
             return files.GcPlan(Option(gc.Where(value => value != "--dry-run").ToArray(), "--area"));
         if (args is ["area", "list"]) return files.Areas();
+        if (args is ["policy", "show", var policyArea, .. var showPolicy])
+            return files.Policy(policyArea, Option(showPolicy, "--path") ?? "/");
+        if (args is ["policy", "set", var setArea, var storagePolicy, .. var setPolicy])
+            return files.SetPolicy(setArea, Option(setPolicy, "--path") ?? "/", StoragePolicy.For(storagePolicy,
+                OptionInteger(setPolicy, "--minimum"), OptionInteger(setPolicy, "--target")));
+        if (args is ["policy", "clear", var clearArea, .. var clearPolicy])
+            return files.SetPolicy(clearArea, Option(clearPolicy, "--path") ?? throw new ArgumentException("Укажите --path."), null);
         if (args is ["sync", "status", .. var syncOptions])
         {
             var node = Option(syncOptions, "--node");

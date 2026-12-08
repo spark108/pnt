@@ -46,6 +46,9 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             CREATE TABLE IF NOT EXISTS vfs_peer_read(
               node TEXT NOT NULL, area TEXT NOT NULL REFERENCES vfs_areas(id) ON DELETE CASCADE,
               PRIMARY KEY(node,area)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS vfs_policies(
+              entry TEXT PRIMARY KEY REFERENCES vfs_entries(id) ON DELETE CASCADE,
+              mode TEXT NOT NULL, minimum INTEGER NOT NULL, target INTEGER NOT NULL);
             """);
         AddArea(new(SystemArea, "system", "protected", true));
         AddArea(new(General, "general", "balanced", true));

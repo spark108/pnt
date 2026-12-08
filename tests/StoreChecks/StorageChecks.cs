@@ -227,6 +227,18 @@ static class StorageChecks
         payload[^1] = 99;
         using var input = new MemoryStream(payload);
         var original = await files.Write("projects", path, input, null, default);
+        files.SetPolicy("projects", "/Reports", StoragePolicy.For("strict", 3));
+        Require(files.Policy("projects", path) is { Mode: "strict", Minimum: 3, Target: 3 }, "Directory policy was not inherited.");
+        try
+        {
+            await files.Write("projects", path, new MemoryStream([48]), original.Id, default);
+            throw new Exception("The strict placement minimum was bypassed.");
+        }
+        catch (IOException) { }
+        Require(files.Open("projects", path).Version.Id == original.Id, "Unconfirmed write changed the visible version.");
+        Reject(() => files.SetPolicy("system", "/", StoragePolicy.For("capacity")));
+        Require(files.SetPolicy("projects", "/Reports", null) is { Mode: "balanced", Minimum: 1, Target: 2 },
+            "Clearing the override did not restore the area policy.");
         var pinned = files.Open("projects", path);
         Require(Read(pinned, StorageChunker.Maximum - 3, 131).SequenceEqual(payload[^131..]), "Range read crossed the wrong block boundary.");
         using var broken = new BrokenRead();

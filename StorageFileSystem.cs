@@ -126,11 +126,26 @@ internal sealed partial class StorageFileSystem
         return area;
     }
 
-    static void RequireLocalPlacement(StorageArea area)
+    static void RequireLocalPlacement(StoragePolicy policy)
     {
-        if (area.Policy == "strict")
-            throw new IOException("Для публикации в области Strict нужны подтверждения реплик.");
+        if (policy.Minimum > 1)
+            throw new IOException("Для публикации по политике нужны подтверждения реплик. Используйте потоковую запись.");
     }
+
+    internal StoragePolicy Policy(string name, string path) => ReadMetadata(meta =>
+    {
+        var area = meta.Area(name);
+        return meta.Policy(area, meta.Resolve(area.Id, StoragePath.Parse(path)).Id);
+    });
+
+    internal StoragePolicy SetPolicy(string name, string path, StoragePolicy? policy) => Change(meta =>
+    {
+        var area = Writable(meta, name);
+        var entry = meta.Resolve(area.Id, StoragePath.Parse(path));
+        if (policy is null) meta.PolicyClear(entry.Id);
+        else meta.PolicySet(entry.Id, policy);
+        return meta.Policy(area, entry.Id);
+    });
 
     static StorageEntry Folder(StorageEntry entry)
     {
@@ -301,9 +316,7 @@ internal sealed partial class StorageFileSystem
         var draft = Change(meta =>
         {
             var area = component is null ? Writable(meta, name) : meta.Area("system");
-            minimum = area.Policy == "strict" ? 2 : 1;
             if (network is not null) peers = meta.SyncTargets().Where(peer => peer.Area == area.Id && peer.Node != node).ToArray();
-            if (peers.Length + 1 < minimum) throw new IOException("Для публикации в области Strict нужны подтверждения двух узлов.");
             if (component is not null)
             {
                 var parent = meta.Entry(area.Id);
@@ -312,6 +325,8 @@ internal sealed partial class StorageFileSystem
             }
             var target = Target(meta, area.Id, path);
             var current = meta.Child(target.Parent.Id, target.Name);
+            minimum = component is not null ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
+            if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
             else if (basis is not null) throw new FileNotFoundException("Файл для базовой версии не найден.");
             var pending = new StorageDraft(Guid.NewGuid(), area.Id, target.Parent.Id, current?.Id, target.Name, basis);
@@ -345,6 +360,8 @@ internal sealed partial class StorageFileSystem
                 var entry = draft.File is { } id ? meta.Entry(id) :
                     meta.Child(Folder(meta.Entry(draft.Parent)).Id, draft.Name) ??
                     NewFile(meta, draft.Area, draft.Parent, draft.Name);
+                if (component is null && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
+                    throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
                     draft.Base is { } parent ? [parent] : []);
                 meta.RecordVersion(draft.Area, version, identity);
@@ -397,9 +414,9 @@ internal sealed partial class StorageFileSystem
     StorageVersion PublishCopy(string name, string to, StorageVersion source, bool restore) => Change(meta =>
     {
         var area = Writable(meta, name);
-        RequireLocalPlacement(area);
         var target = Target(meta, area.Id, to);
         var entry = meta.Child(target.Parent.Id, target.Name);
+        RequireLocalPlacement(meta.Policy(area, entry?.Id ?? target.Parent.Id));
         if (entry is not null && !restore) throw new IOException("Путь назначения уже занят.");
         entry ??= NewFile(meta, area.Id, target.Parent.Id, target.Name);
         var current = meta.Versions(FileEntry(entry).Id).Where(value => value.Head).Select(value => value.Id).ToArray();
@@ -416,8 +433,8 @@ internal sealed partial class StorageFileSystem
         return Change(meta =>
         {
             var area = Writable(meta, name);
-            RequireLocalPlacement(area);
             var entry = FileEntry(meta.Resolve(area.Id, StoragePath.Parse(path)));
+            RequireLocalPlacement(meta.Policy(area, entry.Id));
             var heads = meta.Versions(entry.Id).Where(value => value.Head).Select(value => value.Id).Order().ToArray();
             if (heads.Length < 2 || !heads.Contains(chosen))
                 throw new IOException("Выберите одну из текущих конфликтующих версий.");

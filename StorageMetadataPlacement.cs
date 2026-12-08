@@ -52,12 +52,12 @@ internal sealed partial class StorageMetadata
     internal StorageReplicaItem[] ReplicaBatch(Guid area, Guid? file)
     {
         return Read("""
-            SELECT p.version,p.offset,p.length,p.hash FROM vfs_parts p
+            SELECT p.version,p.offset,p.length,p.hash,v.entry FROM vfs_parts p
             JOIN vfs_versions v ON v.id=p.version JOIN vfs_entries e ON e.id=v.entry
             LEFT JOIN vfs_replication_cursors c ON c.area=e.area AND $file=''
             WHERE e.area=$area AND ($file='' OR e.id=$file) AND (c.version IS NULL OR (p.version,p.offset)>(c.version,c.offset))
             ORDER BY p.version,p.offset LIMIT 16
-            """, row => new StorageReplicaItem(Id(row, 0), new(row.GetInt64(1), row.GetInt32(2), row.GetString(3))),
+            """, row => new StorageReplicaItem(Id(row, 0), new(row.GetInt64(1), row.GetInt32(2), row.GetString(3)), Id(row, 4)),
             ("$area", Id(area)), ("$file", file is { } id ? Id(id) : "")).ToArray();
     }
 

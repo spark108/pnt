@@ -200,6 +200,13 @@ static class CommandLine
         var replicaPath = ("--path", "Путь к файлу. По умолчанию проверяются области.", false);
         Leaf("storage replicate", "Проверить очередную порцию реплик и сохранить недостающие копии.", options: [areaOption, replicaPath]);
         Leaf("storage repair", "Восстановить локальные копии блоков из проверенных источников.", options: [areaOption, replicaPath]);
+        Group("storage policy", "Политика размещения области, каталога или файла.");
+        var policyPath = ("--path", "Путь в области. По умолчанию корень.", false);
+        Leaf("storage policy show", "Показать действующую политику.", [("area", "Имя области.")], [policyPath]);
+        Leaf("storage policy set", "Настроить минимум и цель размещения.", [("area", "Имя области."), ("policy", "Имя политики.")],
+            [policyPath, ("--minimum", "Минимум независимых копий.", false), ("--target", "Цель фонового восстановления.", false)]);
+        Leaf("storage policy clear", "Вернуть наследование политики.", [("area", "Имя области.")],
+            [("--path", "Путь к локальному правилу, / для корня.", true)]);
         Leaf("storage area list", "Показать локально известные области.");
         Leaf("storage area status", "Показать настройки области.", [("area", "Имя области.")]);
         Leaf("storage area create", "Создать пользовательскую область.", [("name", "Имя области.")],
