@@ -3,8 +3,9 @@ set -eu
 
 binary=$1
 fixture=$2
-export PNT_DATA_DIR="$fixture/data" PNT_MANAGE_FIREWALL=0 PNT_DISABLE_QUIC=1
-mkdir -p /opt/pnt
+export PNT_DATA_DIR="$fixture/data" PNT_CONFIG_DIR="$fixture/etc" PNT_MANAGE_FIREWALL=0 PNT_DISABLE_QUIC=1
+mkdir -p /opt/pnt "$PNT_CONFIG_DIR"
+"$binary" _prepare-access
 service=
 stop() {
     if [ -n "$service" ]; then kill -TERM "$service" 2>/dev/null || true; wait "$service" || true; fi
