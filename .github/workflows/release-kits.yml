@@ -1,0 +1,98 @@
+name: Debian installation kits
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pnt-kits-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        debian: [12, 13]
+        arch: [x64, arm64]
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      DEBIAN_VERSION: ${{ matrix.debian }}
+      PNT_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compile PNT
+        run: |
+          dotnet publish pnt.csproj -c Release -r "linux-$PNT_ARCH" --self-contained true \
+            -p:PublishSingleFile=true -o "$RUNNER_TEMP/pnt-bin"
+      - name: Download and test the Debian packages
+        run: |
+          work="$RUNNER_TEMP/pnt-kit"
+          mkdir -p "$work"
+          docker run --rm -v "$PWD:/source:ro" -v "$work:/kit" "debian:$DEBIAN_VERSION" \
+            sh /source/pnt.sh _kit-dependencies /kit
+          docker run --rm --network none -v "$work/apt:/packages:ro" -v "$RUNNER_TEMP/pnt-bin:/build:ro" "debian:$DEBIAN_VERSION" \
+            sh -ec '
+              DEBIAN_FRONTEND=noninteractive apt-get --no-download --no-install-recommends --no-remove install -y /packages/*.deb
+              /build/pnt --help >/dev/null
+            '
+      - name: Package the release
+        run: |
+          target="linux-$PNT_ARCH-debian$DEBIAN_VERSION"
+          out="$RUNNER_TEMP/pnt-assets"
+          mkdir -p "$out"
+          "$RUNNER_TEMP/pnt-bin/pnt" _release-kit pack "$out/pnt-$target.tar.gz" "$GITHUB_SHA" "$target" \
+            "$RUNNER_TEMP/pnt-bin/pnt" "$PWD" "$RUNNER_TEMP/pnt-kit/apt"
+          "$RUNNER_TEMP/pnt-bin/pnt" _release-kit verify "$out/pnt-$target.tar.gz" "$target" "$GITHUB_SHA"
+          cd "$out"
+          sha256sum "pnt-$target.tar.gz" > "pnt-$target.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit-${{ matrix.arch }}-debian-${{ matrix.debian }}
+          path: ${{ runner.temp }}/pnt-assets/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kit-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish verified installation kits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="pnt-kit-$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          cd release-assets
+          for checksum in *.sha256; do sha256sum --check "$checksum"; done
+          test "$(find . -maxdepth 1 -name '*.tar.gz' | wc -l)" -eq 4
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 4
+          gh release create "$tag" ./* --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Debian installation kits ${GITHUB_SHA:0:12}" \
+            --notes "Self-contained installation kits for Debian 12/13 on x64 and ARM64 (commit $GITHUB_SHA)."
