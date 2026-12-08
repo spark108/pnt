@@ -179,6 +179,12 @@ static class CommandLine
         Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
         var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
         var versionOption = ("--version", "ID читаемой версии.", false);
+        Group("storage node", "Доступ узлов PNT к локальным областям Storage.");
+        Leaf("storage node list", "Проверить возможности и доступность допущенных узлов.");
+        Leaf("storage node admit", "Разрешить узлу чтение блоков указанной области.",
+            [("node_id", "ID узла PNT.")], [areaOption]);
+        Leaf("storage node revoke", "Отозвать у узла право чтения области.",
+            [("node_id", "ID узла PNT.")], [areaOption]);
         Leaf("storage area list", "Показать локально известные области.");
         Leaf("storage area status", "Показать настройки области.", [("area", "Имя области.")]);
         Leaf("storage area create", "Создать пользовательскую область.", [("name", "Имя области.")],

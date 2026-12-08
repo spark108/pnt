@@ -73,7 +73,32 @@ internal sealed class StorageControl : IDisposable
         return bytes;
     }
 
-    internal async Task Serve(Stream stream, Message request, CancellationToken token)
+    (StorageBlockStore Blocks, StorageFileSystem Files) Enter(CancellationToken token)
+    {
+        lock (gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (stopped || authority is null) throw new IOException(initializationError ?? "Служба PNT Storage недоступна.");
+            var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
+            var localFiles = files ??= new StorageFileSystem(localBlocks, node);
+            active++;
+            return (localBlocks, localFiles);
+        }
+    }
+
+    void Leave()
+    {
+        lock (gate) { active--; Monitor.PulseAll(gate); }
+    }
+
+    internal T UseFiles<T>(Func<StorageFileSystem, T> action, CancellationToken token)
+    {
+        var core = Enter(token);
+        try { return action(core.Files); }
+        finally { Leave(); }
+    }
+
+    internal async Task Serve(Stream stream, Message request, CancellationToken token, StorageNetwork? network = null)
     {
         Message result;
         StorageFrames? download = null;
@@ -85,17 +110,8 @@ internal sealed class StorageControl : IDisposable
             var args = request.StoreData?.Deserialize<string[]>(App.Json);
             if (args is not { Length: > 0 and <= 16 } || args.Any(arg => arg is null || arg.Length > 4096))
                 throw new ArgumentException("Недопустимая команда Storage.");
-            StorageBlockStore localBlocks;
-            StorageFileSystem localFiles;
-            lock (gate)
-            {
-                token.ThrowIfCancellationRequested();
-                if (stopped) throw new IOException("Служба PNT Storage останавливается.");
-                localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
-                localFiles = files ??= new StorageFileSystem(localBlocks, node);
-                active++;
-                entered = true;
-            }
+            var (localBlocks, localFiles) = Enter(token);
+            entered = true;
             object value;
             if (args is ["read", var path, .. var options])
             {
@@ -105,7 +121,8 @@ internal sealed class StorageControl : IDisposable
                 if (offset > read.Version.Size) throw new ArgumentException("Смещение превышает размер файла.");
                 await Peer.Send(stream, new Message(Ready), token);
                 download = new StorageFrames(stream);
-                foreach (var bytes in localFiles.Read(read, offset, length, token)) await download.Send(bytes, token);
+                await foreach (var bytes in localFiles.ReadDistributed(read, offset, length, network, token))
+                    await download.Send(bytes, token);
                 value = read.Version;
             }
             else if (args is ["write", _, var writePath, .. var writeOptions])
@@ -113,6 +130,11 @@ internal sealed class StorageControl : IDisposable
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
                 value = await localFiles.Write(Area(writeOptions), writePath, upload, OptionalId(writeOptions, "--base"), token);
+            }
+            else if (args is ["node", "list"])
+            {
+                if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
+                value = await network.Discover(localFiles.Peers(), token);
             }
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
@@ -123,10 +145,7 @@ internal sealed class StorageControl : IDisposable
         }
         finally
         {
-            if (entered)
-            {
-                lock (gate) { active--; Monitor.PulseAll(gate); }
-            }
+            if (entered) Leave();
         }
         if (download is not null) await download.Finish(token);
         await Peer.Send(stream, result, token);
@@ -166,6 +185,12 @@ internal sealed class StorageControl : IDisposable
         if (args is ["scrub"]) return store.Scrub(cancellation: token);
         if (args is ["scrub", "--volume", var scrubId]) return store.Scrub(Id(scrubId), token);
         if (args is ["area", "list"]) return files.Areas();
+        if (args is ["node", "admit" or "revoke", var member, .. var membership])
+        {
+            var membershipArea = Area(membership);
+            files.AllowPeer(member, membershipArea, args[1] == "admit");
+            return files.Peers(membershipArea);
+        }
         if (args is ["area", "status", var area]) return files.Area(area);
         if (args is ["area", "create", var name, .. var areaOptions])
             return files.CreateArea(name, Option(areaOptions, "--policy") ?? "balanced");

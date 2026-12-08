@@ -27,6 +27,31 @@ internal sealed class StorageFileSystem
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
 
+    internal void AllowPeer(string peer, string area, bool allowed)
+    {
+        if (peer.Length != 16 || !peer.All(Uri.IsHexDigit)) throw new ArgumentException("Укажите ID узла PNT.");
+        Change(meta => { meta.AllowPeer(peer.ToLowerInvariant(), meta.Area(area).Id, allowed); return true; });
+    }
+
+    internal string[] Peers(string? area = null) => ReadMetadata(meta => meta.Peers(area));
+    internal StorageArea[] AreasFor(string peer) => ReadMetadata(meta => meta.AreasFor(peer));
+
+    internal byte[] OpenBlock(string peer, Guid area, Guid version, string hash, CancellationToken token)
+    {
+        var block = new StorageBlockId(area, hash);
+        if (!StorageBlockFile.Valid(block)) throw new ArgumentException("Недопустимый идентификатор блока Storage.");
+        var expected = ReadMetadata(meta =>
+        {
+            if (!meta.AreasFor(peer).Any(value => value.Id == area))
+                throw new UnauthorizedAccessException("Для узла нет права чтения этой области.");
+            return meta.ReferencedLength(area, version, hash);
+        });
+        if (expected == 0) throw new FileNotFoundException("В указанной версии нет такого блока.");
+        var bytes = blocks.Read(block, token);
+        if (bytes.Length != expected) throw new InvalidDataException("Длина блока не соответствует версии.");
+        return bytes;
+    }
+
     internal StorageArea CreateArea(string name, string policy)
     {
         name = StoragePath.Name(name);
@@ -145,7 +170,7 @@ internal sealed class StorageFileSystem
         return new StorageRead(area.Id, value);
     });
 
-    internal IEnumerable<ReadOnlyMemory<byte>> Read(StorageRead read, long offset, long? length, CancellationToken token)
+    IEnumerable<(StorageExtent Extent, int Start, int Count)> Range(StorageRead read, long offset, long? length, CancellationToken token)
     {
         if (offset < 0 || offset > read.Version.Size || length is < 0)
             throw new ArgumentException("Недопустимый диапазон файла PNT Storage.");
@@ -158,16 +183,42 @@ internal sealed class StorageFileSystem
             foreach (var extent in extents)
             {
                 token.ThrowIfCancellationRequested();
-                var block = blocks.Read(new(read.Area, extent.Hash), token);
-                if (block.Length != extent.Length || offset < extent.Offset || offset >= extent.Offset + extent.Length)
-                    throw new InvalidDataException("Смещение или длина блока не совпадают с манифестом.");
+                if (offset < extent.Offset || offset >= extent.Offset + extent.Length)
+                    throw new InvalidDataException("Смещение блока не совпадает с манифестом.");
                 var start = checked((int)(offset - extent.Offset));
                 var count = (int)Math.Min(end - offset, extent.Length - start);
                 offset += count;
-                yield return block.AsMemory(start, count);
+                yield return (extent, start, count);
             }
         }
     }
+
+    internal IEnumerable<ReadOnlyMemory<byte>> Read(StorageRead read, long offset, long? length, CancellationToken token)
+    {
+        foreach (var (extent, start, count) in Range(read, offset, length, token))
+            yield return Slice(blocks.Read(new(read.Area, extent.Hash), token), extent.Length, start, count);
+    }
+
+    internal async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadDistributed(StorageRead read, long offset, long? length,
+        StorageNetwork? network, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken token)
+    {
+        string[]? peers = null;
+        foreach (var (extent, start, count) in Range(read, offset, length, token))
+        {
+            byte[] bytes;
+            try { bytes = blocks.Read(new(read.Area, extent.Hash), token); }
+            catch (Exception e) when (network is not null && e is IOException or InvalidDataException)
+            {
+                peers ??= ReadMetadata(meta => meta.Peers(read.Area));
+                if (peers.Length == 0) throw;
+                bytes = await network.FindBlock(peers, read.Area, read.Version.Id, extent, token);
+            }
+            yield return Slice(bytes, extent.Length, start, count);
+        }
+    }
+
+    static ReadOnlyMemory<byte> Slice(byte[] bytes, int length, int start, int count) => bytes.Length == length
+        ? bytes.AsMemory(start, count) : throw new InvalidDataException("Длина блока не совпадает с манифестом.");
 
     internal async Task<StorageVersion> Write(string name, string path, Stream data, Guid? basis, CancellationToken token)
     {

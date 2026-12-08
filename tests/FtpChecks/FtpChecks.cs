@@ -30,7 +30,9 @@ static class FtpChecks
             var db=new Store(Path.Combine(directory,own+".db"));db.Set("self",ids[own]);db.Set("cluster","test");db.Set("key_hash",Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("ftp-test-password"))));db.PutFtp(config);
             for(var i=0;i<4;i++)db.Put(new Node(ids[i],"Узел "+i,"unreachable invalid host",Certificate.Fingerprint(certs[i]),App.Now,BehindNat:i==2,Platform:App.Platform));return db;
         }).ToArray();
-        var services=stores.Select((db,i)=>new Service(db,certs[i],0)).ToArray();var links=new List<Task>();
+        var storagePath=Directory.CreateDirectory(Path.Combine(directory,"storage-node")).FullName;
+        using var storage=new StorageControl(storagePath,ids[2]);
+        var services=stores.Select((db,i)=>new Service(db,certs[i],0){Storage=i==2?storage:null}).ToArray();var links=new List<Task>();
         var register=typeof(Service).GetMethod("RegisterMultiplex",BindingFlags.NonPublic|BindingFlags.Instance)!;foreach(var service in services)register.Invoke(service,null);
         async Task Link(int left,int right)
         {
@@ -42,9 +44,40 @@ static class FtpChecks
         void Routes()=>stores[0].ChangeRoutes(ids[2],_=>[new(ids[2],[ids[0],ids[1],ids[2]],10,App.Now,1,0,1,true),new(ids[2],[ids[0],ids[3],ids[2]],20,App.Now,1,0,1)]);
         using var stop=new CancellationTokenSource(TimeSpan.FromSeconds(150));
         var gateway=new FtpGateway(stores[0],certs[0],0,49300,49331);
+        async Task CheckStorage()
+        {
+            var volume=Directory.CreateDirectory(Path.Combine(directory,"storage-volume")).FullName;
+            using(var disk=StorageDisk.Open(volume))
+                if(!disk.SupportsBlocks){Console.WriteLine("SKIP: routed Storage test needs a supported data volume.");return;}
+            using var response=new MemoryStream();
+            var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(storagePath,"storage","authority.key")));
+            await storage.Serve(response,new Message(StorageControl.Request,Secret:authority,
+                StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","add",volume})),stop.Token);
+            response.Position=0;
+            Assert((await Peer.Read(response)) is { Error:null },"Storage volume was not added");
+            var content=RandomNumberGenerator.GetBytes(19_500);
+            var version=storage.UseFiles(files=>files.Write("general","/relay.bin",new MemoryStream(content),null,stop.Token)
+                .GetAwaiter().GetResult(),stop.Token);
+            var hash=Convert.ToHexStringLower(SHA256.HashData(content));
+            var caller=new StorageNetwork(stores[0],certs[0]);
+            await Denied(()=>caller.Probe(ids[2],stop.Token),"Unadmitted Storage peer accepted");
+            storage.UseFiles(files=>{files.AllowPeer(ids[0],"general",true);return true;},stop.Token);
+            var info=await caller.Probe(ids[2],stop.Token);
+            Assert(info.Areas is [{ Name:"general" }],"Storage advertised unauthorized areas");
+            var area=info.Areas[0].Id;
+            var found=await caller.Locate(ids[2],area,version.Id,[hash,new string('0',64)],stop.Token);
+            Assert(found.SequenceEqual(new[]{hash}),"Storage inventory advertised a nonexistent block");
+            Assert((await caller.Download(ids[2],area,version.Id,hash,stop.Token)).SequenceEqual(content),"Routed Storage block changed");
+            await Denied(()=>caller.Download(ids[2],area,Guid.NewGuid(),hash,stop.Token),"Storage served a block outside the version");
+            await Denied(()=>caller.Download(ids[2],StorageMetadata.SystemArea,version.Id,hash,stop.Token),"Storage served an unauthorized area");
+            storage.UseFiles(files=>{files.AllowPeer(ids[0],"general",false);return true;},stop.Token);
+            await Denied(()=>caller.Download(ids[2],area,version.Id,hash,stop.Token),"Revoked Storage peer accepted");
+            Console.WriteLine("PASS: signed Storage discovery, inventory, block download and revocation across a PNT relay.");
+        }
         try
         {
             await Link(0,1);await Link(1,2);await Link(0,3);await Link(3,2);Routes();
+            await CheckStorage();
             var db=stores[2];var target=Path.Combine(directory,"atomic.bin");await File.WriteAllTextAsync(target,"original");var path=Portable(target);var transfer=Guid.NewGuid().ToString("N");
             FileRequest Request(string op,long offset=0,int count=0,string? hash=null)=>new(op,path,Offset:offset,Count:count,Transfer:transfer,Hash:hash,Settings:config.Id);
             var payload=Encoding.UTF8.GetBytes("new-data");var digest=Convert.ToHexString(SHA256.HashData(payload));
@@ -79,7 +112,7 @@ static class FtpChecks
                 bool Authorized(string id,string fingerprint)=>db.Resolve(id)?.Cert==fingerprint;
                 using var udpStop=new CancellationTokenSource();var udp=await QuicTransport.Listen(certs[2],new IPEndPoint(IPAddress.Loopback,0),Authorized,udpStop.Token)??throw new Exception("QUIC listener missing");
                 var accepting=QuicTransport.AcceptLoop(udp,ids[2],Authorized,(_,_)=>{},udpStop.Token);
-                try
+        try
                 {
                     using var peer=await Peer.Connect("127.0.0.1",Certificate.Fingerprint(certs[2]),certs[0],stop.Token,udp.LocalEndPoint.Port);Assert(peer.Transport=="quic","File channel did not select UDP");var requestId=Guid.NewGuid().ToString("N");
                     await Peer.Send(peer.Stream,new("file-session",ids[0],Target:ids[2],Secret:config.Id,RequestId:requestId));Assert((await Peer.Read(peer.Stream))?.Type=="file-ready","UDP file session rejected");

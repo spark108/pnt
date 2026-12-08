@@ -30,6 +30,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = proxyService;
     readonly ComponentCache components = new(db, cert);
+    readonly StorageNetwork storageNetwork = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert);
 
@@ -108,7 +109,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
             else if (request.Type == StorageControl.Request)
             {
-                if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token);
+                if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token, storageNetwork);
                 else await Peer.Send(peer.Stream, new Message("error", Error: "Локальное хранилище PNT недоступно."));
             }
             else if (request.Type == ProxyControl.Local)
@@ -240,6 +241,9 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             case ComponentCache.Info or ComponentCache.Download when routed:
                 await components.Serve(stream, request, stop.Token);
                 break;
+            case StorageNetwork.Request when routed && Storage is { } storage:
+                await storageNetwork.Serve(storage, stream, request, stop.Token);
+                break;
             case ProxyControl.Remote or ProxyControl.Open when routed:
                 if (!ProxyControl.Authorized(db, request) ||
                     request.Type == ProxyControl.Remote && request.Command is not ("add" or "remove" or "list"))
@@ -282,7 +286,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or StorageNetwork.Request))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }

@@ -42,6 +42,9 @@ internal sealed class StorageMetadata(StorageIndex index, SqliteTransaction? tra
             CREATE TABLE IF NOT EXISTS vfs_draft_parts(
               draft TEXT NOT NULL REFERENCES vfs_drafts(id) ON DELETE CASCADE, offset INTEGER NOT NULL,
               length INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(draft,offset)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS vfs_peer_read(
+              node TEXT NOT NULL, area TEXT NOT NULL REFERENCES vfs_areas(id) ON DELETE CASCADE,
+              PRIMARY KEY(node,area)) WITHOUT ROWID;
             """);
         AddArea(new(SystemArea, "system", "protected", true));
         AddArea(new(General, "general", "balanced", true));
@@ -154,6 +157,35 @@ internal sealed class StorageMetadata(StorageIndex index, SqliteTransaction? tra
         VersionRow, ("$id", Id(file))).ToArray();
     internal StorageVersion Version(Guid id) => Read(VersionsSql + " WHERE id=$id", VersionRow, ("$id", Id(id))).SingleOrDefault() ??
         throw new FileNotFoundException("Версия файла PNT Storage не найдена.");
+
+    internal void AllowPeer(string peer, Guid area, bool allowed) => Execute(allowed
+        ? "INSERT OR IGNORE INTO vfs_peer_read(node,area) VALUES($node,$area)"
+        : "DELETE FROM vfs_peer_read WHERE node=$node AND area=$area", ("$node", peer), ("$area", Id(area)));
+
+    internal string[] Peers(string? area)
+    {
+        if (area is null)
+            return Read("SELECT DISTINCT node FROM vfs_peer_read ORDER BY node", row => row.GetString(0)).ToArray();
+        return Peers(Area(area).Id);
+    }
+
+    internal string[] Peers(Guid area) => Read("SELECT node FROM vfs_peer_read WHERE area=$area ORDER BY node",
+        row => row.GetString(0), ("$area", Id(area))).ToArray();
+
+    internal StorageArea[] AreasFor(string peer) => Read("""
+        SELECT a.id,a.name,a.policy,a.fixed FROM vfs_areas a
+        JOIN vfs_peer_read p ON p.area=a.id WHERE p.node=$node ORDER BY a.name_key
+        """, AreaRow, ("$node", peer)).ToArray();
+
+    internal int ReferencedLength(Guid area, Guid version, string hash)
+    {
+        using var command = Query("""
+            SELECT p.length FROM vfs_parts p JOIN vfs_versions v ON v.id=p.version
+            JOIN vfs_entries e ON e.id=v.entry
+            WHERE p.version=$version AND e.area=$area AND p.hash=$hash LIMIT 1
+            """, ("$version", Id(version)), ("$area", Id(area)), ("$hash", hash));
+        return command.ExecuteScalar() is long bytes ? checked((int)bytes) : 0;
+    }
 
     internal void Start(StorageDraft draft) =>
         Execute("INSERT INTO vfs_drafts(id,area,created) VALUES($id,$area,$time)",
