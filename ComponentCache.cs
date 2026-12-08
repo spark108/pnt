@@ -151,12 +151,12 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
         finally { File.Delete(partial); }
     }
 
-    internal async Task<CachedComponent> Publish(string name, string file, CancellationToken token)
+    internal async Task<CachedComponent> Publish(string name, string file, CancellationToken token, string? expectedHash = null)
     {
         if (!NameIsValid(name)) throw new ArgumentException("Недопустимое имя компонента PNT.");
         await using var input = Open(file);
         if (!SizeIsValid(input.Length)) throw new IOException("Недопустимый размер компонента PNT.");
-        var sha = await Save(input, null, input.Length, MaxSize, token);
+        var sha = await Save(input, expectedHash, input.Length, MaxSize, token);
         using var key = certificate.GetECDsaPrivateKey() ?? throw new IOException("Сертификат узла не позволяет подписать компонент.");
         var manifest = new CachedComponent(name, sha, input.Length, self, certificate.RawData, []);
         manifest = manifest with { Signature = key.SignData(Payload(manifest), HashAlgorithmName.SHA256) };

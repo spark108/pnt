@@ -83,6 +83,11 @@ static class CommandLine
             {
                 if(result.GetValue(nodeTarget) is not null)result.AddError("Эта команда используется без ID перед подкомандой.");
             });
+            if (path == "install") command.Validators.Add(result =>
+            {
+                if (result.GetValue(named[1]) is not null && result.GetValue(named[0]) is null)
+                    result.AddError("Для удалённой установки из файла укажите -r и --package.");
+            });
             var scopedProxyGroup = path.StartsWith("proxy group address ", StringComparison.Ordinal) ||
                 path.StartsWith("proxy group node ", StringComparison.Ordinal);
             if (scopedProxyGroup) command.Validators.Add(result =>
@@ -157,6 +162,9 @@ static class CommandLine
         Leaf("cache warm", "Подготовить зависимости TAP и прокси в кэше.", [("target", "Платформа комплекта.")]);
         Leaf("cache release-get", "Получить комплект релиза через PNT.", [("revision", "SHA Git, announced или installed."),
             ("target", "Платформа комплекта."), ("destination", "Путь для сохранения архива."), ("event?", "ID события автообновления.")]);
+        Leaf("cache release-resolve", "Получить комплект Debian из PNT или доверенного источника релизов.", [("revision", "SHA Git или installed."),
+            ("target", "Платформа Debian."), ("destination", "Путь для сохранения архива.")]);
+        Leaf("cache release-seed", "Сохранить на этом узле полные комплекты для всех поддерживаемых платформ Debian.", [("revision", "SHA Git или installed.")]);
         Leaf("cache release-version", "Показать SHA для события обновления.", [("event", "ID события автообновления.")], hidden:true);
         Leaf("cache release-publish", "Упаковать и опубликовать готовую сборку PNT.", [("revision", "SHA Git."),
             ("target", "Платформа комплекта."), ("binary", "Готовый бинарник PNT."), ("source", "Каталог исходников PNT."),
@@ -227,7 +235,9 @@ static class CommandLine
         Leaf("vpn client notif send", "Отправить уведомление VPN-клиентам.", [("client", "ID, имя или селектор клиентов."), ("message", "Текст уведомления.")]);
         Leaf("vpn client notif list", "Показать отправленные уведомления и их получателей.");
         Leaf("ping", "Измерить пинг до внешнего адреса со всех доступных узлов.", [("host", "IPv4 или домен назначения.")]);
-        Leaf("install", "Установить PNT локально или на удалённом сервере.", options: [("-r", "SSH-адрес удалённого сервера, например root@192.0.2.1.", false)]);
+        Leaf("install", "Установить PNT локально или на удалённом сервере.", options:
+            [("-r", "SSH-адрес удалённого сервера, например root@192.0.2.1.", false),
+             ("--package", "Путь к готовому комплекту для удалённой установки.", false)]);
         Leaf("update", "Обновить PNT и объявить обновление кластеру.", flags: ["--check"]);
         Leaf("serve", "Запустить фоновую службу узла.");
         Leaf("web enable", "Включить веб-интерфейс на порту 8016. Пароль запрашивается отдельно.");

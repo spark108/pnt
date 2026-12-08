@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
 namespace Pnt;
@@ -54,7 +55,7 @@ static class Management
         return process.ExitCode;
     }
 
-    public static async Task<int> Remote(Store db, X509Certificate2 cert, string host)
+    public static async Task<int> Remote(Store db, X509Certificate2 cert, string host, string? package = null)
     {
         if (!host.StartsWith("root@", StringComparison.Ordinal) || !IPAddress.TryParse(host[5..], out var address) ||
             address.AddressFamily != AddressFamily.InterNetwork) throw new Exception("Используйте root@IPv4.");
@@ -72,9 +73,22 @@ static class Management
         var best = results.Where(r => r.Measurement.Ms.HasValue).OrderBy(r => r.Measurement.Ms).FirstOrDefault()
             ?? throw new Exception("SSH порт 22 недоступен со всех опрошенных узлов.");
         Console.WriteLine($"Установка с узла {best.Node.Name} ({best.Node.Id}). SSH запросит авторизацию при необходимости.");
-        if (best.Node.Id == self.Id) return await LocalRemote(host);
-        // Only the validated IPv4 literal is inserted into the shell command.
+        if (best.Node.Id == self.Id) return await LocalRemote("root@" + ip, package);
+        // Interpolate only the canonical IPv4 address and a cache key generated from a content hash.
         var command = "source_dir=$(cat /etc/pnt/source-dir) && exec /bin/sh \"$source_dir/pnt.sh\" install -r root@" + ip;
+        if (package is not null)
+        {
+            LocalAccess.DemandAdministrator();
+            var path = Path.GetFullPath(package);
+            ReleaseKit.InspectLinux(path);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
+            string digest;
+            await using (var input = File.OpenRead(path))
+                digest = Convert.ToHexString(await SHA256.HashDataAsync(input, deadline.Token)).ToLowerInvariant();
+            var name = "pnt-install-" + digest;
+            await new ComponentCache(db, cert).Publish(name, path, deadline.Token, expectedHash: digest);
+            command += " --cached-package " + name;
+        }
         return await RemoteCommands.Run(db, cert, best.Node.Id, command, true);
     }
 
@@ -89,13 +103,18 @@ static class Management
         process.Start();await process.WaitForExitAsync();return process.ExitCode;
     }
 
-    static async Task<int> LocalRemote(string host)
+    static async Task<int> LocalRemote(string host, string? package)
     {
         var source = File.Exists("/etc/pnt/source-dir") ? File.ReadAllText("/etc/pnt/source-dir").Trim() : Directory.GetCurrentDirectory();
         var script = Path.Combine(source, "pnt.sh");
         if (!File.Exists(script)) throw new Exception("Не найден pnt.sh в каталоге исходников.");
         using var process = new Process { StartInfo = new ProcessStartInfo("/bin/sh") { UseShellExecute = false } };
         foreach (var argument in new[] { script, "install", "-r", host }) process.StartInfo.ArgumentList.Add(argument);
+        if (package is not null)
+        {
+            process.StartInfo.ArgumentList.Add("--package");
+            process.StartInfo.ArgumentList.Add(Path.GetFullPath(package));
+        }
         process.Start();
         await process.WaitForExitAsync();
         return process.ExitCode;

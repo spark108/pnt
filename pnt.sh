@@ -18,6 +18,8 @@ Usage: sudo ./pnt.sh <command>
   install                 Install PNT on this Debian server
   install --package FILE  Install from a verified PNT release kit
   install -r root@ip      Install on another server and join it to this cluster
+  install -r root@ip --package FILE
+                          Transfer a local release kit to the remote server
   update                  Update this server and announce it to the cluster
   update --check          Check GitHub without installing or stopping the service
   start                   Start pnt.service
@@ -84,6 +86,29 @@ runtime_packages() {
 
 apt_install() { apt-get -o "Dir::Cache::archives=$TEMP_DIR/apt/" "$@"; }
 
+configure_microsoft_packages() {
+    if dpkg-query -W -f='${Status}' packages-microsoft-prod 2>/dev/null | grep -q 'install ok installed'; then
+        return 0
+    fi
+    curl -fsSL "https://packages.microsoft.com/config/debian/$VERSION_ID/packages-microsoft-prod.deb" -o "$1"
+    dpkg -i "$1"
+    apt-get update
+}
+
+download_kit_dependencies() {
+    require_root
+    runtime_packages
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl
+    configure_microsoft_packages "$1/packages-microsoft-prod.deb"
+    install -d -m 755 "$1/apt/partial"
+    : > "$1/empty-status"
+    apt-get -o "Dir::State::status=$1/empty-status" -o "Dir::Cache::archives=$1/apt/" \
+        --download-only --no-install-recommends install -y $RUNTIME_PACKAGES
+    : > "$1/apt/complete"
+}
+
 install_dependencies() {
     runtime_packages
     if runtime_installed; then
@@ -95,12 +120,7 @@ install_dependencies() {
     install -d -m 755 "$TEMP_DIR/apt" "$TEMP_DIR/apt/partial"
     apt-get update
     apt_install install -y ${RUNTIME_PACKAGES% libmsquic}
-    if ! dpkg-query -W -f='${Status}' packages-microsoft-prod 2>/dev/null | grep -q 'install ok installed'; then
-        curl -fsSL "https://packages.microsoft.com/config/debian/$VERSION_ID/packages-microsoft-prod.deb" \
-            -o "$TEMP_DIR/packages-microsoft-prod.deb"
-        dpkg -i "$TEMP_DIR/packages-microsoft-prod.deb"
-        apt-get update
-    fi
+    configure_microsoft_packages "$TEMP_DIR/packages-microsoft-prod.deb"
     apt_install install -y libmsquic
     [ "${1:-}" != runtime ] || return 0
     apt_install install -y git
@@ -186,6 +206,12 @@ publish_source() {
 }
 
 save_source_dir() {
+    if [ -n "$KIT_DIR" ]; then
+        SCRIPT_DIR=$INSTALL_DIR/deployment
+        install -d -m 755 "$SCRIPT_DIR/deploy"
+        install -m 755 "$KIT_DIR/pnt.sh" "$SCRIPT_DIR/pnt.sh"
+        install -m 644 "$KIT_DIR/deploy/pnt.service" "$KIT_DIR/deploy/operation-ui.sh" "$SCRIPT_DIR/deploy/"
+    fi
     install -d -m 700 /etc/pnt
     printf '%s\n' "$SCRIPT_DIR" > "$SOURCE_FILE"
     printf '%s\n' "$(invoker)" > "$INVOKER_FILE"
@@ -215,12 +241,6 @@ install_local() {
     install -m 755 "$TEMP_DIR/build/pnt" "$BIN"
     ln -sfn "$BIN" "$LINK"
     install -m 644 "$BUILD_UNIT" "$UNIT"
-    if [ -n "$KIT_DIR" ]; then
-        SCRIPT_DIR=$INSTALL_DIR/deployment
-        install -d -m 755 "$SCRIPT_DIR/deploy"
-        install -m 755 "$KIT_DIR/pnt.sh" "$SCRIPT_DIR/pnt.sh"
-        install -m 644 "$KIT_DIR/deploy/pnt.service" "$KIT_DIR/deploy/operation-ui.sh" "$SCRIPT_DIR/deploy/"
-    fi
     save_source_dir
     step 'Группа pnt и права доступа настроены' configure_access
     systemctl daemon-reload
@@ -295,13 +315,14 @@ update_local() {
     STAGED_BIN=''
     SWAPPED=1
     install -m 644 "$BUILD_UNIT" "$UNIT"
-    save_source_dir
+    if [ -z "$KIT_DIR" ]; then save_source_dir; fi
     step 'Группа pnt и права доступа настроены' configure_access
     begin_stage 'Запуск обновлённой службы'
     systemctl daemon-reload
     systemctl start pnt.service
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Updated service did not start.'
+    if [ -n "$KIT_DIR" ]; then save_source_dir; fi
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
     [ -n "$KIT_DIR" ] || publish_release
     if [ "$MAINT_STARTED" -eq 1 ]; then
@@ -319,22 +340,62 @@ update_local() {
 
 remote_ssh() { ssh -S "$SSH_SOCKET" -o BatchMode=yes "$REMOTE_HOST" "$@"; }
 
-install_remote_from_cache() {
-    if remote_ssh 'test -x /usr/local/bin/pnt'; then return 2; fi
-    identity=$(remote_ssh '. /etc/os-release; printf "%s:%s:%s\n" "$ID" "$VERSION_ID" "$(uname -m)"') || return 2
+remote_install_target() {
+    identity=$(remote_ssh '. /etc/os-release; printf "%s:%s:%s\n" "$ID" "$VERSION_ID" "$(uname -m)"')
     case "$identity" in
         debian:12:x86_64) target=linux-x64-debian12 ;;
         debian:13:x86_64) target=linux-x64-debian13 ;;
         debian:12:aarch64) target=linux-arm64-debian12 ;;
         debian:13:aarch64) target=linux-arm64-debian13 ;;
-        *) return 2 ;;
+        *) die "Неподдерживаемая платформа целевого сервера: $identity." ;;
     esac
-    "$BIN" cache release-get announced "$target" "$TEMP_DIR/remote.tar.gz" ||
-        "$BIN" cache release-get installed "$target" "$TEMP_DIR/remote.tar.gz" || return 2
-    staging=$(remote_ssh 'umask 077; mktemp -d /tmp/pnt-package.XXXXXXXX') || return 1
-    printf '%s\n' "$staging" | grep -Eq '^/tmp/pnt-package\.[a-zA-Z0-9]+$' || return 1
-    remote_ssh "cat > '$staging/release.tar.gz'" < "$TEMP_DIR/remote.tar.gz" || return 1
-    remote_ssh "set -e; trap 'rm -rf -- \"$staging\"' EXIT; cd '$staging'; tar -xzf release.tar.gz pnt.sh deploy/operation-ui.sh; touch /etc/default/pnt; sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt; printf '%s\\n' 'PNT_ADVERTISE_IP=$remote_ip' >> /etc/default/pnt; sh ./pnt.sh install --package '$staging/release.tar.gz'" || return 1
+}
+
+prepare_remote_package() {
+    remote_install_target
+    archive=$TEMP_DIR/remote.tar.gz
+    case "$PACKAGE_SOURCE" in
+        --package)
+            cp -- "$PACKAGE_FILE" "$archive"
+            ;;
+        --cached-package)
+            "$BIN" cache fetch "$PACKAGE_FILE" "$archive"
+            digest=$(sha256sum < "$archive" | cut -d ' ' -f1)
+            [ "$digest" = "$PACKAGE_DIGEST" ] || die 'Контрольная сумма переданного вручную комплекта PNT не совпала.'
+            ;;
+        *)
+            if revision=$("$BIN" cache release-get announced "$target" "$archive") &&
+                "$BIN" _release-kit verify "$archive" "$target" "$revision"; then
+                printf '%s\n' 'Комплект объявленной версии получен из кэша PNT.'
+                return
+            fi
+            "$BIN" cache release-resolve installed "$target" "$archive" ||
+                die "Не удалось получить комплект $target. Укажите проверенный архив через --package."
+            return
+            ;;
+    esac
+    "$BIN" _release-kit verify "$archive" "$target"
+}
+
+send_remote_package() {
+    digest=$(sha256sum < "$archive" | cut -d ' ' -f1)
+    staging=$(remote_ssh 'umask 077; mktemp -d /tmp/pnt-package.XXXXXXXX')
+    printf '%s\n' "$staging" | grep -Eq '^/tmp/pnt-package\.[a-zA-Z0-9]{8}$' || die 'Недопустимый путь временного каталога на сервере.'
+    REMOTE_STAGE=$staging
+    remote_ssh "umask 077; cat > '$staging/release.tar.gz'" < "$archive"
+    tar -czf - -C "$SCRIPT_DIR" pnt.sh deploy/operation-ui.sh > "$TEMP_DIR/bootstrap.tar.gz"
+    remote_ssh "
+        set -eu
+        cd '$staging'
+        printf '%s  release.tar.gz\n' '$digest' | sha256sum --check --status
+        tar -xzf -
+        touch /etc/default/pnt
+        sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt
+        printf '%s\n' 'PNT_ADVERTISE_IP=$remote_ip' >> /etc/default/pnt
+        action=install
+        if [ -x /usr/local/bin/pnt ]; then action=update; fi
+        sh ./pnt.sh \"\$action\" --package '$staging/release.tar.gz'
+    " < "$TEMP_DIR/bootstrap.tar.gz"
 }
 
 install_remote() {
@@ -345,13 +406,9 @@ install_remote() {
     if remote_ssh 'test -x /usr/local/bin/pnt && pnt node status --require-cluster >/dev/null 2>&1'; then
         die 'The remote server already belongs to a cluster.'
     fi
-    begin_stage 'PNT установлен на удалённом сервере'
-    if install_remote_from_cache; then
-        printf '%s\n' 'Комплект установки получен из PNT.'
-    else
-        [ "$?" -eq 2 ] || die 'Cached remote installation failed.'
-        remote_ssh "set -e; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y git ca-certificates; touch /etc/default/pnt; sed -i '/^PNT_ADVERTISE_IP=/d' /etc/default/pnt; printf 'PNT_ADVERTISE_IP=%s\\n' '$remote_ip' >> /etc/default/pnt; if [ -d /root/pnt/.git ]; then git -C /root/pnt remote set-url origin $REPOSITORY; git -C /root/pnt pull --ff-only origin master; else git clone $REPOSITORY /root/pnt; fi; if [ -x /usr/local/bin/pnt ]; then /root/pnt/pnt.sh update; else /root/pnt/pnt.sh install; fi"
-    fi
+    begin_stage 'Подготовка комплекта и установка PNT на удалённом сервере'
+    prepare_remote_package
+    send_remote_package
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
     begin_stage 'Параметры подключения переданы через SSH'
     # Keep the cluster credential off command lines, disk and operation logs.
@@ -388,6 +445,7 @@ finish_worker() {
         printf '✗ %s\n' "${CURRENT_STAGE:-Операция завершилась ошибкой}" >> "$PROGRESS"
     fi
     if [ -n "$SSH_SOCKET" ] && [ -n "$REMOTE_HOST" ]; then
+        if [ -n "$REMOTE_STAGE" ]; then remote_ssh "rm -rf -- '$REMOTE_STAGE'" </dev/null; fi
         ssh -S "$SSH_SOCKET" -O exit "$REMOTE_HOST" >/dev/null 2>&1
     fi
     [ -z "$STAGED_BIN" ] || rm -f "$STAGED_BIN"
@@ -406,9 +464,19 @@ worker() {
     PACKAGE_FILE=''
     if [ "$ACTION" = install ]; then PACKAGE_FILE=$EVENT_ID; EVENT_ID=''; fi
     CURRENT_WORKER=${4:-}
+    if [ "$ACTION" = update ] && [ "$EVENT_ID" = --package ]; then
+        PACKAGE_FILE=$4; EVENT_ID=''; CURRENT_WORKER=''
+    fi
     SSH_SOCKET=''
     REMOTE_HOST=''
-    if [ "$ACTION" = remote ]; then REMOTE_HOST=$3; SSH_SOCKET=$4; EVENT_ID=''; fi
+    REMOTE_STAGE=''
+    PACKAGE_SOURCE=''
+    if [ "$ACTION" = remote ]; then
+        REMOTE_HOST=$3; SSH_SOCKET=$4; EVENT_ID=''; CURRENT_WORKER=''
+        PACKAGE_SOURCE=${5:-}
+        PACKAGE_FILE=${6:-}
+        PACKAGE_DIGEST=${PACKAGE_FILE#pnt-install-}
+    fi
     case "$OP_ID" in *[!a-zA-Z0-9-]*|'') die 'Invalid operation ID.' ;; esac
     install -d -m 700 "$OPERATIONS"
     PROGRESS=$OPERATIONS/$OP_ID.progress
@@ -441,6 +509,11 @@ worker() {
     fi
     flock -n 9 || die 'Another PNT installation or update is already running.'
     TEMP_DIR=$(mktemp -d)
+    if [ "$ACTION" = update ] && [ -n "$PACKAGE_FILE" ]; then
+        step 'Комплект обновления распакован' stage_kit "$PACKAGE_FILE"
+        update_local
+        return
+    fi
     if [ "$ACTION" = update ] && [ "$CURRENT_WORKER" != current ]; then
         set -- announced "$(debian_target)" "$TEMP_DIR/release.tar.gz"
         if [ -n "$EVENT_ID" ]; then set -- "$@" "$EVENT_ID"; fi
@@ -551,18 +624,18 @@ start_remote_install() {
     require_root
     require_command ssh
     host=$1
+    shift
     printf '%s\n' "$host" | grep -Eq '^root@([0-9]{1,3}\.){3}[0-9]{1,3}$' || die 'Use root@IPv4.'
     ip=${host#root@}
     old_ifs=$IFS
     IFS=.
-    set -- $ip
+    for octet in $ip; do [ "$octet" -le 255 ] || die 'Invalid IPv4 address.'; done
     IFS=$old_ifs
-    for octet do [ "$octet" -le 255 ] || die 'Invalid IPv4 address.'; done
     "$BIN" node status --require-cluster >/dev/null || die 'Create or join a cluster on this server first.'
     install -d -m 700 /run/pnt
     socket=/run/pnt/ssh-$(date +%s)-$$.sock
     ssh -M -S "$socket" -o ControlPersist=3600 -fN "$host"
-    launch_operation remote "$host" "$socket"
+    launch_operation remote "$host" "$socket" "$@"
 }
 
 command_name=${1:-}
@@ -574,16 +647,39 @@ case "$command_name" in
             0) launch_operation install ;;
             2) case "$1" in
                 -r) start_remote_install "$2" ;;
-                --package) launch_operation install "$(realpath -e -- "$2")" ;;
+                --package)
+                    package=$(realpath -e -- "$2")
+                    [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
+                    launch_operation install "$package"
+                    ;;
                 *) die 'Use install -r root@ip or install --package FILE.' ;;
                esac ;;
-            *) die 'Use install, install -r root@ip or install --package FILE.' ;;
+            4) [ "$1" = -r ] || die 'Use install -r root@ip --package FILE.'
+               case "$3" in
+                   --package)
+                       package=$(realpath -e -- "$4")
+                       [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
+                       start_remote_install "$2" "$3" "$package"
+                       ;;
+                   --cached-package)
+                       printf '%s\n' "$4" | grep -Eq '^pnt-install-[a-f0-9]{64}$' || die 'Некорректное имя комплекта в кэше PNT.'
+                       start_remote_install "$2" "$3" "$4" ;;
+                   *) die 'Use install -r root@ip --package FILE.' ;;
+               esac ;;
+            *) die 'Use install, install -r root@ip [--package FILE] or install --package FILE.' ;;
         esac ;;
     update)
         if [ "$#" -eq 1 ] && [ "$1" = --check ]; then exec "$BIN" update --check; fi
+        if [ "$#" -eq 2 ] && [ "$1" = --package ]; then
+            package=$(realpath -e -- "$2")
+            [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
+            launch_operation update --package "$package"
+            exit $?
+        fi
         [ "$#" -eq 0 ] || die 'Use update or update --check.'
         launch_operation update ;;
     _worker) worker "$@" ;;
+    _kit-dependencies) [ "$#" -eq 1 ] || die 'Specify a release build directory.'; download_kit_dependencies "$1" ;;
     _worker-current) worker update "$1" "${2:-}" current ;;
     start) require_root; systemctl start pnt.service ;;
     stop) require_root; systemctl stop pnt.service ;;

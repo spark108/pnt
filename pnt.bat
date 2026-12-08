@@ -4,8 +4,8 @@ if /I "%~1"=="update" if "%~2"=="--check" (
   "%ProgramData%\PNT\app\pnt.exe" update --check
   exit /b
 )
-if "%~2"=="-r" (
-  "%ProgramData%\PNT\app\pnt.exe" install -r "%~3"
+if /I "%~1"=="install" if "%~2"=="-r" (
+  "%ProgramData%\PNT\app\pnt.exe" %*
   exit /b
 )
 set "PNT_ACTION=%~1"

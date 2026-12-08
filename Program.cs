@@ -57,6 +57,7 @@ static class App
         CliOutput.Initialize();
         try
         {
+            if (a is ["_release-kit", .. var kitArgs]) return ComponentRelease.KitTool(kitArgs);
             if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_vpn-server-setup" or "_node-provision") return await Execute(a);
             LocalAccess.Demand();
             var clustered = (a.Length == 0 || a[0] is "help" or "--help" or "-h" or "-?" ||
@@ -137,6 +138,7 @@ static class App
             case ["node","relay",var action,..var relayArgs]:await NodeManagement.Relay(db,cert,action,relayArgs);break;
             case ["cesium", .. var cesiumArgs]:await CesiumControl.Command(db,cesiumArgs);break;
             case ["install", "-r", var remoteHost]: return await Management.Remote(db, cert, remoteHost);
+            case ["install", "-r", var packageHost, "--package", var package]: return await Management.Remote(db, cert, packageHost, package);
             case ["identity"]: Console.WriteLine(me); break;
             case ["identity", "--fingerprint"]: Console.WriteLine(Certificate.Fingerprint(cert));break;
             case ["node", "status"]:
