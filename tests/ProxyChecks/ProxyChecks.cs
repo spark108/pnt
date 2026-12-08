@@ -658,6 +658,7 @@ static class ProxyChecks
             "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1" })
             File.WriteAllText(Path.Combine(source, script), script);
         File.WriteAllText(Path.Combine(apt, "libmsquic_fixture_amd64.deb"), "fixture");
+        File.WriteAllText(Path.Combine(apt, "fuse3_fixture_amd64.deb"), "runtime dependency");
         File.WriteAllText(Path.Combine(apt, "dotnet-sdk-fixture_amd64.deb"), "build dependency");
         var revision = new string('a', 40);
         var binary = Path.Combine(source, "pnt-build");
@@ -673,7 +674,8 @@ static class ProxyChecks
         using var tar = new TarReader(gzip);
         var entries = new HashSet<string>();
         while (tar.GetNextEntry() is { } entry) entries.Add(entry.Name);
-        Check(entries.SetEquals(["pnt", "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh", "apt/libmsquic_fixture_amd64.deb", "revision"]),
+        Check(entries.SetEquals(["pnt", "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh", "apt/libmsquic_fixture_amd64.deb",
+            "apt/fuse3_fixture_amd64.deb", "revision", "target"]),
             "Debian package is missing dependencies or carries the build SDK");
     }
 
