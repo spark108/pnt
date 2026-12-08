@@ -50,11 +50,13 @@ internal sealed class StorageWinFspMount : IDisposable
 
         static byte[] Security()
         {
-            var sddl = "O:SYG:BAD:P(A;;GRGX;;;SY)(A;;GRGX;;;BA)";
+            const FileSystemRights rights = FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
+            var access = $"0x{(int)rights:X}";
+            var sddl = $"O:SYG:BAD:P(A;;{access};;;SY)(A;;{access};;;BA)";
             try
             {
                 var group = new NTAccount(Environment.MachineName, "PNTAdmin").Translate(typeof(SecurityIdentifier));
-                sddl += $"(A;;GRGX;;;{group.Value})";
+                sddl += $"(A;;{access};;;{group.Value})";
             }
             catch (IdentityNotMappedException) { }
             var value = new RawSecurityDescriptor(sddl);
