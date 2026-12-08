@@ -46,19 +46,18 @@ runuser -u nobody -- sh -e -c '
     test -r /opt/pnt/storage/system/.pnt/local/node.json
     if (printf forbidden > /opt/pnt/storage/system/forbidden) 2>/dev/null; then exit 1; fi
 '
+"$binary" storage unmount projects | grep -q '"enabled": false'
+if mountpoint -q /opt/pnt/storage/projects; then exit 1; fi
 stop
 service=
 start
-tries=0
-until mountpoint -q /opt/pnt/storage/projects; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge 20 ]; then cat "$fixture/service.log"; exit 1; fi
-    sleep 1
-done
+if mountpoint -q /opt/pnt/storage/projects; then exit 1; fi
+"$binary" storage mount projects | grep -q '"mounted": true'
+mountpoint -q /opt/pnt/storage/projects
 cmp "$fixture/input.txt" '/opt/pnt/storage/projects/reports/Отчёт.txt'
 runuser -u nobody -- sh -e -c '
     test "$(cat /opt/pnt/storage/general/check/output)" = "original update"
     rm /opt/pnt/storage/general/check/output
     rmdir /opt/pnt/storage/general/check
 '
-echo 'PASS: FUSE mounts, unprivileged writes, system protection, capacity, and remount after restart.'
+echo 'PASS: FUSE mounts, unprivileged writes, system protection, capacity, persistent unmount and explicit remount.'

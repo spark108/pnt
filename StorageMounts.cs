@@ -2,18 +2,20 @@ using System.Collections.Concurrent;
 
 namespace Pnt;
 
-internal record StorageMountStatus(Guid Area, string Name, string? Path, bool Mounted, string? Error);
+internal record StorageMountStatus(Guid Area, string Name, string? Path, bool Mounted, string? Error, bool Enabled = true);
 
 internal sealed class StorageMounts(StorageControl core, StorageNetwork network, string root, string directory)
 {
     static readonly ConcurrentDictionary<string, byte> windowsPaths = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<Guid, StorageMountStatus> reports = new();
+    readonly SemaphoreSlim reconcile = new(1);
     readonly Dictionary<Guid, StorageFuseMount> linux = new();
 #if PNT_WINFSP
     readonly Dictionary<Guid, IDisposable> windows = new();
 #endif
     StorageFuseLibrary? fuse;
     long retryAt;
+    bool stopped;
 
     internal static bool IsMountedPath(string path) => OperatingSystem.IsWindows()
         ? Path.GetPathRoot(path) is { } drive && windowsPaths.ContainsKey(drive)
@@ -25,9 +27,47 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
         return string.Equals(path, root, comparison) || path.StartsWith(root + Path.DirectorySeparatorChar, comparison);
     }
 
-    internal StorageMountStatus[] Status(StorageArea[] areas) => areas.Select(area => reports.GetValueOrDefault(area.Id) ??
-        new StorageMountStatus(area.Id, area.Name, OperatingSystem.IsLinux() ? Path.Combine(root, area.Name) : null, false,
-            OperatingSystem.IsWindows() ? "Адаптер WinFsp недоступен." : null)).ToArray();
+    string? ExpectedPath(StorageArea area) => OperatingSystem.IsLinux() ? Path.Combine(root, area.Name) : null;
+
+    StorageMountStatus Status(StorageArea area, bool enabled) => enabled
+        ? reports.GetValueOrDefault(area.Id) ?? new(area.Id, area.Name, ExpectedPath(area), false, null)
+        : new(area.Id, area.Name, ExpectedPath(area), false, null, Enabled: false);
+
+    internal StorageMountStatus[] Status(CancellationToken token)
+    {
+        var (areas, disabled) = core.UseFiles(files => files.MountSettings(), token);
+        return areas.Select(area => Status(area, !disabled.Contains(area.Id))).ToArray();
+    }
+
+    internal async Task<StorageMountStatus> Configure(string name, bool enabled, CancellationToken token)
+    {
+        await reconcile.WaitAsync(token);
+        try
+        {
+            if (stopped) throw new IOException("Служба монтирования PNT Storage остановлена.");
+            var area = core.UseFiles(files => files.SetMount(name, enabled), token);
+            if (enabled) Refresh(token);
+            else Unmount(area.Id);
+            return Status(area, enabled);
+        }
+        finally { reconcile.Release(); }
+    }
+
+    void Refresh(CancellationToken token)
+    {
+        retryAt = 0;
+        var (known, disabled) = core.UseFiles(files => files.MountSettings(), token);
+        var areas = known.Where(area => !disabled.Contains(area.Id)).ToArray();
+        foreach (var id in reports.Keys.Where(id => !areas.Any(area => area.Id == id)).ToArray()) Unmount(id);
+        if (OperatingSystem.IsLinux()) RefreshLinux(areas, token);
+#if PNT_WINFSP
+        else if (OperatingSystem.IsWindows()) RefreshWindows(areas, token);
+#else
+        else if (OperatingSystem.IsWindows())
+            foreach (var area in areas) reports[area.Id] = new(area.Id, area.Name, null, false,
+                "Эта сборка PNT не содержит адаптер WinFsp. Обновите PNT штатным установщиком.");
+#endif
+    }
 
     internal async Task Run(CancellationToken token)
     {
@@ -37,49 +77,56 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
             do
             {
                 token.ThrowIfCancellationRequested();
-                if (Environment.TickCount64 >= retryAt)
+                await reconcile.WaitAsync(token);
+                try
                 {
-                    try
+                    if (Environment.TickCount64 >= retryAt)
                     {
-                        if (OperatingSystem.IsLinux()) RefreshLinux(token);
-#if PNT_WINFSP
-                        else if (OperatingSystem.IsWindows()) RefreshWindows(token);
-#endif
+                        try { Refresh(token); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+                        { Console.Error.WriteLine("pnt: Storage mount: " + e.Message); retryAt = Environment.TickCount64 + 60_000; }
                     }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
-                    { Console.Error.WriteLine("pnt: Storage mount: " + e.Message); retryAt = Environment.TickCount64 + 60_000; }
                 }
+                finally { reconcile.Release(); }
             }
             while (await timer.WaitForNextTickAsync(token));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
         {
-            foreach (var mount in linux.Values) mount.Dispose();
-#if PNT_WINFSP
-            if (OperatingSystem.IsWindows()) foreach (var id in windows.Keys.ToArray()) UnmountWindows(id);
-#endif
-            fuse?.Dispose();
-            linux.Clear();
-            reports.Clear();
+            await reconcile.WaitAsync();
+            try
+            {
+                stopped = true;
+                foreach (var id in reports.Keys.ToArray()) Unmount(id);
+                fuse?.Dispose();
+            }
+            finally { reconcile.Release(); }
         }
     }
 
-#if PNT_WINFSP
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    void UnmountWindows(Guid id)
+    void Unmount(Guid id)
     {
-        windows[id].Dispose();
-        windows.Remove(id);
-        if (reports.TryRemove(id, out var report) && report.Path is { } path) windowsPaths.TryRemove(path + '\\', out _);
+        if (linux.TryGetValue(id, out var mount))
+        {
+            mount.Dispose();
+            linux.Remove(id);
+        }
+#if PNT_WINFSP
+        if (windows.TryGetValue(id, out var windowsMount))
+        {
+            windowsMount.Dispose();
+            windows.Remove(id);
+            if (reports.GetValueOrDefault(id)?.Path is { } path) windowsPaths.TryRemove(path + '\\', out _);
+        }
+#endif
+        reports.TryRemove(id, out _);
     }
 
+#if PNT_WINFSP
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    void RefreshWindows(CancellationToken token)
+    void RefreshWindows(StorageArea[] areas, CancellationToken token)
     {
-        var areas = core.UseFiles(files => files.Areas(), token);
-        foreach (var id in windows.Keys.Where(id => !areas.Any(area => area.Id == id)).ToArray())
-            UnmountWindows(id);
         foreach (var area in areas.OrderByDescending(area => area.Id == StorageMetadata.SystemArea))
         {
             if (windows.ContainsKey(area.Id)) continue;
@@ -103,15 +150,11 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
 #endif
 
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
-    void RefreshLinux(CancellationToken token)
+    void RefreshLinux(StorageArea[] areas, CancellationToken token)
     {
-        var areas = core.UseFiles(files => files.Areas(), token);
-        foreach (var key in linux.Keys.Where(key => !areas.Any(area => area.Id == key) || !linux[key].Running).ToArray())
-        {
-            linux[key].Dispose();
-            linux.Remove(key);
-            reports.TryRemove(key, out _);
-        }
+        foreach (var key in linux.Keys.Where(key => !linux[key].Running).ToArray()) Unmount(key);
+        var pending = areas.Where(area => !linux.ContainsKey(area.Id)).ToArray();
+        if (pending.Length == 0) return;
         try
         {
             if (!File.Exists("/dev/fuse")) throw new IOException("Устройство /dev/fuse недоступно.");
@@ -124,14 +167,13 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or DllNotFoundException or BadImageFormatException or EntryPointNotFoundException)
         {
-            foreach (var area in areas) reports[area.Id] = new(area.Id, area.Name, Path.Combine(root, area.Name), false, error.Message);
+            foreach (var area in pending) reports[area.Id] = new(area.Id, area.Name, Path.Combine(root, area.Name), false, error.Message);
             retryAt = Environment.TickCount64 + 60_000;
             return;
         }
 
-        foreach (var area in areas)
+        foreach (var area in pending)
         {
-            if (linux.ContainsKey(area.Id)) continue;
             token.ThrowIfCancellationRequested();
             var path = Path.Combine(root, area.Name);
             try

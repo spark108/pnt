@@ -35,6 +35,13 @@ internal sealed partial class StorageFileSystem
     });
 
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
+    internal (StorageArea[] Areas, HashSet<Guid> Disabled) MountSettings() => ReadMetadata(meta => (meta.Areas(), meta.DisabledMounts()));
+    internal StorageArea SetMount(string name, bool enabled) => Change(meta =>
+    {
+        var area = meta.Area(name);
+        meta.SetMount(area.Id, enabled);
+        return area;
+    });
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
     internal long UniqueBytes() => ReadMetadata(meta => meta.UniqueBytes());
     internal StorageGcArea[] GcPlan(string? name) => ReadMetadata(meta => meta.GcPlan(name is null ? null : meta.Area(name).Id));

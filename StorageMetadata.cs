@@ -31,6 +31,8 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             CREATE INDEX IF NOT EXISTS vfs_entries_parent ON vfs_entries(area,parent,name_key,deleted);
             CREATE TABLE IF NOT EXISTS vfs_entry_births(
               entry TEXT PRIMARY KEY REFERENCES vfs_entries(id) ON DELETE CASCADE, created INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS vfs_mount_disabled(
+              area TEXT PRIMARY KEY REFERENCES vfs_areas(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS vfs_versions(
               id TEXT PRIMARY KEY, entry TEXT NOT NULL REFERENCES vfs_entries(id),
               size INTEGER NOT NULL, digest TEXT NOT NULL, author TEXT NOT NULL, created INTEGER NOT NULL,
@@ -107,6 +109,12 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
     const string VersionsSql = "SELECT id,entry,size,digest,author,created,profile,parents,head FROM vfs_versions";
 
     internal StorageArea[] Areas() => Read("SELECT id,name,policy,fixed FROM vfs_areas ORDER BY name_key", AreaRow).ToArray();
+
+    internal HashSet<Guid> DisabledMounts() => Read("SELECT area FROM vfs_mount_disabled", row => Id(row, 0)).ToHashSet();
+
+    internal void SetMount(Guid area, bool enabled) => Execute(enabled
+        ? "DELETE FROM vfs_mount_disabled WHERE area=$area"
+        : "INSERT OR IGNORE INTO vfs_mount_disabled(area) VALUES($area)", ("$area", Id(area)));
 
     internal StorageArea Area(string name) => Read("SELECT id,name,policy,fixed FROM vfs_areas WHERE name_key=$name",
         AreaRow, ("$name", StoragePath.Key(StoragePath.Name(name)))).SingleOrDefault() ??

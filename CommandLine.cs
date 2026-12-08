@@ -184,7 +184,15 @@ static class CommandLine
             options: [("--volume", "ID проверяемой области. По умолчанию все доступные.", false)]);
         Group("storage area", "Логические области файловой системы PNT Storage.");
         Group("storage mount", "Точки монтирования логических областей.");
+        var storageMount = groups["storage mount"];
+        var mountArea = new Argument<string>("area") { Arity = ArgumentArity.ZeroOrOne, Description = "Имя области для монтирования." };
+        var namedMountArea = new Option<string>("--area") { Description = "Имя области, включая имена, совпадающие с командами." };
+        storageMount.Arguments.Add(mountArea);
+        storageMount.Options.Add(namedMountArea);
+        storageMount.SetAction((result, _) => execute(["storage", "mount", "enable", result.GetValue(mountArea) ?? result.GetValue(namedMountArea) ??
+            throw new ArgumentException("Укажите имя области для монтирования.")]));
         Leaf("storage mount status", "Показать состояние монтирования областей.");
+        Leaf("storage unmount", "Размонтировать область на этом узле.", [("area", "Имя области.")]);
         Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
         var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
         Leaf("storage gc", "Проверить локальные ссылки или убрать временные файлы блоков.",

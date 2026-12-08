@@ -2,7 +2,9 @@ using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Unicode;
 
 namespace Pnt;
 
@@ -224,7 +226,11 @@ internal sealed partial class StorageControl : IDisposable
                 value = await network.Discover(localFiles.Peers(), token);
             }
             else if (args is ["mount", "status"])
-                value = mounts?.Status(localFiles.Areas()) ?? Array.Empty<StorageMountStatus>();
+                value = mounts?.Status(token) ?? Array.Empty<StorageMountStatus>();
+            else if (args is ["mount", "enable", var mountedArea])
+                value = await MountService().Configure(mountedArea, enabled: true, token);
+            else if (args is ["unmount", var unmountedArea])
+                value = await MountService().Configure(unmountedArea, enabled: false, token);
             else if (args is ["sync", "start", .. var syncOptions])
             {
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
@@ -482,9 +488,18 @@ internal sealed partial class StorageControl : IDisposable
             if (status.DefaultVolumeError is { } defaultError)
                 Console.Error.WriteLine("pnt: том Storage по умолчанию: " + defaultError);
         }
+        else if (args is ["mount" or "unmount", ..])
+        {
+            var readableJson = new JsonSerializerOptions(App.Json)
+                { WriteIndented = true, Encoder = JavaScriptEncoder.Create(UnicodeRanges.All) };
+            Console.WriteLine(JsonSerializer.Serialize(payload, readableJson));
+            if (args is ["mount", "enable", _] && payload.Deserialize<StorageMountStatus>(App.Json)?.Mounted != true) return 1;
+        }
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));
         return 0;
     }
+
+    StorageMounts MountService() => mounts ?? throw new IOException("Служба монтирования PNT Storage недоступна.");
 
     static void CheckResult(Message? response)
     {
