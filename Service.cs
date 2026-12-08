@@ -361,7 +361,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         await Peer.Send(peer.Stream, UpdateRollout.Advertise(new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),ProxyGroups:db.ProxyGroupSnapshot()), db.Update()));
     }
 
-    Message Sync() => UpdateRollout.Advertise(new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot()), db.Update());
+    Message Sync() => UpdateRollout.Advertise(new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot(),NodePlacements:db.NodePlacements()), db.Update());
 
     async Task Merge(Message m)
     {

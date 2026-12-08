@@ -66,5 +66,54 @@ static class NodeChecks
         }
         NodeManagement.ApplyDeparture(requester,member,reply);Assert(requester.Nodes().Single().Removed,"Confirmed node not removed from cluster state");
         Console.WriteLine("PASS: reboot confirmation, validation, deduplication, OS scheduling plans (no actual reboot); voluntary departure, addressed tasks, confirmation validation, clock skew and removal only after acknowledgement.");
+        await CheckPlacement(folder, requester);
+    }
+
+    static async Task CheckPlacement(string folder, Store replica)
+    {
+        using var store = new Store(Path.Combine(folder, "placement.db"));
+        var first = new Node(new string('1', 16), "docker", "192.0.2.1", "test", App.Now);
+        var nested = first with { Id = new string('2', 16), Name = "nested" };
+        var second = first with { Id = new string('3', 16), Name = "fastpanel2" };
+        var host = first with { Id = new string('4', 16), Name = "godish" };
+        var independent = first with { Id = new string('5', 16), Name = "independent" };
+        Node[] members = [first, nested, second, host, independent];
+        foreach (var node in members) store.Put(node);
+        store.Set("self", host.Id);
+        store.Set("cluster", "test");
+        Assert(store.ChangeNodePlacement(first.Id, host.Id) && store.ChangeNodePlacement(second.Id, host.Id) &&
+            store.ChangeNodePlacement(nested.Id, first.Id), "Could not save placements");
+        Assert(!store.ChangeNodePlacement(first.Id, host.Id), "Retry rewrote an existing placement");
+        foreach (var parent in new[] { host.Id, nested.Id })
+        {
+            try { store.ChangeNodePlacement(host.Id, parent); throw new Exception("Placement cycle accepted"); }
+            catch (ArgumentException) { }
+        }
+
+        string[] ids = [host.Id, "├ " + first.Id, "│ └ " + nested.Id, "└ " + second.Id, independent.Id];
+        foreach (var tap in new[] { false, true })
+        {
+            var rows = App.NodeRows(store, null, tap);
+            Assert(rows.Select(row => row[0].Value).SequenceEqual(ids) && rows.All(row => row.Length == (tap ? 6 : 5)),
+                "Node list lost placement order, symbols or columns");
+        }
+
+        var saved = store.NodePlacements();
+        await replica.MergeState(new Message("sync", Nodes: members, NodePlacements: saved));
+        Assert(replica.NodePlacements().Length == 3, "Placement links did not replicate");
+        try { store.ChangeNodePlacement(first.Id, null, second.Id); throw new Exception("Wrong host cleared the placement"); }
+        catch (ArgumentException) { }
+        Assert(store.ChangeNodePlacement(first.Id, null, host.Id), "Could not detach child from host");
+        await replica.MergeState(new Message("sync", NodePlacements: store.NodePlacements()));
+        await replica.MergeState(new Message("sync", NodePlacements: saved));
+        Assert(replica.NodePlacements().Single(link => link.Child == first.Id).Parent is null, "Stale replica restored a detached child");
+
+        var clock = App.Now;
+        NodePlacement[] concurrent = [new(first.Id, host.Id, clock), new(host.Id, first.Id, clock + 1)];
+        var left = NodePlacement.Parents(members, concurrent);
+        var right = NodePlacement.Parents(members, concurrent.Reverse());
+        Assert(left.SequenceEqual(right) && left.Count == 1 && left[host.Id] == first.Id,
+            "Concurrent placement cycle produced inconsistent trees");
+        Console.WriteLine("PASS: placement changes, cycles, detachment replication and intact node tables with nested branches.");
     }
 }

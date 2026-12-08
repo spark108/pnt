@@ -49,6 +49,9 @@ sealed partial class Store
             var ids = active.Select(n => n.Id).ToHashSet();
             bool Known(string id) => ids.Contains(id) || active.Any(n => n.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || n.Ip == id);
             var now = App.Now;
+            foreach (var placement in message.NodePlacements ?? [])
+                if (placement is not null && placement.Valid(now + 60_000) && nodes.ContainsKey(placement.Child) &&
+                    (placement.Parent is null || nodes.ContainsKey(placement.Parent))) batch.PutPlacement(placement);
             var links = batch.Times("direct_links");
             void Link(PingReport report)
             {
@@ -142,6 +145,12 @@ sealed partial class Store
         }
         public void Versioned<T>(string table, string id, long version, T value) => Execute(UpsertSql(table),
             ("$id", id), ("$version", version), ("$json", JsonSerializer.Serialize(value, App.Json)));
+        public void PutPlacement(NodePlacement value) => Execute("""
+            INSERT INTO node_placements(id,json,version) VALUES($id,$json,$version)
+            ON CONFLICT(id) DO UPDATE SET json=excluded.json,version=excluded.version
+            WHERE (excluded.version, json_extract(excluded.json,'$.parent') IS NULL, coalesce(json_extract(excluded.json,'$.parent'),''))
+                > (node_placements.version, json_extract(node_placements.json,'$.parent') IS NULL, coalesce(json_extract(node_placements.json,'$.parent'),''))
+            """, ("$id", value.Child), ("$version", value.Version), ("$json", JsonSerializer.Serialize(value, App.Json)));
         public void Report<T>(string table, string source, string target, long updated, T value, Dictionary<(string, string), long> times)
         {
             var key = (source, target);

@@ -76,6 +76,12 @@ pnt node routes [node]
 pnt node relay enable [node]
 pnt node relay disable [node]
 pnt node relay status [node]
+pnt node parent set <parent> [child]
+pnt node parent clear [child]
+pnt node parent show [child]
+pnt node children add <child> [parent]
+pnt node children remove <child> [parent]
+pnt node children list [parent]
 pnt node kick <node>
 pnt node remove <node>
 pnt node leave
@@ -88,6 +94,8 @@ Verify identities/certificates before approval. Bootstrap uses trust on first us
 A NAT node needs outbound access to a known member, without inbound port mapping. There is no public rendezvous service or UDP hole punching. Confirmed direct paths take priority; alternatives consider NAT transit, latency and stability.
 
 The default node list shows transport IPs, PNT RTT, and intermediate hops. The `[NAT]` marker appears next to the IP address. `--tap` (`-t`) shows TAP MAC addresses, IPs, and ICMP RTT. `node list <source-node>` uses that node's measurements for either view. `--interactive` (`-i`) refreshes either table until Ctrl+C. `kick` requests voluntary departure and propagates removal after acknowledgement; `remove` excludes without the target's response. Reboot restarts the OS after five seconds: one-target reboot requires entering its ID; `-f` requests forced reboot without bypassing confirmation.
+
+Use node placement for VMs and containers that run on another PNT node. Each child has one parent. The cluster synchronizes placement, rejects cycles when assigning a parent, and shows children directly under their parent in both node list views. RTT remains measured. An omitted child or parent argument selects the current node. In a wave, a participating host updates before its guests. Each guest also requires recent confirmation from its participating ancestors. The initiator has already updated when it announces the wave. Launch the wave from the host or an independent node to update a whole placement tree in host-first order. Changes to placement take effect in the next wave.
 
 All nodes, including existing members, default to ordinary transit. `node relay disable [node]` makes the selected node an **emergency relay**: new routes use it as an intermediate only when no ordinary route can be established. Its own commands and incoming endpoint connections remain available. Without `[node]`, the current node is selected; `*` supports confirmed bulk changes. The setting is persisted and synchronized across the cluster. Cached/discovered routes prefer ordinary relays even if emergency routes have lower latency. Ordinary paths are searched before emergency fallback, and regain preference after recovery. Discovery and synchronization still reach emergency relays; this is a routing preference, not a firewall ban. Existing streams are allowed to finish. `node list` shows a relay column; `node routes` marks emergency transit. Update all members so older software does not ignore the policy.
 

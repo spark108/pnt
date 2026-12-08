@@ -31,6 +31,7 @@ sealed partial class Store : IDisposable
             "CREATE TABLE IF NOT EXISTS link_traffic(source TEXT NOT NULL,target TEXT NOT NULL,json TEXT NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(source,target))",
             "CREATE TABLE IF NOT EXISTS direct_links(source TEXT NOT NULL,target TEXT NOT NULL,json TEXT NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(source,target))",
             "CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,json TEXT NOT NULL,version INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS node_placements(id TEXT PRIMARY KEY,json TEXT NOT NULL,version INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS vpn_servers(id TEXT PRIMARY KEY,json TEXT NOT NULL,version INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS vpn_devices(client TEXT PRIMARY KEY,epoch TEXT NOT NULL,device_key TEXT,version INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS vpn_clients(id TEXT PRIMARY KEY,json TEXT NOT NULL,version INTEGER NOT NULL)",
@@ -248,8 +249,12 @@ sealed partial class Store : IDisposable
             read.CommandText = "SELECT v FROM meta WHERE k='update_notice'";
             var json = read.ExecuteScalar() as string;
             var old = json is null ? null : JsonSerializer.Deserialize<UpdateNotice>(json, App.Json);
-            if (old is not null && (old.Version > notice.Version || old.Version == notice.Version && string.CompareOrdinal(old.Id, notice.Id) >= 0)) return;
-            if (old?.Wave is not null && (notice.Wave is null || notice.Wave.Previous != old.Id &&
+            var addsPlacement = old is { Wave: { Parents: null } oldWave } && notice.Wave is { Parents.Count: > 0 } newWave &&
+                old.Id == notice.Id && old.Commit == notice.Commit && old.Version == notice.Version &&
+                oldWave.Previous == newWave.Previous && oldWave.Order.SequenceEqual(newWave.Order);
+            if (!addsPlacement && old is not null && (old.Version > notice.Version || old.Version == notice.Version &&
+                string.CompareOrdinal(old.Id, notice.Id) >= 0)) return;
+            if (!addsPlacement && old?.Wave is not null && (notice.Wave is null || notice.Wave.Previous != old.Id &&
                 UpdateRollout.Pending(old, RolloutMembers(c, tx)))) return;
             using var write = c.CreateCommand(); write.Transaction = tx;
             write.CommandText = "INSERT INTO meta(k,v) VALUES('update_notice',$notice) ON CONFLICT(k) DO UPDATE SET v=excluded.v";

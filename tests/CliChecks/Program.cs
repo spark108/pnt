@@ -163,6 +163,12 @@ foreach(var suffix in new[]{Array.Empty<string>(),new[]{"-f"}})
 foreach(var invalid in new[]{new[]{"node","reboot"},new[]{"node","bad","reboot"},new[]{"node","reboot",rebootId},new[]{"node",rebootId,"reboot","--force"},new[]{"node",rebootId,"list"},new[]{"node",rebootId,"status"}})
     Require((await Invoke(invalid)).Code!=0&&executed is null,"Invalid reboot/node syntax accepted: "+string.Join(' ',invalid));
 Require((await Invoke("node",rebootId,"reboot","--help")).Code==0&&executed is null,"Reboot help executed task");
+foreach (var placement in new string[][]
+{
+    ["node", "parent", "set", "godish"], ["node", "parent", "set", "godish", "docker"], ["node", "parent", "clear"],
+    ["node", "children", "add", "fastpanel2", "godish"], ["node", "children", "remove", "fastpanel2"], ["node", "children", "list"]
+})
+    Require((await Invoke(placement)).Code == 17 && executed!.SequenceEqual(placement), "Placement argument binding failed");
 await Invoke("node","list");
 Require(executed!.SequenceEqual(new[] { "nodes" }), "Omitted optional arguments must remain omitted");
 await Invoke("node","list","--interactive");Require(executed!.SequenceEqual(new[]{"nodes","--interactive"}),"Interactive node-list flag became a source selector");

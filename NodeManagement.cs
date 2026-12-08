@@ -28,6 +28,45 @@ static class NodeManagement
         output.Write("Введите ID узла для подтверждения: ");output.Flush();
         return string.Equals(input.ReadLine()?.Trim(),target.Id,StringComparison.OrdinalIgnoreCase);
     }
+
+    internal static async Task Placement(Store db, X509Certificate2 cert, string scope, string[] args)
+    {
+        if (!Active(db)) throw new IOException("Узел не состоит в активном кластере.");
+        Node Resolve(string? key) => db.Resolve(key ?? db.Get("self")!) ?? throw new ArgumentException("Узел не найден.");
+
+        if (args is ["show" or "list", .. var target])
+        {
+            var node = Resolve(target.FirstOrDefault());
+            var members = db.Nodes().Where(member => !member.Removed).ToDictionary(member => member.Id);
+            var parents = NodePlacement.Parents(members.Values, db.NodePlacements());
+            if (scope == "parent")
+            {
+                if (parents.TryGetValue(node.Id, out var parent))
+                    CliOutput.Table(["ID", "Родительский узел"], [[parent, members[parent].Name]]);
+                else Console.WriteLine("Родительский узел не задан.");
+            }
+            else
+            {
+                var children = parents.Where(edge => edge.Value == node.Id).Select(edge => members[edge.Key])
+                    .OrderBy(child => child.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+                if (children.Length == 0) Console.WriteLine("Дочерние узлы не заданы.");
+                else CliOutput.Table(["ID", "Дочерний узел"], children.Select(child => new CliCell[] { child.Id, child.Name }));
+            }
+            return;
+        }
+
+        LocalAccess.DemandAdministrator();
+        var changed = (scope, args) switch
+        {
+            ("parent", ["set", var parent, .. var child]) => db.ChangeNodePlacement(Resolve(child.FirstOrDefault()).Id, Resolve(parent).Id),
+            ("parent", ["clear", .. var child]) => db.ChangeNodePlacement(Resolve(child.FirstOrDefault()).Id, null),
+            ("children", ["add", var child, .. var parent]) => db.ChangeNodePlacement(Resolve(child).Id, Resolve(parent.FirstOrDefault()).Id),
+            ("children", ["remove", var child, .. var parent]) => db.ChangeNodePlacement(Resolve(child).Id, null, Resolve(parent.FirstOrDefault()).Id),
+            _ => throw new ArgumentException("Укажите pnt node parent или pnt node children.")
+        };
+        if (changed) Console.WriteLine("Связь размещения сохранена. Узлов получило обновление: " + await App.Broadcast(db, cert) + ".");
+        else Console.WriteLine("Связь размещения уже в требуемом состоянии.");
+    }
     internal static async Task Reboot(Store db,X509Certificate2 cert,string destination,bool force,bool selectionConfirmed=false)
     {
         var target=db.Resolve(destination)??throw new Exception("Узел не найден.");

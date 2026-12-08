@@ -28,7 +28,7 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     string? Host = null, double? PingMs = null, bool Interactive = false,
     string? RequestId = null, long Deadline = 0, string[][]? Routes = null, PingReport[]? Links = null,
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
-    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null);
+    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null, NodePlacement[]? NodePlacements=null);
 
 static class App
 {
@@ -160,6 +160,8 @@ static class App
             case ["cache", .. var cacheArgs]: return await ComponentRelease.Command(db,cert,cacheArgs);
             case ["ftp", .. var ftpArgs]:await FtpControl.Command(db,cert,ftpArgs);break;
             case ["node","relay",var action,..var relayArgs]:await NodeManagement.Relay(db,cert,action,relayArgs);break;
+            case ["node", "parent" or "children", .. var placementArgs]:
+                await NodeManagement.Placement(db, cert, a[1], placementArgs); break;
             case ["cesium", .. var cesiumArgs]:await CesiumControl.Command(db,cesiumArgs);break;
             case ["install", "-r", var remoteHost]: return await Management.Remote(db, cert, remoteHost);
             case ["install", "-r", var packageHost, "--package", var package]: return await Management.Remote(db, cert, packageHost, package);
@@ -240,7 +242,7 @@ static class App
                 if (!string.Equals(ComponentRelease.Installed, commit, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(db.Self()?.SoftwareRevision, commit, StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Объявлять волну может узел с уже установленной целевой версией PNT.");
-                var wave = UpdateRollout.Plan(me, db.Nodes());
+                var wave = UpdateRollout.Plan(me, db.Nodes(), db.NodePlacements());
                 var current = db.AnnounceUpdate(commit, wave);
                 var origin = db.Self()!;
                 db.Put(origin with { SoftwareRevision = current.Commit, AppliedRollout = current.Id, Version = Math.Max(Now, origin.Version + 1) });
@@ -344,10 +346,11 @@ static class App
         Active(db);
         var source = fromNode is null ? db.Self()! : db.Resolve(fromNode) ?? throw new Exception("Узел для измерения пинга не найден.");
         var nodes = db.Nodes();
-        if (tap) return TapNodeRows(db, source, nodes.Where(node => !node.Removed));
+        var tree = NodePlacement.Tree(nodes, db.NodePlacements());
+        if (tap) return TapNodeRows(db, source, tree);
         var pings = db.Pings().Where(ping => ping.Source == source.Id).ToDictionary(ping => ping.Target);
         var rows = new List<CliCell[]>();
-        foreach (var node in nodes.Where(node => !node.Removed))
+        foreach (var (node, displayId) in tree)
         {
             var ping = source.Id == node.Id ? new PingReport(source.Id, node.Id, 0, Now, true, [source.Id])
                 : pings.GetValueOrDefault(node.Id);
@@ -356,13 +359,13 @@ static class App
                     ping.Route is { Length: > 2 } route ? " через " + string.Join(" → ", route.Skip(1).SkipLast(1).Select(x => nodes.FirstOrDefault(n => n.Id == x)?.Name ?? x)) : " через другой узел")
                 : long.TryParse(db.Get("peer_sync_seen:"+node.Id),out var seen)&&Now-seen<30_000?"нет замера":"нет связи";
             var address = node.BehindNat ? new CliCell(node.Ip + " [NAT]", "grey") : new CliCell(node.Ip);
-            rows.Add([node.Id, node.Name, address, new(status, status == "нет связи" ? "red" :
+            rows.Add([displayId, node.Name, address, new(status, status == "нет связи" ? "red" :
                 status is "update" or "нет замера" ? "yellow" : "green"), RelayCell(node)]);
         }
         return rows;
     }
 
-    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<Node> nodes)
+    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<(Node Node, string DisplayId)> tree)
     {
         var config = db.TapConfig();
         var pool = config?.Enabled == true ? db.TapPool() : null;
@@ -372,11 +375,11 @@ static class App
         var sourceStatus = statuses.GetValueOrDefault(source.Id);
         var now = Now;
         var rows = new List<CliCell[]>();
-        foreach (var node in nodes)
+        foreach (var (node, displayId) in tree)
         {
             if (pool?.Octets.TryGetValue(node.Id, out var octet) != true)
             {
-                rows.Add([node.Id, node.Name, "—", "—", "—", RelayCell(node)]);
+                rows.Add([displayId, node.Name, "—", "—", "—", RelayCell(node)]);
                 continue;
             }
             var ip = TapControl.Address(config!.Subnet, octet).ToString();
@@ -385,7 +388,7 @@ static class App
             var ping = sourceStatus?.Pings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
             var rtt = node.Id == source.Id && mac != "—" && now - status!.Updated is >= 0 and < 30_000 ? new CliCell("0 ms", "green")
                 : ping is not null ? new CliCell($"{ping.Ms} ms", "green") : new CliCell("нет замера", "yellow");
-            rows.Add([node.Id, node.Name, mac, ip, rtt, RelayCell(node)]);
+            rows.Add([displayId, node.Name, mac, ip, rtt, RelayCell(node)]);
         }
         return rows;
     }
@@ -445,7 +448,7 @@ static class App
     {
         var self = db.Self()!;
         var message = UpdateRollout.Advertise(new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
-            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot()), db.Update());
+            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(), NodePlacements: db.NodePlacements()), db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);
         var results = await Task.WhenAll(peers.Select(async node =>

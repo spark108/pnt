@@ -110,6 +110,8 @@ sealed partial class Store
             case nameof(Node): Put(Arg<Node>(0)); break;
             case nameof(Rule): Put(Arg<Rule>(0)); break;
             case nameof(Nodes): return Nodes();
+            case nameof(NodePlacements): return NodePlacements();
+            case nameof(ChangeNodePlacement): return ChangeNodePlacement(Arg<string>(0), Arg<string?>(1), Arg<string?>(2));
             case nameof(VpnServers): return VpnServers();
             case nameof(VpnClients): return VpnClients();
             case nameof(VpnDeviceSnapshot): return VpnDeviceSnapshot();

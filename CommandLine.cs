@@ -140,6 +140,14 @@ static class CommandLine
         Leaf("node relay enable", "Включить обычный транзит (по умолчанию у всех узлов).",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
         Leaf("node relay disable", "Использовать узел для транзита только при отсутствии обычного маршрута.",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
         Leaf("node relay status", "Показать режим транзита узла.",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
+        Group("node parent", "Родительский узел размещения."); groups["node parent"].Hidden = !clustered;
+        Leaf("node parent set", "Назначить родительский узел.", [("parent", "ID, имя или IP родителя."), ("child?", "Дочерний узел. По умолчанию текущий.")], hidden:!clustered);
+        Leaf("node parent clear", "Снять связь с родительским узлом.", [("child?", "Дочерний узел. По умолчанию текущий.")], hidden:!clustered);
+        Leaf("node parent show", "Показать родителя узла.", [("child?", "Дочерний узел. По умолчанию текущий.")], hidden:!clustered);
+        Group("node children", "Узлы, размещённые на этом хосте."); groups["node children"].Hidden = !clustered;
+        Leaf("node children add", "Назначить дочерний узел.", [("child", "ID, имя или IP дочернего узла."), ("parent?", "Родительский узел. По умолчанию текущий.")], hidden:!clustered);
+        Leaf("node children remove", "Снять связь с дочерним узлом.", [("child", "ID, имя или IP дочернего узла."), ("parent?", "Родительский узел. По умолчанию текущий.")], hidden:!clustered);
+        Leaf("node children list", "Показать дочерние узлы.", [("parent?", "Родительский узел. По умолчанию текущий.")], hidden:!clustered);
         Leaf("node requests", "Показать ожидающие заявки на вступление.", dispatch:"cluster requests", hidden:!clustered);
         Leaf("node accept", "Принять заявку нового узла.", [("id", "ID заявки либо * для всех ожидающих заявок.")], dispatch:"cluster accept", hidden:!clustered);
         Leaf("node reject", "Отклонить заявку нового узла.", [("id", "ID заявки либо * для всех ожидающих заявок.")], dispatch:"cluster reject", hidden:!clustered);

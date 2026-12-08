@@ -36,6 +36,7 @@ static class UpdateChecks
         try { source.AnnounceUpdate("invalid"); throw new Exception("Invalid commit accepted."); } catch (ArgumentException) { }
         Assert(source.Update()?.Id == latest.Id, "Invalid announcement changed state.");
         CheckWaves(commit);
+        CheckPlacementWave(directory, commit);
         CheckConsecutiveWaves(directory, commit);
         await CheckReleaseKits(directory, commit);
         Console.WriteLine("PASS: same-commit rollout, fresh event IDs, member reapplication, no automatic announcement loop, monotonic clocks and concurrent atomic announcements.");
@@ -104,6 +105,39 @@ static class UpdateChecks
         Assert(next.Wave?.Previous == first.Id && store.Get("update_applied") == next.Id,
             "Installing the next release on the initiator reopened a completed wave.");
         Console.WriteLine("PASS: a completed wave stays complete after the initiator installs a different release.");
+    }
+
+    static void CheckPlacementWave(string directory, string commit)
+    {
+        var now = App.Now;
+        Node Member(char digit, bool relay = true) => new(new string(digit, 16), $"node-{digit}", "192.0.2.1", "test", now,
+            RelayEnabled: relay, SoftwareRevision: commit);
+        var origin = Member('f');
+        var host = Member('3');
+        var first = Member('1', false);
+        var second = Member('2', false);
+        Node[] nodes = [origin, first, second, host];
+        var wave = UpdateRollout.Plan(origin.Id, nodes, [new(first.Id, host.Id, now), new(second.Id, host.Id, now)]);
+        Assert(UpdateRollout.Valid(wave) && wave.Order.SequenceEqual([origin.Id, host.Id, first.Id, second.Id]),
+            "The guests were scheduled before their host.");
+        Assert(!UpdateRollout.Valid(wave with { Parents = new() { [host.Id] = second.Id } }), "Forward placement dependency accepted.");
+        var notice = new UpdateNotice(Guid.NewGuid().ToString("N"), commit, now, wave);
+        var members = nodes.Select(node => node.Id == second.Id ? node : node with { AppliedRollout = notice.Id }).ToArray();
+        var confirmedHost = members.Single(node => node.Id == host.Id);
+        var confirmedSibling = members.Single(node => node.Id == first.Id);
+        var contacts = new Dictionary<string, UpdateObservation> { [first.Id] = new(confirmedSibling, now) };
+        Assert(!UpdateRollout.CanStart(notice, second.Id, members, contacts, now), "A reachable sibling bypassed the host check.");
+        contacts[host.Id] = new(confirmedHost, now - 31_000);
+        Assert(!UpdateRollout.CanStart(notice, second.Id, members, contacts, now), "A stale host unlocked its guest.");
+        contacts[host.Id] = new(confirmedHost, now);
+        Assert(UpdateRollout.CanStart(notice, second.Id, members, contacts, now), "The fresh host did not unlock its guest.");
+        using var store = new Store(Path.Combine(directory, "placement-wave.db"));
+        var olderPeer = notice with { Wave = wave with { Parents = null } };
+        store.PutUpdate(olderPeer);
+        store.PutUpdate(notice);
+        store.PutUpdate(olderPeer);
+        Assert(store.Update()?.Wave?.Parents?.GetValueOrDefault(second.Id) == host.Id, "Older peers erased the wave's placements.");
+        Console.WriteLine("PASS: host-first waves and independent host readiness for each guest.");
     }
 
     static async Task CheckReleaseKits(string directory, string revision)
