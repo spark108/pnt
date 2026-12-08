@@ -139,6 +139,10 @@ static class WebChecks
         const string activationError = "Тестовая ошибка запуска прокси.";
         var proxy = new ProxyService(db, cert, new((_, _) => Task.FromException<ProxyRuntime>(new IOException(activationError)),
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
+        var revision=new string('a',40);
+        using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
+        using var components=new ComponentCache(db,cert);
+        components.BindStorage(storage);
         var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         try
@@ -148,7 +152,19 @@ static class WebChecks
             Assert((await client.GetAsync("/api/imagery/nasa/0/0/0.jpg")).StatusCode==HttpStatusCode.Unauthorized,"Tile proxy bypassed authentication");
             Assert((await client.GetAsync("/api/cesium/ion/v1/assets/11/endpoint")).StatusCode==HttpStatusCode.Unauthorized,"Ion endpoint bypassed authentication");
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:web-test-password")));
+            Assert((await client.GetAsync("/")).StatusCode==HttpStatusCode.ServiceUnavailable,"Unpublished web assets unexpectedly served.");
             var state=await client.GetFromJsonAsync<JsonElement>("/api/state");var csrf=state.GetProperty("csrfToken").GetString()!;
+            using(var web=WebBundle.Pack(Path.Combine(AppContext.BaseDirectory,"web"))!)
+            {
+                var package=Path.Combine(folder,"web-fixture.zip");
+                await using(var output=File.Create(package)) await web.CopyToAsync(output);
+                await components.Publish(WebBundle.Name(revision),package,default);
+                File.Delete(package);
+            }
+            Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null)?.Path.StartsWith("/web/",StringComparison.Ordinal),default)==true,
+                "Web bundle was not stored in the system web folder.");
+            panel.Assets=new(components,revision);
+            Assert((await client.GetAsync("/")).IsSuccessStatusCode,"Web panel was not served from Storage.");
             Assert(state.GetProperty("traffic")[0].GetProperty("sentBytesPerSecond").GetDouble()==250000,"Web state omitted link throughput");
             Assert(state.GetProperty("nodes").EnumerateArray().Single(n=>n.GetProperty("id").GetString()=="bbbbbbbbbbbbbbbb").GetProperty("vpn").GetBoolean(),"VPN marker missing from state");
             Assert(state.GetProperty("cesium").GetProperty("configured").GetBoolean()&&!state.GetRawText().Contains(MasterToken),"State leaked master token");

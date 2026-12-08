@@ -24,10 +24,6 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
-    <EmbeddedResource Include="web/index.html" />
-    <EmbeddedResource Include="web/cesium.zip" />
-    <EmbeddedResource Include="web/geography.json" />
-    <EmbeddedResource Include="web/proxy/index.html;web/proxy/proxy.css;web/proxy/proxy.js" />
     <EmbeddedResource Include="proxy-packets/$(RuntimeIdentifier).gz" Condition="Exists('proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
     <EmbeddedResource Include="proxy-packets/*.gz" Condition="!Exists('proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
     <EmbeddedResource Include="proxy-packets/licenses.txt" Condition="Exists('proxy-packets/licenses.txt')" />

@@ -164,6 +164,9 @@ stage_kit() {
     runtime_packages
     if runtime_installed; then
         tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR" pnt pnt.sh deploy/pnt.service deploy/operation-ui.sh revision
+        if tar -tzf "$1" | grep -Fxq web.zip; then
+            tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR" web.zip
+        fi
     else
         tar --no-same-owner --no-same-permissions -xzf "$1" -C "$KIT_DIR"
     fi
@@ -173,6 +176,17 @@ stage_kit() {
     printf '%s\n' "$RELEASE_COMMIT" | grep -Eq '^[a-fA-F0-9]{40}$' || die 'Invalid release revision.'
     install -m 755 "$KIT_DIR/pnt" "$TEMP_DIR/build/pnt"
     BUILD_UNIT=$KIT_DIR/deploy/pnt.service
+}
+
+publish_web_assets() {
+    if [ -n "$KIT_DIR" ]; then
+        [ -f "$KIT_DIR/web.zip" ] || return 0
+        set -- web-publish installed "$KIT_DIR/web.zip"
+    else
+        [ -f "$SCRIPT_DIR/web/index.html" ] || return 0
+        set -- web-publish-directory installed "$SCRIPT_DIR/web"
+    fi
+    "$BIN" cache "$@" || printf '%s\n' 'PNT: не удалось опубликовать веб-панель в Storage.'
 }
 
 publish_release() {
@@ -271,6 +285,7 @@ install_local() {
     systemctl enable --now pnt.service
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Service did not start.'
+    publish_web_assets
     publish_release
     printf '✓ Служба установлена и запущена\n' >> "$PROGRESS"
 }
@@ -349,6 +364,7 @@ update_local() {
     systemctl is-active --quiet pnt.service || die 'Updated service did not start.'
     if [ -n "$KIT_DIR" ]; then save_source_dir; fi
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
+    publish_web_assets
     [ -n "$KIT_DIR" ] || publish_release
     if [ "$MAINT_STARTED" -eq 1 ]; then
         step 'Статус update снят' "$BIN" node maintenance done

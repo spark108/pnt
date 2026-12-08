@@ -2,8 +2,10 @@
 
 The `/proxy` page is built from `proxy/ProxyPanel.jsx`. After changing the React source, run
 `npm ci` and `npm run build` in `web/proxy`, then include the updated `proxy.js`.
-PNT embeds the production bundle, HTML and CSS. A normal .NET build and the running service
-use those assets without Node.js.
+The release kit carries the built assets as an optional web archive. The installer publishes
+it to `system/web/<commit>/<sha256>/web.zip` in PNT Storage. Running the panel does not require
+Node.js. To publish a directory of assets for the current version, run
+`pnt cache web-publish-directory installed web` on a node with PNT Storage.
 For a browser check, run the WebChecks server described below and use
 `node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright available.
 
@@ -13,8 +15,8 @@ For a browser check, run the WebChecks server described below and use
 [CesiumJS 1.146.0 npm package](https://registry.npmjs.org/cesium/-/cesium-1.146.0.tgz),
 plus the package's `LICENSE.md` and `ThirdParty.extra.json`. Source maps are omitted.
 The archive includes Cesium's bundled Natural Earth II imagery, workers and widgets.
-It is embedded in the .NET executable and served through the authenticated
-`/assets/cesium/` endpoint. No separate frontend install or build is needed.
+PNT serves it from the Storage web bundle through the authenticated `/assets/cesium/` endpoint.
+The node and its API can start before the archive becomes available.
 
 Archive SHA-256: `bd85b84b431b691ec1d03705666a94b7269d93dfb97bf408459a98c055fcf982`.
 

@@ -35,6 +35,24 @@ static class ComponentRelease
         LocalAccess.DemandAdministrator();
         using var cache = new ComponentCache(db, certificate);
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(args is ["release-seed", _] ? 30 : 8));
+        if (args is ["web-publish", var webRevision, var webArchive])
+        {
+            await PublishWeb(cache, ResolveRevision(webRevision), webArchive, limit.Token);
+            return 0;
+        }
+        if (args is ["web-publish-directory", var directoryRevision, var assets])
+        {
+            using var bundle = WebBundle.Pack(assets) ?? throw new DirectoryNotFoundException("Не найдены исходные файлы веб-панели.");
+            var temporary = Path.Combine(Path.GetTempPath(), "pnt-web-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await bundle.CopyToAsync(output, limit.Token);
+                await PublishWeb(cache, ResolveRevision(directoryRevision), temporary, limit.Token);
+                return 0;
+            }
+            finally { File.Delete(temporary); }
+        }
         if (args is ["release-resolve", var release, var platform, var archive])
         {
             var revision = ResolveRevision(release);
@@ -123,6 +141,16 @@ static class ComponentRelease
         var revision = release == "installed" ? Installed : release;
         if (!IsRevision(revision)) throw new ArgumentException("Укажите SHA Git или installed.");
         return revision!.ToLowerInvariant();
+    }
+
+    static async Task PublishWeb(ComponentCache cache, string revision, string archive, CancellationToken token)
+    {
+        using (var input = File.OpenRead(archive))
+        {
+            if (input.Length is <= 0 or > WebBundle.Maximum) throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
+            WebBundle.Read(input);
+        }
+        await cache.Publish(WebBundle.Name(revision), archive, token);
     }
 
     static async Task<string> ResolveLinux(ComponentCache cache, string revision, string target, bool complete, CancellationToken token)
@@ -228,6 +256,7 @@ static class ComponentRelease
         var scripts = windows ? new[] { "pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1" } :
             new[] { "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh" };
         files.AddRange(scripts.Select(name => (Path.Combine(source, name), name)));
+        using var web = WebBundle.Pack(Path.Combine(source, "web"));
         if (!windows && apt is not null && Directory.Exists(apt))
         {
             string[] buildPackages = ["dotnet-", "aspnetcore-", "netstandard-"];
@@ -243,6 +272,11 @@ static class ComponentRelease
         {
             using var zip = new ZipArchive(output, ZipArchiveMode.Create);
             foreach (var (file, name) in files) zip.CreateEntryFromFile(file, name, CompressionLevel.Fastest);
+            if (web is not null)
+            {
+                using var bundle = zip.CreateEntry(WebBundle.Archive, CompressionLevel.NoCompression).Open();
+                web.CopyTo(bundle);
+            }
             using var version = new StreamWriter(zip.CreateEntry("revision").Open());
             version.WriteLine(revision);
         }
@@ -255,6 +289,7 @@ static class ComponentRelease
                 using var input = File.OpenRead(file);
                 tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, name) { DataStream = input });
             }
+            if (web is not null) tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, WebBundle.Archive) { DataStream = web });
             foreach (var (name, value) in new[] { ("revision", revision), ("target", target) })
             {
                 using var metadata = new MemoryStream(System.Text.Encoding.ASCII.GetBytes(value + "\n"));

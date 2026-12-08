@@ -2,10 +2,8 @@
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><StartupObject>Pnt.WebChecks</StartupObject></PropertyGroup>
   <ItemGroup>
     <Compile Include="../../*.cs"/><Compile Include="WebChecks.cs"/>
-    <EmbeddedResource Include="../../web/index.html" Link="web/index.html" />
-    <EmbeddedResource Include="../../web/cesium.zip" Link="web/cesium.zip" />
-    <EmbeddedResource Include="../../web/geography.json" Link="web/geography.json" />
-    <EmbeddedResource Include="../../web/proxy/index.html;../../web/proxy/proxy.css;../../web/proxy/proxy.js" Link="web/proxy/%(Filename)%(Extension)" />
+    <Content Include="../../web/index.html;../../web/cesium.zip;../../web/geography.json" Link="web/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../web/proxy/index.html;../../web/proxy/proxy.css;../../web/proxy/proxy.js" Link="web/proxy/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <FrameworkReference Include="Microsoft.AspNetCore.App"/>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14"/>
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13"/>

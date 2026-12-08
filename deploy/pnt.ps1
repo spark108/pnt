@@ -264,6 +264,13 @@ try {
         Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
         Begin-Stage 'Starting Windows service' 95
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
+        try {
+            if($kit -and (Test-Path -LiteralPath (Join-Path $kit 'web.zip') -PathType Leaf)){
+                Native $exe -Arguments @('cache','web-publish','installed',(Join-Path $kit 'web.zip'))
+            }elseif(!$kit -and (Test-Path -LiteralPath (Join-Path $source 'web\index.html') -PathType Leaf)){
+                Native $exe -Arguments @('cache','web-publish-directory','installed',(Join-Path $source 'web'))
+            }
+        }catch{Write-Output ('Web assets could not be published to PNT Storage: '+$_.Exception.Message)}
         if((-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
             (Select-String -LiteralPath $kitWorker -SimpleMatch "'_install-storage-shell'" -Quiet))){
             Native $exe -Arguments @('_install-storage-shell')

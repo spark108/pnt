@@ -107,6 +107,33 @@ sealed partial class ComponentCache
         return new MemoryStream(await File.ReadAllBytesAsync(file, token), writable: false);
     }
 
+    internal async Task<(string Hash, Stream Data)?> OpenWebBundle(string name, string? current, CancellationToken token)
+    {
+        if (!WebBundle.IsName(name) || storage is not { } core) return null;
+        if (ServedDistribution(name, null) is { } entry)
+        {
+            if (entry.Manifest.Sha256 == current) return null;
+            if (entry.Manifest.Size > WebBundle.Maximum) throw new InvalidDataException("Комплект веб-панели слишком большой.");
+            var data = new MemoryStream((int)entry.Manifest.Size);
+            try
+            {
+                await core.UseFilesAsync(async files =>
+                {
+                    await files.CopyDistribution(entry, (bytes, ct) => data.WriteAsync(bytes, ct).AsTask(), token);
+                    return true;
+                }, token);
+                data.Position = 0;
+                return (entry.Manifest.Sha256, data);
+            }
+            catch { data.Dispose(); throw; }
+        }
+        using var transfer = new ComponentCache(db, certificate);
+        transfer.BindStorage(core);
+        var hash = await transfer.Find(name, null, WebBundle.Maximum, token);
+        if (hash is null || hash == current) return null;
+        return (hash, new MemoryStream(await File.ReadAllBytesAsync(transfer.Blob(hash), token), writable: false));
+    }
+
     async Task<bool> ImportLegacy(CachedComponent component, CancellationToken token)
     {
         var part = LegacyBlob(component.Sha256);

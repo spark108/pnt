@@ -257,6 +257,10 @@ static class CommandLine
         Leaf("cache publish", "Подписать и опубликовать файл компонента.", [("name", "Имя и версия компонента."), ("file", "Файл компонента.")]);
         Leaf("cache fetch", "Получить компонент из сети PNT.", [("name", "Имя и версия компонента."), ("destination", "Путь назначения.")]);
         Leaf("cache warm", "Подготовить зависимости TAP и прокси в кэше.", [("target", "Платформа комплекта.")]);
+        Leaf("cache web-publish", "Опубликовать комплект веб-панели в PNT Storage.",
+            [("revision", "SHA Git или installed."), ("archive", "Архив веб-панели.")]);
+        Leaf("cache web-publish-directory", "Собрать и опубликовать статику веб-панели в PNT Storage.",
+            [("revision", "SHA Git или installed."), ("path", "Каталог web.")]);
         Leaf("cache release-get", "Получить комплект релиза через PNT.", [("revision", "SHA Git, announced или installed."),
             ("target", "Платформа комплекта."), ("destination", "Путь для сохранения архива."), ("event?", "ID события автообновления.")]);
         Leaf("cache release-resolve", "Получить комплект Debian из PNT или доверенного источника релизов.", [("revision", "SHA Git или installed."),

@@ -421,7 +421,8 @@ internal sealed partial class StorageFileSystem
     internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
     {
         var parts = StoragePath.Parse(path);
-        if (parts.Length < 2 || parts[0] != "pnt" || !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
+        if (parts.Length < 2 || (parts[0] != "pnt" && !(parts[0] == "web" && WebBundle.IsName(component.Name))) ||
+            !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
             component.Size is <= 0 or > ComponentCache.MaxSize)
             throw new ArgumentException("Недопустимый системный компонент PNT Storage.");
         return WriteCore("system", path, data, null, token, null, component, createOnly: false);
@@ -492,7 +493,8 @@ internal sealed partial class StorageFileSystem
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
                     draft.Base is { } parent ? [parent] : []);
-                if (component is not null && path.StartsWith(DistributionRoot, StringComparison.Ordinal))
+                if (component is not null && (path.StartsWith(DistributionRoot, StringComparison.Ordinal) ||
+                    WebBundle.IsName(component.Name) && path.StartsWith(WebBundle.StorageRoot, StringComparison.Ordinal)))
                     meta.RecordDistribution(path, component);
                 meta.RecordVersion(draft.Area, version, identity);
                 return version;

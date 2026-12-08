@@ -31,7 +31,8 @@ static class ReleaseKit
                 name.AsSpan(4).IndexOfAny('/', '\\') < 0;
             if (!entries.Add(name) || entries.Count > 2048 ||
                 entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile) ||
-                (!Required.Contains(name) && name is not ("target" or "apt/complete") && !package) ||
+                (!Required.Contains(name) && name is not ("target" or "apt/complete" or WebBundle.Archive) && !package) ||
+                (name == WebBundle.Archive && entry.Length > WebBundle.Maximum) ||
                 entry.Length > 2 * ComponentCache.MaxSize - expanded ||
                 (entry.Length == 0 && name != "apt/complete"))
                 throw new InvalidDataException("Недопустимый файл в комплекте PNT: " + name);

@@ -74,7 +74,9 @@ internal sealed partial class StorageFileSystem
             if (await input.ReadAsync(buffer.AsMemory(0, 1), token) != 0) throw new IOException("Дистрибутив превышает подписанный размер.");
             return;
         }
-        await StoreBootstrapComponent(DistributionRoot + location + "/" + component.Sha256, component, input, token);
+        var path = WebBundle.IsName(name) ? $"{WebBundle.StorageRoot}{name[8..]}/{component.Sha256}/{WebBundle.Archive}" :
+            DistributionRoot + location + "/" + component.Sha256;
+        await StoreBootstrapComponent(path, component, input, token);
     }
 
     internal async Task CopyDistribution(StorageDistributionEntry entry, Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,

@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -22,6 +21,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
 {
     public const int Port = 8016;
     internal int ListeningPort {get;private set;}
+    internal WebAssets? Assets { get; set; }
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Dictionary<string, (int Failures, long Until)> attempts = new();
     readonly string csrfToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -83,15 +83,15 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             }
             await next();
         });
-        var resource = Assembly.GetExecutingAssembly().GetManifestResourceNames()
-            .Single(x => x.EndsWith(".web.index.html", StringComparison.OrdinalIgnoreCase));
-        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource)!;
-        using var reader = new StreamReader(stream);
-        var html = reader.ReadToEnd();
-        server.MapGet("/", () => Results.Content(html, "text/html; charset=utf-8"));
-        server.MapGet("/proxy", () => WebAssets.ProxyPage.Value);
-        server.MapGet("/assets/proxy.css", () => WebAssets.ProxyStyle.Value);
-        server.MapGet("/assets/proxy.js", () => WebAssets.ProxyScript.Value);
+        void MapAsset(string route, string file, string mime, bool cache = false)
+        {
+            Func<HttpContext, Task<IResult>> handler = context => Asset(file, mime, context, cache: cache);
+            server.MapGet(route, handler);
+        }
+        MapAsset("/", "index.html", "text/html; charset=utf-8");
+        MapAsset("/proxy", "proxy/index.html", "text/html; charset=utf-8");
+        MapAsset("/assets/proxy.css", "proxy/proxy.css", "text/css; charset=utf-8");
+        MapAsset("/assets/proxy.js", "proxy/proxy.js", "text/javascript; charset=utf-8");
         server.MapGet("/api/proxy", (CancellationToken token) => ProxyState(token));
         server.MapPost("/api/proxy/groups", (WebProxyGroup input, HttpContext context) =>
             ChangeProxyGroup(new(ProxyControl.Local, Name: input.Name, Command: "group-create"), context.RequestAborted));
@@ -124,8 +124,9 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         server.MapPut("/api/proxy/enabled", (WebProxyEnabled input, HttpContext context) => input.Enabled is { } enabled
             ? ChangeProxy(new Message(ProxyControl.Local, Command: enabled ? "enable" : "disable"), context.RequestAborted)
             : Task.FromResult(Results.BadRequest(new { error = "Укажите состояние прокси." })));
-        server.MapGet("/assets/cesium/{**path}",WebAssets.Cesium);
-        server.MapGet("/assets/geography.json",WebAssets.Geography);
+        server.MapGet("/assets/cesium/{**path}", (string? path, HttpContext context) => path is null
+            ? Task.FromResult(Results.NotFound()) : Asset(path, WebAssets.CesiumType(path), context, globe: true, cache: true));
+        MapAsset("/assets/geography.json", "geography.json", "application/json; charset=utf-8", cache: true);
         server.MapGet("/api/cesium/ion/v1/assets/{asset:long}/endpoint",async (long asset,HttpContext context)=>
         {
             var config=db.Cesium();
@@ -231,6 +232,9 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         }
         catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
     }
+
+    Task<IResult> Asset(string path, string contentType, HttpContext context, bool globe = false, bool cache = false) =>
+        Assets?.Serve(path, contentType, context, globe, cache) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
     async Task<IResult> ProxyState(CancellationToken token)
     {

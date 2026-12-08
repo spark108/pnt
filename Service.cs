@@ -24,6 +24,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             {
                 ftp.Storage = new(value, storageNetwork);
                 components.BindStorage(value);
+                if (ComponentRelease.Installed is { } revision) web.Assets = new(components, revision);
             }
         }
     }
