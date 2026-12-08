@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace Pnt;
 
 record FileRequest(string Operation,string Path="/",string? Destination=null,long Offset=0,int Count=0,string? Transfer=null,string? Version=null,string? Hash=null,string? Settings=null);
-record FileEntry(string Name,bool Directory,long Size,string Modified,string Version);
+record FileEntry(string Name,bool Directory,long Size,string Modified,string Version,string? Created=null);
 record FileReply(FileEntry[]? Entries=null,FileEntry? Entry=null,long Offset=0,int Count=0,bool More=false,string? Version=null,string? Hash=null);
 record FileUpload(string Id,string Path,string Original,long Start,long Offset,string Settings,long Updated,bool Done=false,string? Hash=null,bool Prepared=false,long LastOffset=-1,int LastCount=0,string? LastHash=null);
 
@@ -35,7 +35,8 @@ static class FileService
     }
     static string Stamp(FileSystemInfo info)=>info.Exists?(info is FileInfo f?f.Length:0)+":"+info.LastWriteTimeUtc.Ticks:"missing";
     static string Version(string path)=>Stamp(Directory.Exists(path)?new DirectoryInfo(path):new FileInfo(path));
-    static FileEntry Entry(FileSystemInfo info)=>new(info.Name,info is DirectoryInfo,info is FileInfo file?file.Length:0,info.LastWriteTimeUtc.ToString("yyyyMMddHHmmss"),Stamp(info));
+    static FileEntry Entry(FileSystemInfo info)=>new(info.Name,info is DirectoryInfo,info is FileInfo file?file.Length:0,
+        FtpTime.Format(info.LastWriteTimeUtc),Stamp(info),FtpTime.Format(info.CreationTimeUtc));
     static string Stage(FileUpload upload)=>Path.Combine(Path.GetDirectoryName(upload.Path)!,".pnt-upload-"+upload.Id+".part");
     static void Save(Store db,FileUpload upload)=>db.Set("ftp_upload:"+upload.Id,JsonSerializer.Serialize(upload,App.Json));
     static FileUpload Upload(Store db,FileRequest request,string path)
@@ -71,9 +72,12 @@ static class FileService
         var path=Native(request.Path,root);
         if(path.Length==0)
         {
-            if(request.Operation=="stat")return (new(Entry:new("/",true,0,"19700101000000","drives")),null);
+            var since=FtpTime.Format(db.Ftp()?.Version ?? 0);
+            if(request.Operation=="stat")return (new(Entry:new("/",true,0,since,"drives",since)),null);
             if(request.Operation!="list")throw new IOException("Корень дисков доступен только для просмотра.");
-            return (new(Entries:DriveInfo.GetDrives().Select(d=>new FileEntry(d.Name[..1],true,0,"19700101000000","drive")).ToArray()),null);
+            return (new(Entries:DriveInfo.GetDrives().Select(d=>d.IsReady
+                ? Entry(d.RootDirectory) with { Name=d.Name[..1] }
+                : new FileEntry(d.Name[..1],true,0,since,"drive",since)).ToArray()),null);
         }
         if(request.Operation=="stat")
         {

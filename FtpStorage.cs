@@ -1,18 +1,14 @@
-using System.Globalization;
-
 namespace Pnt;
 
 internal sealed class FtpStorage(StorageControl core, StorageNetwork network)
 {
     internal const string Folder = "PNT Storage";
-    const string Epoch = "19700101000000";
-
     internal FileEntry[] List(string? area, string path, CancellationToken token) => core.UseFiles(files =>
-        area is null ? files.Areas().Select(value => Directory(value.Name, value.Id.ToString("N"))).ToArray() :
+        area is null ? files.Areas().Select(value => Entry(files.Stat(value.Name, "/"))).ToArray() :
         files.List(area, path).Select(Entry).ToArray(), token);
 
-    internal FileEntry Stat(string? area, string path, CancellationToken token) => area is null ? Directory(Folder, "storage") :
-        core.UseFiles(files => Entry(files.Stat(area, path)), token);
+    internal FileEntry Stat(string? area, string path, CancellationToken token) => area is null
+        ? Directory(Folder, "storage", core.Created) : core.UseFiles(files => Entry(files.Stat(area, path)), token);
 
     internal Task<bool> Transfer(string area, string path, Stream stream, long offset, bool upload, CancellationToken token) =>
         core.UseFilesAsync(async files =>
@@ -46,15 +42,18 @@ internal sealed class FtpStorage(StorageControl core, StorageNetwork network)
     internal void Rename(string area, string from, string to, CancellationToken token) =>
         core.UseFiles(files => files.Move(area, from, to), token);
 
-    static FileEntry Directory(string name, string version) => new(name, true, 0, Epoch, version);
+    static FileEntry Directory(string name, string version, long created)
+    {
+        var time = FtpTime.Format(created);
+        return new(name, true, 0, time, version, time);
+    }
 
     static FileEntry Entry(StorageFileInfo file)
     {
-        if (file.Entry.Directory) return Directory(file.Entry.Name, file.Entry.Id.ToString("N"));
+        if (file.Entry.Directory) return Directory(file.Entry.Name, file.Entry.Id.ToString("N"), file.Created);
         var version = file.Heads.FirstOrDefault();
-        var modified = version is { Created: >= 0 and <= 253402300799999 }
-            ? DateTimeOffset.FromUnixTimeMilliseconds(version.Created).UtcDateTime.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) : Epoch;
-        return new(file.Entry.Name, false, version?.Size ?? 0, modified, version?.Id.ToString("N") ?? file.Entry.Id.ToString("N"));
+        return new(file.Entry.Name, false, version?.Size ?? 0, FtpTime.Format(version?.Created ?? file.Created),
+            version?.Id.ToString("N") ?? file.Entry.Id.ToString("N"), FtpTime.Format(file.Created));
     }
 
     sealed class PrefixStream(IAsyncEnumerable<ReadOnlyMemory<byte>> prefix, Stream tail) : Stream

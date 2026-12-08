@@ -55,7 +55,7 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
     FileRemote Remote(Node node,CancellationToken token)=>new(db,cert,node.Id,settings,token);
     async Task<FileEntry> Stat(FtpPath? path)
     {
-        if(path is null)return new("/",true,0,"19700101000000","root");
+        if(path is null)return VirtualDirectory("/", "root");
         if (path.Storage) return gateway.Storage!.Stat(path.Area, path.Path, stopped);
         using var connection=Remote(path.Node!,stopped);return (await connection.Call(new("stat",path.Path))).Reply.Entry??throw new IOException("Нет сведений о файле.");
     }
@@ -91,7 +91,13 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
         catch(Exception e)when(!stopped.IsCancellationRequested){await Reply(426,"Transfer failed: "+e.Message);}
         finally{gateway.Release(socket);}
     }
-    static string Facts(FileEntry e)=>$"type={(e.Directory?"dir":"file")};size={e.Size};modify={e.Modified}; ";
+    FileEntry VirtualDirectory(string name, string version)
+    {
+        var created = FtpTime.Format(db.Ftp()?.Version ?? 0);
+        return new(name, true, 0, created, version, created);
+    }
+    static string Facts(FileEntry e)=>$"type={(e.Directory?"dir":"file")};size={e.Size};modify={e.Modified};" +
+        (e.Created is null ? " " : $"create={e.Created}; ");
     static string Listing(FileEntry e)=>$"{(e.Directory?'d':'-')}rw-r--r-- 1 pnt pnt {e.Size.ToString(CultureInfo.InvariantCulture)} {DateTime.ParseExact(e.Modified,"yyyyMMddHHmmss",CultureInfo.InvariantCulture).ToString("MMM dd HH:mm",CultureInfo.InvariantCulture)} ";
     async Task List(string argument,string mode)
     {
@@ -102,7 +108,7 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
             if (path is null)
             {
                 if (gateway.Storage is { } storage) await Write(storage.Stat(null, "/", token));
-                foreach(var n in db.Nodes().Where(n=>!n.Removed).OrderBy(n=>n.Id))await Write(new(Folder(n),true,0,"19700101000000","node"));
+                foreach(var n in db.Nodes().Where(n=>!n.Removed).OrderBy(n=>n.Id))await Write(VirtualDirectory(Folder(n), "node"));
                 return;
             }
             if (path.Storage)
@@ -132,7 +138,7 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
                     using var limit=CancellationTokenSource.CreateLinkedTokenSource(stopped);limit.CancelAfter(TimeSpan.FromSeconds(15));
                     await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{ServerCertificate=cert,EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},limit.Token);tls=true;continue;
                 }
-                if(command=="FEAT"){await control.WriteAsync(Encoding.UTF8.GetBytes("211-Features\r\n AUTH TLS\r\n PBSZ\r\n PROT\r\n UTF8\r\n EPSV\r\n SIZE\r\n MDTM\r\n MLST type*;size*;modify*;\r\n REST STREAM\r\n TVFS\r\n211 End\r\n"),stopped);continue;}
+                if(command=="FEAT"){await control.WriteAsync(Encoding.UTF8.GetBytes("211-Features\r\n AUTH TLS\r\n PBSZ\r\n PROT\r\n UTF8\r\n EPSV\r\n SIZE\r\n MDTM\r\n MLST type*;size*;modify*;create*;\r\n REST STREAM\r\n TVFS\r\n211 End\r\n"),stopped);continue;}
                 if(command=="SYST"){await Reply(215,"UNIX Type: L8");continue;}
                 if(command=="NOOP"){await Reply(200,"OK");continue;}
                 if(!tls){await Reply(534,"AUTH TLS required before authentication.");continue;}

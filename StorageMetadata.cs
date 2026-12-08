@@ -29,6 +29,8 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
               directory INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS vfs_live_path ON vfs_entries(area,parent,name_key) WHERE deleted=0;
             CREATE INDEX IF NOT EXISTS vfs_entries_parent ON vfs_entries(area,parent,name_key,deleted);
+            CREATE TABLE IF NOT EXISTS vfs_entry_births(
+              entry TEXT PRIMARY KEY REFERENCES vfs_entries(id) ON DELETE CASCADE, created INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS vfs_versions(
               id TEXT PRIMARY KEY, entry TEXT NOT NULL REFERENCES vfs_entries(id),
               size INTEGER NOT NULL, digest TEXT NOT NULL, author TEXT NOT NULL, created INTEGER NOT NULL,
@@ -52,8 +54,22 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             """);
         AddArea(new(SystemArea, "system", "protected", true));
         AddArea(new(General, "general", "balanced", true));
+        Execute("""
+            INSERT OR IGNORE INTO vfs_entry_births(entry,created)
+              SELECT e.id,coalesce((SELECT min(v.created) FROM vfs_versions v WHERE v.entry=e.id),$created)
+              FROM vfs_entries e WHERE NOT EXISTS(SELECT 1 FROM vfs_entry_births b WHERE b.entry=e.id)
+            """, ("$created", App.Now));
         InitializeJournal();
         Execute("DELETE FROM vfs_drafts WHERE NOT EXISTS(SELECT 1 FROM vfs_incoming_manifests m WHERE m.id=vfs_drafts.id)");
+    }
+
+    internal void RecordBirth(Guid entry) => Execute("INSERT OR IGNORE INTO vfs_entry_births(entry,created) VALUES($id,$created)",
+        ("$id", Id(entry)), ("$created", App.Now));
+
+    internal long Birth(Guid entry)
+    {
+        using var command = Query("SELECT created FROM vfs_entry_births WHERE entry=$id", ("$id", Id(entry)));
+        return command.ExecuteScalar() is long time ? time : 0;
     }
 
     SqliteCommand Query(string sql, params (string Name, object Value)[] parameters)
@@ -103,6 +119,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             INSERT INTO vfs_entries(id,area,parent,name,name_key,directory) VALUES($id,$id,NULL,$name,$key,1) ON CONFLICT(id) DO NOTHING;
             """, ("$id", Id(area.Id)), ("$name", area.Name), ("$key", StoragePath.Key(area.Name)),
             ("$policy", area.Policy), ("$fixed", area.Fixed));
+        RecordBirth(area.Id);
     }
 
     internal void RemoveArea(StorageArea area)
@@ -142,6 +159,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
         Execute("INSERT INTO vfs_entries(id,area,parent,name,name_key,directory) VALUES($id,$area,$parent,$name,$key,$directory)",
             ("$id", Id(value.Id)), ("$area", Id(area)), ("$parent", Id(parent)), ("$name", name),
             ("$key", StoragePath.Key(name)), ("$directory", directory));
+        RecordBirth(value.Id);
         return value;
     }
 

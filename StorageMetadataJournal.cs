@@ -214,6 +214,7 @@ internal sealed partial class StorageMetadata
         var stored = Entry(entry.Id);
         if (stored.Area != entry.Area || stored.Directory != entry.Directory)
             throw new InvalidDataException("Несовместимое изменение идентификатора объекта Storage.");
+        RecordBirth(entry.Id);
         SetIntent(entry, change);
     }
 

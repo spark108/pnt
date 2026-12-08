@@ -25,6 +25,7 @@ internal sealed partial class StorageControl : IDisposable
     StorageFileSystem? files;
     int active;
     bool stopped;
+    internal long Created { get; } = App.Now;
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
         string? installationDirectory = null)
@@ -42,6 +43,7 @@ internal sealed partial class StorageControl : IDisposable
             StorageDisk.CheckPath(data);
             Directory.CreateDirectory(directory);
             StorageDisk.ProtectDirectory(directory);
+            Created = new DateTimeOffset(Directory.GetCreationTimeUtc(directory)).ToUnixTimeMilliseconds();
             var key = Path.Combine(directory, Authority);
             if (!File.Exists(key)) CreateAuthority(key);
             authority = ReadAuthority(key);

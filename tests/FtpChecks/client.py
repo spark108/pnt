@@ -37,6 +37,8 @@ assert directory.split("/")[1] in ftp.nlst(), "Node filesystem root missing"
 ftp.cwd("/" + node + directory)
 assert directory in ftp.pwd()
 ftp.mkd("Каталог проверки")
+native_created = dict(ftp.mlsd())["Каталог проверки"]["create"]
+assert native_created.isdigit() and len(native_created) == 14 and native_created != "19700101000000"
 ftp.cwd("Каталог проверки")
 data = bytes(range(256)) * 12001
 ftp.storbinary("STOR тест.bin", io.BytesIO(data))
@@ -64,11 +66,20 @@ except ftplib.error_perm:
     pass
 if len(sys.argv) > 4 and sys.argv[4] == "storage":
     ftp.cwd("/")
+    root_facts = dict(ftp.mlsd())
+    assert root_facts["PNT Storage"]["create"] != "19700101000000"
+    assert root_facts[node]["create"] != "19700101000000"
     assert "PNT Storage" in ftp.nlst()
     ftp.cwd("/PNT Storage")
+    assert dict(ftp.mlsd())["general"]["create"] != "19700101000000"
     assert set(ftp.nlst()) == {"system", "general"}
     ftp.cwd("general")
     ftp.mkd("Общие отчёты")
+    created = dict(ftp.mlsd())["Общие отчёты"]["create"]
+    assert created.isdigit() and len(created) == 14 and created != "19700101000000"
+    ftp.rename("Общие отчёты", "Переименованные отчёты")
+    assert dict(ftp.mlsd())["Переименованные отчёты"]["create"] == created
+    ftp.rename("Переименованные отчёты", "Общие отчёты")
     ftp.cwd("Общие отчёты")
     assert ftp.pwd() == "/PNT Storage/general/Общие отчёты"
     ftp.storbinary("STOR отчёт.bin", io.BytesIO(data))

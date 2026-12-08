@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 
 namespace Pnt;
 
-internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads);
+internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads, long Created);
 internal record StorageRead(Guid Area, StorageVersion Version);
 
 internal sealed partial class StorageFileSystem
@@ -199,7 +199,7 @@ internal sealed partial class StorageFileSystem
     }
 
     static StorageFileInfo Info(StorageMetadata meta, StorageEntry entry) =>
-        new(entry, entry.Directory ? [] : meta.Versions(entry.Id).Where(version => version.Head).ToArray());
+        new(entry, entry.Directory ? [] : meta.Versions(entry.Id).Where(version => version.Head).ToArray(), meta.Birth(entry.Id));
 
     internal StorageFileInfo[] List(string area, string path) => ReadMetadata(meta =>
         meta.Children(Folder(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))).Id).Select(entry => Info(meta, entry)).ToArray());
