@@ -233,7 +233,7 @@ try {
         Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
         Begin-Stage 'Starting Windows service' 95
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
-        if((!$kit -or $Action -eq 'install') -and $releaseRevision -match '^[a-f0-9]{40}$'){
+        if(-not $LocalOnly -and (!$kit -or $Action -eq 'install') -and $releaseRevision -match '^[a-f0-9]{40}$'){
             try{Native $exe -Arguments @('cache','release-publish',$releaseRevision,$rid,$exe,$source)}
             catch{Write-Output ("PNT release could not be cached: " + $_.Exception.Message)}
         }
