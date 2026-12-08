@@ -117,7 +117,7 @@ static class App
                 var identityPath = Path.Combine(Dir, "node.pfx");
                 using var identity = Certificate.Load(identityPath);
                 LocalAccess.AllowGroupRead(identityPath);
-                using var storage = new StorageControl(Dir, Certificate.Id(identity), identity);
+                using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true);
                 if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity, storage);
                 else await new Service(local, identity) { Storage = storage }.Run();
                 return 0;

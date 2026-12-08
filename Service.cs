@@ -67,6 +67,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         proxy.GroupChanged = WakeGroupSync;
         _ = Task.Run(Maintain);
         var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
+        var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
@@ -87,6 +88,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             await tapWork;
             await proxyWork;
             await storageWork;
+            await mountWork;
             await ftp.Stop();
             await web.Stop();
             control.Stop();

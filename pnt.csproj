@@ -8,6 +8,14 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(PntWithWinFsp)' == 'true'">
+    <DefineConstants>$(DefineConstants);PNT_WINFSP</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PntWithWinFsp)' == 'true'">
+    <PackageReference Include="winfsp.net" Version="2.2.26323" />
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
@@ -21,6 +29,7 @@
     <EmbeddedResource Include="proxy-packets/*.gz" Condition="!Exists('proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
     <EmbeddedResource Include="proxy-packets/licenses.txt" Condition="Exists('proxy-packets/licenses.txt')" />
     <EmbeddedResource Include="deploy/access.ps1" />
+    <EmbeddedResource Include="$(PntFuseBridge)" LogicalName="pnt.storage.fuse3" Condition="'$(PntFuseBridge)' != ''" />
     <EmbeddedResource Include="deploy/vpn_adapter.py" />
     <EmbeddedResource Include="deploy/vpn_server.py" />
     <PackageReference Include="System.CommandLine" Version="2.0.0" />

@@ -16,6 +16,7 @@ internal sealed class StorageControl : IDisposable
     readonly string node;
     readonly X509Certificate2? identity;
     readonly string mountRoot;
+    readonly bool automaticMount;
     readonly object gate = new();
     readonly byte[]? authority;
     readonly string? initializationError;
@@ -24,11 +25,12 @@ internal sealed class StorageControl : IDisposable
     int active;
     bool stopped;
 
-    internal StorageControl(string data, string node, X509Certificate2? identity = null)
+    internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false)
     {
         directory = Path.Combine(data, "storage");
         this.node = node;
         this.identity = identity;
+        this.automaticMount = automaticMount;
         mountRoot = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT", "mount", "storage")
             : "/opt/pnt/storage";
@@ -46,6 +48,15 @@ internal sealed class StorageControl : IDisposable
             initializationError = e.Message;
             Console.Error.WriteLine("pnt: Storage: " + initializationError);
         }
+    }
+
+    StorageMounts? mounts;
+
+    internal Task RunMounts(StorageNetwork network, CancellationToken token)
+    {
+        if (!automaticMount || authority is null) return Task.CompletedTask;
+        mounts = new(this, network, mountRoot, directory);
+        return mounts.Run(token);
     }
 
     static void CreateAuthority(string path)
@@ -107,6 +118,26 @@ internal sealed class StorageControl : IDisposable
         finally { Leave(); }
     }
 
+    internal async Task<int> ReadMounted(StorageRead read, long offset, int size, IntPtr output, StorageNetwork network,
+        CancellationToken token) => await UseFilesAsync(async files =>
+    {
+        var count = 0;
+        await foreach (var bytes in files.ReadDistributed(read, offset, size, network, token))
+        {
+            var part = bytes.ToArray();
+            System.Runtime.InteropServices.Marshal.Copy(part, 0, IntPtr.Add(output, count), part.Length);
+            count += part.Length;
+        }
+        return count;
+    }, token);
+
+    internal StorageStatus VolumeStatus(CancellationToken token)
+    {
+        var core = Enter(token);
+        try { return core.Blocks.Status(); }
+        finally { Leave(); }
+    }
+
     internal bool IsConfigured
     {
         get { lock (gate) return !stopped && authority is not null &&
@@ -151,6 +182,8 @@ internal sealed class StorageControl : IDisposable
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");
                 value = await network.Discover(localFiles.Peers(), token);
             }
+            else if (args is ["mount", "status"])
+                value = mounts?.Status(localFiles.Areas()) ?? Array.Empty<StorageMountStatus>();
             else if (args is ["sync", "start", .. var syncOptions])
             {
                 if (network is null) throw new IOException("Сетевой транспорт Storage недоступен.");

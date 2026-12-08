@@ -180,6 +180,8 @@ static class CommandLine
         Leaf("storage scrub", "Проверить хеши блоков и восстановить локальный индекс.",
             options: [("--volume", "ID проверяемой области. По умолчанию все доступные.", false)]);
         Group("storage area", "Логические области файловой системы PNT Storage.");
+        Group("storage mount", "Точки монтирования логических областей.");
+        Leaf("storage mount status", "Показать состояние монтирования областей.");
         Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
         var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
         Leaf("storage gc", "Проверить локальные ссылки или убрать временные файлы блоков.",

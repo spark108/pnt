@@ -81,7 +81,7 @@ runtime_packages() {
         13) icu_package=libicu76; ssl_package=libssl3t64 ;;
         *) die 'Debian 12 or 13 is required.' ;;
     esac
-    RUNTIME_PACKAGES="ca-certificates curl openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g $icu_package $ssl_package libmsquic"
+    RUNTIME_PACKAGES="ca-certificates curl openssh-client systemd nftables iptables iproute2 util-linux bsdutils python3 libc6 libgcc-s1 libgssapi-krb5-2 libstdc++6 tzdata zlib1g fuse3 $icu_package $ssl_package libmsquic"
 }
 
 apt_install() { apt-get -o "Dir::Cache::archives=$TEMP_DIR/apt/" "$@"; }
@@ -114,6 +114,7 @@ install_dependencies() {
     if runtime_installed; then
         [ "${1:-}" != runtime ] || return 0
         if command -v git >/dev/null 2>&1 && command -v dotnet >/dev/null 2>&1 &&
+            command -v cc >/dev/null 2>&1 && pkg-config --exists fuse3 &&
             dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then return 0; fi
     fi
     export DEBIAN_FRONTEND=noninteractive
@@ -123,7 +124,7 @@ install_dependencies() {
     configure_microsoft_packages "$TEMP_DIR/packages-microsoft-prod.deb"
     apt_install install -y libmsquic
     [ "${1:-}" != runtime ] || return 0
-    apt_install install -y git
+    apt_install install -y git gcc libc6-dev pkg-config libfuse3-dev
     if ! command -v dotnet >/dev/null 2>&1 || ! dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
         apt_install install -y dotnet-sdk-10.0
     fi
@@ -200,8 +201,11 @@ publish_release() {
 
 publish_source() {
     [ -f "$SCRIPT_DIR/pnt.csproj" ] || die 'pnt.csproj is missing.'
+    as_invoker mkdir -p "$TEMP_DIR/build"
+    fuse_bridge=$TEMP_DIR/build/pnt-storage-fuse.so
+    as_invoker cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror "$SCRIPT_DIR/storage-native/fuse.c" -o "$fuse_bridge" -lfuse3
     as_invoker dotnet publish "$SCRIPT_DIR/pnt.csproj" -c Release -r "$(runtime_id)" --self-contained true \
-        -p:PublishSingleFile=true -o "$TEMP_DIR/build"
+        -p:PublishSingleFile=true -p:PntFuseBridge="$fuse_bridge" -o "$TEMP_DIR/build"
     [ -s "$TEMP_DIR/build/pnt" ] || die 'Build did not produce pnt.'
 }
 
