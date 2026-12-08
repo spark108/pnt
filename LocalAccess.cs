@@ -51,8 +51,9 @@ static class LocalAccess
             if(getgrnam("pnt")==IntPtr.Zero)Run("/usr/sbin/groupadd","--system","pnt");
             Directory.CreateDirectory(App.Dir);
             Run("chown","root:pnt",App.Dir);
-            Run("find",App.Dir,"-xdev","-type","d","-exec","chgrp","pnt","{}","+","-exec","chmod","2770","{}","+");
-            Run("find", App.Dir, "-xdev", "-type", "f",
+            var storage = Path.Combine(App.Dir, "storage");
+            Run("find",App.Dir,"-xdev","-path",storage,"-prune","-o","-type","d","-exec","chgrp","pnt","{}","+","-exec","chmod","2770","{}","+");
+            Run("find", App.Dir, "-xdev", "-path", storage, "-prune", "-o", "-type", "f",
                 "!", "-path", Path.Combine(App.Dir, "pnt.db"),
                 "!", "-path", Path.Combine(App.Dir, "pnt.db-*"),
                 "!", "-path", Path.Combine(App.Dir, "core.lock"),

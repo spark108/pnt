@@ -5,12 +5,12 @@ using System.ServiceProcess;
 namespace Pnt;
 
 [SupportedOSPlatform("windows")]
-sealed class WindowsServiceHost(Store db,X509Certificate2 cert) : ServiceBase
+sealed class WindowsServiceHost(Store db,X509Certificate2 cert,StorageControl storage) : ServiceBase
 {
-    readonly Service service = new(db,cert);
+    readonly Service service = new(db,cert){Storage=storage};
     Task? running;
     ServiceLog? log;
-    public static void Run(Store db,X509Certificate2 cert) => ServiceBase.Run(new WindowsServiceHost(db,cert){ServiceName="PNT",AutoLog=true,CanShutdown=true});
+    public static void Run(Store db,X509Certificate2 cert,StorageControl storage) => ServiceBase.Run(new WindowsServiceHost(db,cert,storage){ServiceName="PNT",AutoLog=true,CanShutdown=true});
     protected override void OnStart(string[] args)
     {
         Directory.CreateDirectory(App.Dir);

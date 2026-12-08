@@ -99,6 +99,12 @@ static class App
 
             if(a is ["update","--check"])return await Management.CheckUpdate();
             if(a is ["install"] or ["update"])return await Management.Local(a[0]);
+            if (a is ["storage", .. var storageArgs])
+            {
+                LocalAccess.DemandAdministrator();
+                using var certificate = LoadServiceCertificate();
+                return await StorageControl.Command(Dir, certificate, storageArgs);
+            }
             if (a is ["serve"])
             {
                 LocalAccess.DemandAdministrator();
@@ -111,8 +117,9 @@ static class App
                 var identityPath = Path.Combine(Dir, "node.pfx");
                 using var identity = Certificate.Load(identityPath);
                 LocalAccess.AllowGroupRead(identityPath);
-                if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity);
-                else await new Service(local, identity).Run();
+                using var storage = new StorageControl(Dir, Certificate.Id(identity));
+                if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity, storage);
+                else await new Service(local, identity) { Storage = storage }.Run();
                 return 0;
             }
             using var cert = LoadServiceCertificate();

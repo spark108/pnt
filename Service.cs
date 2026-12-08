@@ -13,6 +13,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         : this(db, cert, new ProxyService(db, cert), controlPort) { }
 
     public int ControlPort {get;private set;}=controlPort;
+    internal StorageControl? Storage { get; init; }
     readonly string id = Certificate.Id(cert);
     readonly Dictionary<string, TcpListener> listeners = new();
     readonly CancellationTokenSource stop = new();
@@ -98,13 +99,18 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local)
+        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == StorageControl.Request)
+            {
+                if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token);
+                else await Peer.Send(peer.Stream, new Message("error", Error: "Локальное хранилище PNT недоступно."));
+            }
             else if (request.Type == ProxyControl.Local)
                 await proxy.Control(peer.Stream, request, stop.Token);
             else

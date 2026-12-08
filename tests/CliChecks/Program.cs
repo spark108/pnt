@@ -27,6 +27,11 @@ async Task<(int Code, string Output)> Invoke(params string[] args)
 }
 
 var rootHelp = await Invoke("--help");
+await Invoke("storage", "volume", "add", "blocks disk", "--limit", "200GiB", "--reserve", "10GiB", "--priority", "2");
+Require(executed is ["storage", "volume", "add", "blocks disk", "--limit", "200GiB", "--reserve", "10GiB", "--priority", "2"],
+    "Storage volume registration lost its path or placement limits.");
+await Invoke("storage", "volume", "remove", "area-id", "--confirm");
+Require(executed is ["storage", "volume", "remove", "area-id", "--confirm"], "Storage volume removal lost explicit confirmation.");
 Require((await Invoke("install", "--package", "kits/PNT Debian.tar.gz", "-r", "root@192.0.2.20")).Code == 17 &&
     executed is ["install", "-r", "root@192.0.2.20", "--package", "kits/PNT Debian.tar.gz"], "Remote installation lost the local bundle path.");
 Require((await Invoke("install", "--package", "kit.tar.gz")).Code != 0 && executed is null, "Remote bundle accepted without an SSH server.");

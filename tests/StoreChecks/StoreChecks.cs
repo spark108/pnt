@@ -12,7 +12,9 @@ static class StoreChecks
     public static async Task Main(string[] args)
     {
         if (args.Contains("--benchmark")) { await SyncBenchmark.Main(); return; }
-        var directory = Path.Combine(Path.GetTempPath(), "pnt-store-" + Guid.NewGuid().ToString("N"));
+        var fixtureRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
+            Environment.GetEnvironmentVariable("PNT_STORAGE_TEST_DIR") ?? Path.GetTempPath()));
+        var directory = Path.Combine(fixtureRoot, "pnt-store-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
@@ -85,9 +87,15 @@ static class StoreChecks
                 VpnClients = [client with { Version = now + 1000 }] });
             Assert(db.Nodes().Single(n => n.Id == B).Removed && db.Rules().Single().Removed && db.VpnClients().Single().Removed, "Stale resurrection defeated tombstones");
             await CheckLocalAccess(directory, db);
+            await StorageChecks.Run(directory);
             Console.WriteLine("PASS: one-commit sync, unchanged gossip performs no writes, concurrent freshness, immutable identities, validation, rollback, cancellation, tombstones and pooled file cleanup");
         }
-        finally { Directory.Delete(directory, true); }
+        finally
+        {
+            if (Path.GetDirectoryName(Path.GetFullPath(directory)) != fixtureRoot)
+                throw new IOException("Unsafe fixture cleanup.");
+            Directory.Delete(directory, true);
+        }
     }
 
     static async Task CheckLocalAccess(string directory, Store db)
@@ -102,7 +110,8 @@ static class StoreChecks
         catch (IOException) { }
         using var cert = Certificate.Load(Path.Combine(directory, "node.pfx"));
         using var unrelated = Certificate.Load(Path.Combine(directory, "other.pfx"));
-        var service = new Service(db, cert, 0);
+        using var storage = new StorageControl(directory, Certificate.Id(cert));
+        var service = new Service(db, cert, 0) { Storage = storage };
         var running = service.Run();
         try
         {
@@ -129,6 +138,7 @@ static class StoreChecks
             using var foreignRestart = await Peer.ConnectRaw("127.0.0.1", Certificate.Fingerprint(cert), unrelated, port: service.ControlPort);
             await Peer.Send(foreignRestart.Stream, new Message(TapControl.RestartRequest));
             Assert((await Peer.Read(foreignRestart.Stream))?.Type == "error", "A different certificate requested a local TAP restart");
+            await CheckStorageAccess(directory, cert, service.ControlPort);
             try
             {
                 await TapControl.RestartLocal(cert, service.ControlPort);
@@ -141,5 +151,32 @@ static class StoreChecks
         try { offline.Get("through-core"); throw new Exception("Unavailable core did not reject a read"); }
         catch (IOException) { }
         Console.WriteLine("PASS: exclusive owner, local TLS reads and writes, concurrent compare-and-swap, rejected foreign identity");
+    }
+
+    static async Task CheckStorageAccess(string directory, System.Security.Cryptography.X509Certificates.X509Certificate2 cert, int port)
+    {
+        async Task<Message?> Invoke(string? authority, string[] args)
+        {
+            using var peer = await Peer.ConnectRaw("127.0.0.1", Certificate.Fingerprint(cert), cert, port: port);
+            var payload = System.Text.Json.JsonSerializer.SerializeToElement(args, App.Json);
+            await Peer.Send(peer.Stream, new Message(StorageControl.Request, Secret: authority, StoreData: payload));
+            return await Peer.Read(peer.Stream).WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        Assert((await Invoke(null, ["status"]))?.Error is not null, "A local certificate alone authorized Storage administration.");
+        var key = Convert.ToBase64String(File.ReadAllBytes(Path.Combine(directory, "storage", "authority.key")));
+        Assert((await Invoke(key, ["status"])) is { Error: null, StoreData: not null }, "Storage status API rejected the administrator.");
+        var path = Directory.CreateDirectory(Path.Combine(directory, "control-volume")).FullName;
+        using var disk = StorageDisk.Open(path);
+        if (!disk.SupportsBlocks)
+        {
+            Console.WriteLine("SKIP: Storage volume registration requires a local durable filesystem.");
+            return;
+        }
+        var added = await Invoke(key, ["volume", "add", path, "--limit", "16MiB", "--reserve", "2MiB"]);
+        Assert(added is { Error: null, StoreData: not null }, "The authenticated Storage request failed: " + added?.Error);
+        var status = (await Invoke(key, ["status"]))?.StoreData;
+        Assert(status?.GetProperty("volumes")[0].GetProperty("limit").GetInt64() == 16 * 1024 * 1024,
+            "Storage volume did not persist through the core's API.");
+        Console.WriteLine("PASS: Storage volume administration through authenticated loopback core API");
     }
 }

@@ -36,6 +36,19 @@ var acl = new FileSecurity();
 acl.SetAccessRuleProtection(true, false);
 acl.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl, AccessControlType.Allow));
 new FileInfo(protectedFile).SetAccessControl(acl);
+var storage = Directory.CreateDirectory(Path.Combine(fixture, "storage"));
+var storageAcl = new DirectorySecurity();
+storageAcl.SetAccessRuleProtection(true, false);
+storageAcl.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl,
+    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+storage.SetAccessControl(storageAcl);
+var authority = Path.Combine(storage.FullName, "authority.key");
+File.WriteAllBytes(authority, [8, 9, 10]);
+var authorityAcl = new FileSecurity();
+authorityAcl.SetAccessRuleProtection(true, false);
+authorityAcl.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl, AccessControlType.Allow));
+new FileInfo(authority).SetAccessControl(authorityAcl);
+var authorityDescriptor = new FileInfo(authority).GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
 File.SetAttributes(database, FileAttributes.ReadOnly);
 var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/access.ps1"));
 // Delete an enumerated SQLite temporary file immediately before SetAccessControl.
@@ -61,6 +74,7 @@ using(var failure=Process.Start(new ProcessStartInfo("powershell.exe"){UseShellE
 File.Delete(instrumented);
 foreach (var path in Directory.EnumerateFileSystemEntries(fixture, "*", SearchOption.AllDirectories).Prepend(fixture))
 {
+    if (path == storage.FullName || path.StartsWith(storage.FullName + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
     var isDirectory = Directory.Exists(path);
     FileSystemSecurity security = isDirectory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
     var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
@@ -82,6 +96,10 @@ foreach (var path in Directory.EnumerateFileSystemEntries(fixture, "*", SearchOp
     }
     if (rules.Length != required.Count) throw new Exception("Unexpected access: " + path);
 }
+if (!storage.GetAccessControl(AccessControlSections.Access).AreAccessRulesProtected ||
+    !authorityDescriptor.SequenceEqual(new FileInfo(authority).GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm()) ||
+    !File.ReadAllBytes(authority).SequenceEqual(new byte[] { 8, 9, 10 }))
+    throw new Exception("PNT access repair changed the private Storage authority.");
 var nextSidecar = Path.Combine(fixture, "pnt.db-journal");
 File.WriteAllText(nextSidecar, "new private sidecar");
 AssertPrivate(nextSidecar);

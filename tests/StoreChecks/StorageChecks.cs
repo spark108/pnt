@@ -1,0 +1,181 @@
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Pnt;
+
+static class StorageChecks
+{
+    static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
+    static void Reject(Action action)
+    {
+        try { action(); }
+        catch (Exception e) when (e is IOException or ArgumentException) { return; }
+        throw new Exception("Storage operation unexpectedly succeeded.");
+    }
+
+    sealed class ShortReads(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            base.ReadAsync(buffer[..Math.Min(977, buffer.Length)], token);
+    }
+
+    static async Task CheckChunking()
+    {
+        var sample = new byte[12 * 1024 * 1024];
+        uint sequence = 0x12345678;
+        for (var i = 0; i < sample.Length; i++)
+        {
+            sequence ^= sequence << 13; sequence ^= sequence >> 17; sequence ^= sequence << 5;
+            sample[i] = (byte)sequence;
+        }
+        var expected = new List<string>();
+        using (var input = new MemoryStream(sample))
+        {
+            var offset = 0;
+            await foreach (var chunk in StorageChunker.Split(input))
+            {
+                Require(chunk.Length <= StorageChunker.Maximum && (chunk.Length >= StorageChunker.Minimum ||
+                    offset + chunk.Length == sample.Length), "Chunk bounds were not observed.");
+                Require(sample.AsSpan(offset, chunk.Length).SequenceEqual(chunk), "Chunking changed the byte stream.");
+                offset += chunk.Length;
+                expected.Add(Convert.ToHexString(SHA256.HashData(chunk)));
+            }
+            Require(offset == sample.Length, "Chunking lost data.");
+        }
+        var actual = new List<string>();
+        using (var input = new ShortReads(sample))
+            await foreach (var chunk in StorageChunker.Split(input)) actual.Add(Convert.ToHexString(SHA256.HashData(chunk)));
+        Require(actual.SequenceEqual(expected), "Chunk boundaries depend on stream read size.");
+        Require(Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(string.Join(':', actual)))) ==
+            "D27FCC0D9E0E88AB0CA9D53AD5908FF2C5B896C207DF275C511DC38354CFD0FF", "The fastcdc-v1 profile changed.");
+        using var shifted = new MemoryStream(new byte[] { 11, 29, 5, 14 }.Concat(sample).ToArray());
+        var shared = 0;
+        await foreach (var chunk in StorageChunker.Split(shifted))
+            if (expected.Contains(Convert.ToHexString(SHA256.HashData(chunk)))) shared++;
+        Require(shared >= 3, "FastCDC did not recover common boundaries after insertion.");
+        Require(await FirstBlockSize() == StorageChunker.Maximum, "Repetitive data was not cut at the upper limit.");
+    }
+
+    static async Task<int> FirstBlockSize()
+    {
+        using var input = new MemoryStream(new byte[StorageChunker.Maximum + 1]);
+        await foreach (var chunk in StorageChunker.Split(input)) return chunk.Length;
+        return 0;
+    }
+
+    internal static async Task Run(string directory)
+    {
+        await CheckChunking();
+        var root = Path.Combine(directory, "blocks-fixture");
+        Directory.CreateDirectory(root);
+        var metadata = Path.Combine(root, "metadata");
+        var first = Directory.CreateDirectory(Path.Combine(root, "volume-a")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(root, "volume-b")).FullName;
+        var mount = Directory.CreateDirectory(Path.Combine(root, "mount")).FullName;
+        using var device = StorageDisk.Open(root);
+        if (!device.SupportsBlocks)
+        {
+            Console.WriteLine("PASS: FastCDC. SKIP: set PNT_STORAGE_TEST_DIR to a local durable filesystem for block checks.");
+            return;
+        }
+        var domain = Guid.NewGuid();
+        var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
+        StorageVolume a, b;
+        StorageBlockId orphan;
+        StorageBlockId missing;
+        using (var store = new StorageBlockStore(metadata, mount, "fixture", 0))
+        {
+            Reject(() => store.Add(mount, 20_000_000, 0, 0));
+            a = store.Add(first, 20_000_000, 0, 50);
+            b = store.Add(second, 20_000_000, 15_000, 5);
+            Require(store.Add(first, 20_000_000, 0, 50).Id == a.Id, "Registration was not idempotent.");
+            var status = store.Status();
+            Require(status.Volumes.Length == 2 && status.Volumes.All(v => v.Disk == status.Volumes[0].Disk) &&
+                status.Capacity == device.Space().Total, "Physical capacity was counted twice.");
+            using (var stream = new ShortReads(new byte[StorageChunker.Maximum + 1]))
+            {
+                using var reconstructed = new MemoryStream();
+                await foreach (var part in store.PutStream(Guid.Parse("e4b5cf36-460b-4150-8d1b-7a73a94e4093"), stream))
+                    reconstructed.Write(store.Read(part.Block));
+                Require(reconstructed.Length == stream.Length && reconstructed.ToArray().All(value => value == 0),
+                    "The core could not reconstruct the stream from its block receipts.");
+            }
+            var copies = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => Task.Run(() => store.Put(domain, sample))));
+            Require(copies.Count(copy => !copy.Reused) == 1 && copies.All(copy => copy.Volume == a.Id),
+                "Concurrent deduplication or volume priority failed.");
+            var id = copies[0].Block;
+            Require(store.Read(id).SequenceEqual(sample), "Published block cannot be read.");
+            Require(!store.Put(Guid.NewGuid(), sample).Reused, "Dedup crossed its trust domain.");
+            Require(store.Status().Volumes.Single(v => v.Id == a.Id).Used > 0, "Volume quota did not charge stored blocks.");
+            Reject(() => store.Remove(a.Id));
+            var original = StorageBlockFile.Name(first, id);
+            using (var corrupt = new FileStream(original, FileMode.Open, FileAccess.Write, FileShare.None))
+            {
+                corrupt.Seek(-1, SeekOrigin.End);
+                corrupt.WriteByte(255);
+            }
+            Reject(() => store.Read(id));
+            Require(!File.Exists(original) && Directory.EnumerateFiles(Path.Combine(first, "quarantine")).Count() == 1,
+                "Corrupt block was not isolated.");
+            missing = store.Put(domain, sample).Block;
+            store.Configure(a.Id, limit: 1);
+            var redirected = store.Put(domain, [2, 4, 9]);
+            Require(redirected.Volume == b.Id, "Full area did not fall back to another area.");
+            using (var limited = new StorageBlockStore(Path.Combine(root, "low-metadata"), mount, "fixture-low", long.MaxValue))
+            {
+                var tooSmall = Directory.CreateDirectory(Path.Combine(root, "low-volume")).FullName;
+                var area = limited.Add(tooSmall, 20_000_000, 0, 0);
+                Reject(() => limited.Put(domain, [49, 37]));
+                limited.Configure(area.Id, mode: StorageVolumeMode.Offline);
+                limited.Remove(area.Id);
+            }
+            var unit = device.Space().AllocationUnit;
+            var allowed = (65_536L + StorageBlockFile.HeaderSize + unit - 1) / unit * unit;
+            var before = store.Status().Volumes.Single(v => v.Id == b.Id).Used;
+            store.Configure(b.Id, limit: before + 2 * allowed);
+            var outcomes = await Task.WhenAll(Enumerable.Range(1, 8).Select(value => Task.Run(() =>
+            {
+                var bytes = new byte[65_536];
+                bytes[0] = (byte)value;
+                try { store.Put(domain, bytes); return true; }
+                catch (IOException) { return false; }
+            })));
+            Require(outcomes.Count(success => success) == 2, "Concurrent reservations exceeded the quota.");
+            store.Configure(b.Id, limit: 20_000_000, mode: StorageVolumeMode.ReadOnly);
+            Require(store.Read(redirected.Block).SequenceEqual(new byte[] { 2, 4, 9 }), "Read-only area rejected existing data.");
+            Reject(() => store.Put(domain, [42]));
+            store.Configure(b.Id, mode: StorageVolumeMode.ReadWrite);
+
+            var staging = Directory.CreateDirectory(Path.Combine(second, "staging"));
+            File.WriteAllText(Path.Combine(staging.FullName, Guid.NewGuid().ToString("N") + ".part"), "incomplete");
+            // Simulate termination after an atomic rename and before committing the SQLite index.
+            var orphanData = new byte[] { 6, 9, 11, 28 };
+            orphan = StorageBlockFile.Identify(domain, orphanData);
+            var destination = StorageBlockFile.Name(second, orphan);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            var temp = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N") + ".part");
+            StorageBlockFile.Stage(temp, orphan, orphanData);
+            StorageDisk.Publish(temp, destination);
+            File.Delete(StorageBlockFile.Name(first, missing));
+        }
+        using (var store = new StorageBlockStore(metadata, mount, "fixture", 0))
+        {
+            Require(store.Read(orphan).SequenceEqual(new byte[] { 6, 9, 11, 28 }), "Startup did not recover an orphaned valid block.");
+            Reject(() => store.Read(missing));
+            Require(!Directory.EnumerateFiles(Path.Combine(second, "staging")).Any(), "Startup retained a partial temporary file.");
+            // The configured pathname mounts over a different directory during a disk outage.
+            var hidden = Path.Combine(root, "volume-b-detached");
+            Directory.Move(second, hidden);
+            Directory.CreateDirectory(second);
+            Require(store.Status().Volumes.Single(v => v.Id == b.Id).State == StorageVolumeMode.Offline,
+                "A replacement path was mistaken for the configured volume.");
+            Reject(() => store.Read(orphan));
+            Reject(() => store.Put(domain, [98, 2]));
+            Require(!Directory.EnumerateFileSystemEntries(second).Any(), "Storage wrote below an offline mount.");
+            Directory.Delete(second);
+            Directory.Move(hidden, second);
+            Require(store.Read(orphan).Length == 4 && store.Scrub(b.Id).Single().Verified > 0, "Volume could not resume after returning.");
+        }
+        Console.WriteLine("PASS: FastCDC, multi-volume accounting, quotas, concurrent reservations, CAS, durable publish, corruption, index recovery, offline volume");
+    }
+}
