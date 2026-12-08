@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using Fsp;
 using Fsp.Interop;
+using Microsoft.Win32;
 using FileInfo = Fsp.Interop.FileInfo;
 
 namespace Pnt;
@@ -60,6 +61,17 @@ internal sealed class StorageWinFspMount : IDisposable
             }
             catch (IdentityNotMappedException) { }
             var value = new RawSecurityDescriptor(sddl);
+            using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var settings = machine.OpenSubKey(@"SOFTWARE\PNT\Storage");
+            if (settings?.GetValue("Readers") is string[] readers)
+                foreach (var reader in readers.Distinct(StringComparer.Ordinal))
+                {
+                    SecurityIdentifier sid;
+                    try { sid = new SecurityIdentifier(reader); }
+                    catch (ArgumentException) { continue; }
+                    value.DiscretionaryAcl!.InsertAce(value.DiscretionaryAcl.Count,
+                        new CommonAce(AceFlags.None, AceQualifier.AccessAllowed, (int)rights, sid, false, null));
+                }
             var buffer = new byte[value.BinaryLength];
             value.GetBinaryForm(buffer, 0);
             return buffer;
