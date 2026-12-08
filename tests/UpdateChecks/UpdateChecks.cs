@@ -69,6 +69,12 @@ static class UpdateChecks
             "The next wave was allowed during another node's maintenance.");
         var wire = UpdateRollout.Advertise(new Message("sync"), notice);
         Assert(wire.Update is null && UpdateRollout.From(wire) == notice, "A rollout leaked to the old immediate-update field.");
+        Assert(UpdateRollout.CachedTarget(notice with { Wave = null }, edge.SoftwareRevision, null, null) is null,
+            "A legacy announcement offered a cached downgrade.");
+        Assert(UpdateRollout.CachedTarget(notice, edge.SoftwareRevision, notice.Id, null) is null,
+            "An already applied wave offered a cached downgrade.");
+        Assert(UpdateRollout.CachedTarget(notice, edge.SoftwareRevision, null, notice.Id) == notice.Commit,
+            "An active wave lost access to its cached release.");
         Console.WriteLine("PASS: sequential waves, fresh version confirmations, legacy isolation and maintenance blocking.");
     }
 

@@ -84,8 +84,7 @@ static class ComponentRelease
             var version = args[1] switch
             {
                 "installed" => Installed,
-                "announced" when args.Length == 5 => notice?.Id == args[4] ? notice.Commit : null,
-                "announced" => notice?.Commit != Installed ? notice?.Commit : null,
+                "announced" => UpdateRollout.CachedTarget(notice, Installed, db.Get("update_applied"), args.ElementAtOrDefault(4)),
                 _ => args[1]
             };
             if (version is null) return 2;

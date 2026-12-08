@@ -119,7 +119,7 @@ try {
         $build=Join-Path $temp 'publish'
         $kit=$null;$releaseRevision=$null;$cachedArchive=$null
         if($Action -eq 'install' -and $ComponentPackage){$cachedArchive=(Resolve-Path -LiteralPath $ComponentPackage).Path}
-        if($Action -eq 'update' -and -not $SourcesReady){
+        if($Action -eq 'update' -and -not $SourcesReady -and -not $LocalOnly){
             Begin-Stage 'Looking up the release in PNT' 0
             $archive=Join-Path $temp 'release.zip'
             $fetch=@('cache','release-get','announced',$rid,$archive)

@@ -22,6 +22,13 @@ internal static class UpdateRollout
     internal static UpdateNotice? From(Message message) =>
         message.Rollout is { Wave: not null } rollout ? rollout : message.Update is { Wave: null } legacy ? legacy : null;
 
+    internal static string? CachedTarget(UpdateNotice? notice, string? installed, string? applied, string? eventId)
+    {
+        if (notice is not { Wave: not null } || notice.Id == applied) return null;
+        if (eventId is not null) return notice.Id == eventId ? notice.Commit : null;
+        return notice.Commit == installed ? null : notice.Commit;
+    }
+
     internal static bool Pending(UpdateNotice rollout, IReadOnlyDictionary<string, Node> nodes) =>
         rollout.Wave is { } wave && wave.Order.Any(id => !nodes.TryGetValue(id, out var node) || !node.Removed && !Ready(node, rollout));
 
