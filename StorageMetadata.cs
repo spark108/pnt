@@ -2,12 +2,18 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
 internal record StorageArea(Guid Id, string Name, string Policy, bool Fixed);
-internal record StorageEntry(Guid Id, Guid Area, Guid? Parent, string Name, bool Directory, bool Deleted);
+internal record StorageEntry(Guid Id, Guid Area, Guid? Parent, string Name, bool Directory, bool Deleted)
+{
+    // Local compatibility metadata stays outside the signed Storage journal.
+    [JsonIgnore]
+    public StorageBasicInfo? BasicInfo { get; init; }
+}
 internal record StorageVersion(Guid Id, Guid File, long Size, string Hash, string Author, long Created, string Profile, Guid[] Parents, bool Head);
 internal record StorageExtent(long Offset, int Length, string Hash);
 internal record StorageDraft(Guid Id, Guid Area, Guid Parent, Guid? File, string Name, Guid? Base);
@@ -31,6 +37,9 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             CREATE INDEX IF NOT EXISTS vfs_entries_parent ON vfs_entries(area,parent,name_key,deleted);
             CREATE TABLE IF NOT EXISTS vfs_entry_births(
               entry TEXT PRIMARY KEY REFERENCES vfs_entries(id) ON DELETE CASCADE, created INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS vfs_entry_basic_info(
+              entry TEXT PRIMARY KEY REFERENCES vfs_entries(id) ON DELETE CASCADE,
+              attributes INTEGER, creation_time INTEGER, access_time INTEGER, write_time INTEGER, change_time INTEGER);
             CREATE TABLE IF NOT EXISTS vfs_mount_disabled(
               area TEXT PRIMARY KEY REFERENCES vfs_areas(id) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS vfs_versions(
@@ -75,6 +84,21 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
         return command.ExecuteScalar() is long time ? time : 0;
     }
 
+    internal void SetBasicInfo(Guid entry, StorageBasicInfo value) => Execute("""
+        INSERT INTO vfs_entry_basic_info(entry,attributes,creation_time,access_time,write_time,change_time)
+        VALUES($entry,$attributes,$creation,$access,$write,$change)
+        ON CONFLICT(entry) DO UPDATE SET attributes=excluded.attributes,creation_time=excluded.creation_time,
+          access_time=excluded.access_time,write_time=excluded.write_time,change_time=excluded.change_time;
+        """, ("$entry", Id(entry)), ("$attributes", (object?)(long?)value.Attributes ?? DBNull.Value),
+        ("$creation", (object?)value.CreationTime ?? DBNull.Value), ("$access", (object?)value.LastAccessTime ?? DBNull.Value),
+        ("$write", (object?)value.LastWriteTime ?? DBNull.Value), ("$change", (object?)value.ChangeTime ?? DBNull.Value));
+
+    void UpdateBasicInfoForNewVersion(Guid file, Guid version) => Execute("""
+        UPDATE vfs_entry_basic_info SET write_time=NULL,change_time=NULL,attributes=attributes | $archive
+        WHERE entry=$file AND (write_time IS NOT NULL OR change_time IS NOT NULL OR (attributes & $archive)=0)
+          AND EXISTS(SELECT 1 FROM vfs_versions WHERE id=$version AND head=1);
+        """, ("$file", Id(file)), ("$version", Id(version)), ("$archive", (long)FileAttributes.Archive));
+
     SqliteCommand Query(string sql, params (string Name, object Value)[] parameters)
     {
         var cmd = index.Command(sql, parameters);
@@ -102,11 +126,19 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
     static StorageArea AreaRow(SqliteDataReader rows) => new(Id(rows, 0), rows.GetString(1), rows.GetString(2), rows.GetBoolean(3));
     static StorageEntry EntryRow(SqliteDataReader rows) => new(Id(rows, 0), Id(rows, 1),
         rows.IsDBNull(2) ? null : Id(rows, 2), rows.GetString(3), rows.GetBoolean(4), rows.GetBoolean(5));
+    static StorageEntry EntryWithBasicInfoRow(SqliteDataReader rows) => rows.IsDBNull(6) ? EntryRow(rows) :
+        EntryRow(rows) with { BasicInfo = new((uint?)NullableTime(rows, 7), NullableTime(rows, 8), NullableTime(rows, 9),
+            NullableTime(rows, 10), NullableTime(rows, 11)) };
+    static long? NullableTime(SqliteDataReader rows, int column) => rows.IsDBNull(column) ? null : rows.GetInt64(column);
     static StorageVersion VersionRow(SqliteDataReader rows) => new(Id(rows, 0), Id(rows, 1), rows.GetInt64(2),
         rows.GetString(3), rows.GetString(4), rows.GetInt64(5), rows.GetString(6),
         JsonSerializer.Deserialize<Guid[]>(rows.GetString(7))!, rows.GetBoolean(8));
 
     const string Entries = "SELECT id,area,parent,name,directory,deleted FROM vfs_entries";
+    const string EntriesWithBasicInfo = """
+        SELECT id,area,parent,name,directory,deleted,b.entry,b.attributes,b.creation_time,b.access_time,b.write_time,b.change_time
+        FROM vfs_entries LEFT JOIN vfs_entry_basic_info b ON b.entry=id
+        """;
     const string VersionsSql = "SELECT id,entry,size,digest,author,created,profile,parents,head FROM vfs_versions";
 
     internal StorageArea[] Areas() => Read("SELECT id,name,policy,fixed FROM vfs_areas ORDER BY name_key", AreaRow).ToArray();
@@ -142,17 +174,17 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
         Execute("DELETE FROM vfs_entries WHERE id=$id; DELETE FROM vfs_areas WHERE id=$id", ("$id", Id(area.Id)));
     }
 
-    internal StorageEntry Entry(Guid id) => Read(Entries + " WHERE id=$id", EntryRow, ("$id", Id(id))).SingleOrDefault() ??
+    internal StorageEntry Entry(Guid id) => Read(EntriesWithBasicInfo + " WHERE id=$id", EntryWithBasicInfoRow, ("$id", Id(id))).SingleOrDefault() ??
         throw new FileNotFoundException("Объект PNT Storage не найден.");
 
     internal StorageEntry? Child(Guid parent, string name, bool includeDeleted = false) =>
-        Read(Entries + """
+        Read(EntriesWithBasicInfo + """
              WHERE parent=$parent AND name_key=$key AND (deleted=0 OR $history=1)
              ORDER BY deleted,id LIMIT 1
-            """, EntryRow, ("$parent", Id(parent)), ("$key", StoragePath.Key(name)), ("$history", includeDeleted)).SingleOrDefault();
+            """, EntryWithBasicInfoRow, ("$parent", Id(parent)), ("$key", StoragePath.Key(name)), ("$history", includeDeleted)).SingleOrDefault();
 
     internal StorageEntry[] Children(Guid parent) =>
-        Read(Entries + " WHERE parent=$id AND deleted=0 ORDER BY name_key", EntryRow, ("$id", Id(parent))).ToArray();
+        Read(EntriesWithBasicInfo + " WHERE parent=$id AND deleted=0 ORDER BY name_key", EntryWithBasicInfoRow, ("$id", Id(parent))).ToArray();
 
     internal StorageEntry Resolve(Guid area, string[] parts, bool includeDeleted = false)
     {
@@ -274,6 +306,7 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
             ("$time", value.Created), ("$profile", value.Profile), ("$parents", JsonSerializer.Serialize(parents)), ("$draft", Id(draft)));
         foreach (var parent in parents)
             Execute("UPDATE vfs_versions SET head=0 WHERE id=$id AND entry=$file", ("$id", Id(parent)), ("$file", Id(file)));
+        UpdateBasicInfoForNewVersion(file, version);
         Abandon(draft);
         return value;
     }

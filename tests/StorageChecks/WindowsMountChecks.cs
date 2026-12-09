@@ -49,6 +49,7 @@ static class WindowsMountChecks
             if (File.ReadAllText(first) != "write append") throw new Exception("Windows could not copy a file on WinFsp.");
             File.Delete(first);
             if (new DriveInfo(general.Path + "\\").TotalSize <= 0) throw new Exception("WinFsp did not report the Storage pool size.");
+            CheckBasicInformation(folder);
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
@@ -58,12 +59,54 @@ static class WindowsMountChecks
                 throw new Exception("WinFsp accepted a user write to system.");
             }
             catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
+            try
+            {
+                File.SetLastWriteTimeUtc(owner, new DateTime(2024, 2, 3, 4, 5, 6, DateTimeKind.Utc));
+                throw new Exception("WinFsp accepted a metadata change to system.");
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException) { }
             File.Delete(second);
             Directory.Delete(folder);
             if (Directory.Exists(folder)) throw new Exception("WinFsp did not delete the directory.");
-            Console.WriteLine("PASS: native WinFsp writes, pool size, system protection and version inspection and restore through file handles.");
+            Console.WriteLine("PASS: native WinFsp writes, file and directory metadata, pool size, system protection and version inspection through file handles.");
         }
         finally { sandbox.Delete(recursive: true); }
+    }
+
+    static void CheckBasicInformation(string folder)
+    {
+        var directory = Path.Combine(folder, "Folder With Spaces");
+        Directory.CreateDirectory(directory);
+        var created = new DateTime(2024, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        var modified = created.AddDays(1);
+        Directory.SetCreationTimeUtc(directory, created);
+        Directory.SetLastWriteTimeUtc(directory, modified);
+        File.SetAttributes(directory, FileAttributes.Hidden);
+        if (Directory.GetCreationTimeUtc(directory) != created || Directory.GetLastWriteTimeUtc(directory) != modified ||
+            (File.GetAttributes(directory) & (FileAttributes.Directory | FileAttributes.Hidden)) != (FileAttributes.Directory | FileAttributes.Hidden))
+            throw new Exception("WinFsp did not retain directory attributes and timestamps.");
+
+        var file = Path.Combine(directory, "file.txt");
+        File.WriteAllText(file, "data");
+        File.SetCreationTimeUtc(file, created);
+        File.SetLastAccessTimeUtc(file, modified);
+        File.SetAttributes(file, FileAttributes.Hidden | FileAttributes.Archive);
+        using (var write = File.OpenHandle(file, FileMode.Open, FileAccess.ReadWrite))
+        {
+            RandomAccess.Write(write, "D"u8, 0);
+            var ticks = modified.ToFileTimeUtc();
+            if (!SetFileTime(write, IntPtr.Zero, IntPtr.Zero, ref ticks))
+                throw new IOException($"WinFsp SetFileTime failed with {Marshal.GetLastPInvokeError()}.");
+        }
+
+        var renamed = Path.Combine(directory, "renamed.txt");
+        File.Move(file, renamed);
+        if (File.GetCreationTimeUtc(renamed) != created || File.GetLastAccessTimeUtc(renamed) != modified ||
+            File.GetLastWriteTimeUtc(renamed) != modified || File.GetAttributes(renamed) != (FileAttributes.Hidden | FileAttributes.Archive) ||
+            File.ReadAllText(renamed) != "Data")
+            throw new Exception("WinFsp lost file attributes, timestamps or data during write, close or rename.");
+        File.Delete(renamed);
+        Directory.Delete(directory);
     }
 
     static void CheckProperties(string path)
@@ -100,4 +143,8 @@ static class WindowsMountChecks
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool DeviceIoControl(SafeFileHandle file, uint code, byte[] input, int inputLength,
         [Out] byte[] output, int outputLength, out int returned, IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetFileTime(SafeFileHandle file, IntPtr creationTime, IntPtr lastAccessTime, ref long lastWriteTime);
 }

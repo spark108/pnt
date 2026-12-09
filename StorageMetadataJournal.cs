@@ -322,6 +322,7 @@ internal sealed partial class StorageMetadata
                 ("$parents", JsonSerializer.Serialize(version.Parents)), ("$parent", version.Id.ToString()));
             foreach (var parent in version.Parents)
                 Execute("UPDATE vfs_versions SET head=0 WHERE id=$id AND entry=$file", ("$id", Id(parent)), ("$file", Id(version.File)));
+            UpdateBasicInfoForNewVersion(version.File, version.Id);
             Abandon(version.Id);
         }
     }

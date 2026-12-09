@@ -47,7 +47,13 @@ internal sealed class StorageWinFspMount : IDisposable
     sealed class FileSystem(StorageControl core, StorageNetwork network, StorageArea area, CancellationToken token) : FileSystemBase
     {
         const uint WriteThrough = 0x2;
-        sealed record OpenFile(StorageFileInfo Entry, StorageMountedFile? File, bool Synchronous, uint Access);
+        sealed class OpenFile(StorageFileInfo entry, StorageMountedFile? file, bool synchronous, uint access)
+        {
+            internal volatile StorageFileInfo Entry = entry;
+            internal StorageMountedFile? File { get; } = file;
+            internal bool Synchronous { get; } = synchronous;
+            internal uint Access { get; } = access;
+        }
         static readonly byte[] readOnly = Security(FileSystemRights.ReadAndExecute);
         static readonly byte[] readWrite = Security(FileSystemRights.Modify);
         readonly ConcurrentDictionary<OpenFile, byte> writableFiles = new();
@@ -65,21 +71,31 @@ internal sealed class StorageWinFspMount : IDisposable
 
         static string Portable(string file) => file.Replace('\\', '/');
 
-        public override int ExceptionHandler(Exception error) => error switch
+        public override int ExceptionHandler(Exception error)
         {
-            FileNotFoundException => STATUS_OBJECT_NAME_NOT_FOUND,
-            DirectoryNotFoundException => STATUS_OBJECT_PATH_NOT_FOUND,
-            UnauthorizedAccessException => STATUS_ACCESS_DENIED,
-            StoragePathOccupiedException => STATUS_OBJECT_NAME_COLLISION,
-            StorageDirectoryNotEmptyException => STATUS_DIRECTORY_NOT_EMPTY,
-            StorageWriteConflictException => STATUS_SHARING_VIOLATION,
-            StorageCapacityException => STATUS_DISK_FULL,
-            ArgumentException or OverflowException => STATUS_INVALID_PARAMETER,
-            _ => STATUS_UNEXPECTED_IO_ERROR
-        };
+            var status = error switch
+            {
+                FileNotFoundException => STATUS_OBJECT_NAME_NOT_FOUND,
+                DirectoryNotFoundException => STATUS_OBJECT_PATH_NOT_FOUND,
+                UnauthorizedAccessException => STATUS_ACCESS_DENIED,
+                StoragePathOccupiedException => STATUS_OBJECT_NAME_COLLISION,
+                StorageDirectoryNotEmptyException => STATUS_DIRECTORY_NOT_EMPTY,
+                StorageWriteConflictException => STATUS_SHARING_VIOLATION,
+                StorageCapacityException => STATUS_DISK_FULL,
+                OperationCanceledException when token.IsCancellationRequested => STATUS_CANCELLED,
+                ArgumentException or OverflowException => STATUS_INVALID_PARAMETER,
+                _ => STATUS_UNEXPECTED_IO_ERROR
+            };
+            if (status == STATUS_UNEXPECTED_IO_ERROR)
+                Console.Error.WriteLine($"pnt: Storage WinFsp ({area.Name}): {error.GetType().Name} (0x{error.HResult:X8}): {error.Message}");
+            return status;
+        }
 
         static ulong Time(long value) => value is >= 0 and <= 253402300799999
             ? (ulong)DateTimeOffset.FromUnixTimeMilliseconds(value).ToFileTime() : 0;
+
+        static long? FileTimeChange(ulong value) => value is 0 or ulong.MaxValue or (ulong.MaxValue - 1)
+            ? null : checked((long)value);
 
         FileInfo Info(StorageFileInfo value, StorageMountedFile? file = null)
         {
@@ -87,16 +103,30 @@ internal sealed class StorageWinFspMount : IDisposable
             var version = opened?.Version ?? value.Heads.FirstOrDefault();
             var size = (ulong)(opened?.Size ?? version?.Size ?? 0);
             var modified = Time(version?.Created ?? value.Created);
+            var basic = value.Entry.BasicInfo;
+            var attributes = (FileAttributes)(basic?.Attributes ?? 0);
+            if (value.Entry.Directory) attributes |= FileAttributes.Directory;
+            else if (ReadOnly) attributes |= FileAttributes.ReadOnly;
             return new FileInfo
             {
-                FileAttributes = (uint)(value.Entry.Directory ? FileAttributes.Directory : ReadOnly ? FileAttributes.ReadOnly : FileAttributes.Normal),
+                FileAttributes = (uint)(attributes == 0 ? FileAttributes.Normal : attributes),
                 AllocationSize = (size + 4095) & ~4095UL,
                 FileSize = size,
-                CreationTime = Time(value.Created),
-                LastAccessTime = modified,
-                LastWriteTime = modified,
-                ChangeTime = modified
+                CreationTime = basic?.CreationTime is { } created ? (ulong)created : Time(value.Created),
+                LastAccessTime = basic?.LastAccessTime is { } accessed ? (ulong)accessed : modified,
+                LastWriteTime = basic?.LastWriteTime is { } written ? (ulong)written : modified,
+                ChangeTime = basic?.ChangeTime is { } changed ? (ulong)changed : modified
             };
+        }
+
+        FileInfo Info(OpenFile item, bool refresh = false)
+        {
+            if (refresh && !ReadOnly)
+            {
+                try { item.Entry = core.UseFiles(files => files.Stat(area.Name, item.Entry.Entry.Id), token); }
+                catch (FileNotFoundException) { }
+            }
+            return Info(item.Entry, item.File);
         }
 
         public override int GetVolumeInfo(out VolumeInfo volumeInfo)
@@ -149,16 +179,36 @@ internal sealed class StorageWinFspMount : IDisposable
             normalizedName = null!;
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
             var path = Portable(fileName);
-            if ((createOptions & FILE_DIRECTORY_FILE) != 0) core.UseFiles(files => files.Mkdir(area.Name, path), token);
-            else core.UseFilesAsync(files => files.Write(area.Name, path, Stream.Null, null, token, network, createOnly: true), token)
-                .GetAwaiter().GetResult();
+            var id = (createOptions & FILE_DIRECTORY_FILE) != 0
+                ? core.UseFiles(files => files.Mkdir(area.Name, path), token).Id
+                : core.UseFilesAsync(files => files.Write(area.Name, path, Stream.Null, null, token, network, createOnly: true), token)
+                    .GetAwaiter().GetResult().File;
+            var basicAttributes = attributes & StorageBasicInfo.AttributeMask;
+            if (basicAttributes != 0)
+                core.UseFiles(files => files.SetBasicInfo(area.Name, id, new(basicAttributes, null, null, null, null)), token);
             return Open(fileName, createOptions, grantedAccess, out fileNode, out fileDesc, out fileInfo, out normalizedName);
         }
 
         public override int GetFileInfo(object fileNode, object fileDesc, out FileInfo fileInfo)
         {
             var item = (OpenFile)fileNode;
-            fileInfo = Info(item.Entry, item.File);
+            fileInfo = Info(item, refresh: true);
+            return STATUS_SUCCESS;
+        }
+
+        public override int SetBasicInfo(object fileNode, object fileDesc, uint attributes, ulong creationTime, ulong lastAccessTime,
+            ulong lastWriteTime, ulong changeTime, out FileInfo fileInfo)
+        {
+            fileInfo = default;
+            if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            var item = (OpenFile)fileNode;
+            if (attributes != uint.MaxValue && (attributes & ~StorageBasicInfo.AcceptedAttributes) != 0) return STATUS_NOT_SUPPORTED;
+            var change = new StorageBasicInfo(attributes == uint.MaxValue ? null : attributes,
+                FileTimeChange(creationTime), FileTimeChange(lastAccessTime), FileTimeChange(lastWriteTime), FileTimeChange(changeTime));
+            // Explorer can set the source timestamp before closing the destination handle.
+            if (change.LastWriteTime is not null || change.ChangeTime is not null) item.File?.Flush();
+            item.Entry = core.UseFiles(files => files.SetBasicInfo(area.Name, item.Entry.Entry.Id, change), token);
+            fileInfo = Info(item);
             return STATUS_SUCCESS;
         }
 
@@ -209,7 +259,7 @@ internal sealed class StorageWinFspMount : IDisposable
                 if (written < count) break;
             }
             if (item.Synchronous) file.Flush();
-            fileInfo = Info(item.Entry, file);
+            fileInfo = Info(item, refresh: item.Synchronous);
             return STATUS_SUCCESS;
         }
 
@@ -219,7 +269,7 @@ internal sealed class StorageWinFspMount : IDisposable
             if (fileNode is OpenFile item)
             {
                 item.File?.Flush();
-                fileInfo = Info(item.Entry, item.File);
+                fileInfo = Info(item, refresh: true);
             }
             else foreach (var file in writableFiles.Keys) file.File!.Flush();
             return STATUS_SUCCESS;
@@ -235,7 +285,7 @@ internal sealed class StorageWinFspMount : IDisposable
             var item = (OpenFile)fileNode;
             if (item.File is not { } file) return STATUS_INVALID_PARAMETER;
             if (!allocationSize || size < (ulong)file.Info.Size) file.Resize(checked((long)size));
-            fileInfo = Info(item.Entry, file);
+            fileInfo = Info(item);
             return STATUS_SUCCESS;
         }
 
