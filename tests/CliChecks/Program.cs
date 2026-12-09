@@ -32,6 +32,10 @@ Require(executed is ["storage", "volume", "add", "blocks disk", "--limit", "200G
     "Storage volume registration lost its path or placement limits.");
 await Invoke("storage", "volume", "remove", "area-id", "--confirm");
 Require(executed is ["storage", "volume", "remove", "area-id", "--confirm"], "Storage volume removal lost explicit confirmation.");
+await Invoke("storage", "volume", "balance");
+Require(executed is ["storage", "volume", "balance"], "Storage volume balancing status did not dispatch.");
+await Invoke("storage", "volume", "balance", "most-free");
+Require(executed is ["storage", "volume", "balance", "most-free"], "Storage volume balancing mode did not dispatch.");
 await Invoke("storage", "mount", "general");
 Require(executed is ["storage", "mount", "enable", "general"], "Explicit Storage mount did not dispatch.");
 await Invoke("storage", "mount", "--area", "status");

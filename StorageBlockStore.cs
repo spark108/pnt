@@ -17,6 +17,8 @@ internal sealed class StorageCapacityException(string message) : IOException(mes
 internal sealed class StorageBlockStore : IDisposable
 {
     internal const long DefaultMetadataReserve = 64L * 1024 * 1024;
+    internal const string SameVolume = "same-volume";
+    const string MostFree = "most-free", Priority = "priority";
     const string MarkerName = "volume.json";
     readonly string metadata;
     readonly string mountRoot;
@@ -31,15 +33,43 @@ internal sealed class StorageBlockStore : IDisposable
     long retryAt;
     long defaultRetryAt;
     volatile bool defaultVolumeInitialized;
+    volatile string balanceMode;
     string? defaultVolumeError;
 
     // A volume can be unavailable while its saved index and its quota remain known.
-    sealed class Volume(StorageVolume config)
+    internal sealed class Volume(StorageVolume config)
     {
         internal StorageVolume Config = config;
         internal long Used, Reserved, Quarantined;
         internal bool Detaching;
         internal volatile string? Error;
+    }
+
+    // Keeps an optional reservation for one writer until it finishes or falls back.
+    internal sealed class FilePlacement(StorageBlockStore owner, string mode, long? length) : IDisposable
+    {
+        internal readonly string Mode = mode;
+        internal long? Remaining = length;
+        internal Volume? Preferred;
+        internal long Reserved;
+        internal bool SelectVolume = mode == SameVolume;
+
+        internal void Advance(int bytes)
+        {
+            if (Remaining is { } remaining) Remaining = Math.Max(0, remaining - bytes);
+        }
+
+        internal void Release()
+        {
+            if (Preferred is { } volume) volume.Reserved -= Reserved;
+            Preferred = null;
+            Reserved = 0;
+        }
+
+        public void Dispose()
+        {
+            lock (owner.accounting) Release();
+        }
     }
 
     internal StorageBlockStore(string metadata, string mountRoot, string node,
@@ -61,6 +91,7 @@ internal sealed class StorageBlockStore : IDisposable
         index = new StorageIndex(database);
         try
         {
+            balanceMode = index.BalanceMode();
             defaultVolumeInitialized = index.DefaultVolumeInitialized();
             foreach (var config in index.Volumes())
             {
@@ -217,6 +248,27 @@ internal sealed class StorageBlockStore : IDisposable
         return Metadata(index => index.PoolReserve(percent));
     }
 
+    internal string BalanceMode() => balanceMode;
+
+    internal string SetBalanceMode(string mode)
+    {
+        if (mode is not (SameVolume or MostFree or Priority))
+            throw new ArgumentException("Укажите same-volume, most-free или priority.", nameof(mode));
+        return Metadata(state => balanceMode = state.BalanceMode(mode));
+    }
+
+    internal FilePlacement BeginFile(Stream input, long? size = null)
+    {
+        var mode = balanceMode;
+        return new(this, mode, mode == SameVolume ? size ?? Remaining(input) : null);
+    }
+
+    static long? Remaining(Stream input)
+    {
+        try { return Math.Max(0, input.Length - input.Position); }
+        catch (Exception error) when (error is NotSupportedException or IOException) { return null; }
+    }
+
     internal StoragePoolSpace PoolSpace()
     {
         layout.EnterReadLock();
@@ -284,20 +336,20 @@ internal sealed class StorageBlockStore : IDisposable
     }
 
     internal StorageReceipt Put(Guid domain, ReadOnlySpan<byte> bytes, CancellationToken cancellation = default, bool stableOnly = false,
-        (string Source, Guid Version)? cache = null)
+        (string Source, Guid Version)? cache = null, FilePlacement? placement = null)
     {
         var id = StorageBlockFile.Identify(domain, bytes);
         RetryRecovery(cancellation);
         layout.EnterReadLock();
         try
         {
-            lock (Stripe(id)) return PutLocked(id, bytes, cancellation, stableOnly: stableOnly, cache: cache);
+            lock (Stripe(id)) return PutLocked(id, bytes, cancellation, stableOnly: stableOnly, cache: cache, placement: placement);
         }
         finally { layout.ExitReadLock(); }
     }
 
     StorageReceipt PutLocked(StorageBlockId id, ReadOnlySpan<byte> bytes, CancellationToken cancellation, Guid? excluded = null,
-        bool stableOnly = false, (string Source, Guid Version)? cache = null)
+        bool stableOnly = false, (string Source, Guid Version)? cache = null, FilePlacement? placement = null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (TryRead(id, out _, out var location, cancellation, excluded, stableOnly))
@@ -309,28 +361,19 @@ internal sealed class StorageBlockStore : IDisposable
         if (metadataDisk.Space().Free <= metadataReserve)
             throw new IOException("Достигнут резерв свободного места для метаданных Storage.");
         string? lastError = null;
-        foreach (var volume in volumes.Values.OrderByDescending(item => item.Config.Priority).ThenBy(item => item.Config.Id))
+        while (true)
         {
-            if (volume.Config.Id == excluded || volume.Config.Mode != StorageVolumeMode.ReadWrite || volume.Error is not null) continue;
-            using var disk = TryOpen(volume);
-            if (disk is null) continue;
+            cancellation.ThrowIfCancellationRequested();
+            BlockCandidate? candidate;
+            lock (accounting)
+                candidate = SelectBlockVolume(id.Domain, bytes.Length, metadataDisk.Identity, excluded, cache is not null, placement, ref lastError);
+            if (candidate is null) break;
+            using var disk = candidate.Disk;
+            var volume = candidate.Volume;
             try
             {
-                long allocated;
-                lock (accounting)
-                {
-                    var space = disk.Space();
-                    allocated = Allocate(StorageBlockFile.HeaderSize + bytes.Length, space.AllocationUnit);
-                    if (allocated > Writable(volume, space.Free, metadataDisk.Identity, id.Domain == StorageMetadata.SystemArea,
-                        cache: cache is not null)) continue;
-                    volume.Reserved += allocated;
-                }
-                try
-                {
-                    Save(disk, volume, id, bytes, allocated, cancellation, cache);
-                    return new(id, volume.Config.Id, bytes.Length, false);
-                }
-                finally { lock (accounting) volume.Reserved -= allocated; }
+                Save(disk, volume, id, bytes, candidate.Allocated, cancellation, cache);
+                return new(id, volume.Config.Id, bytes.Length, false);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -342,16 +385,120 @@ internal sealed class StorageBlockStore : IDisposable
                 volume.Error = e.Message;
                 throw;
             }
+            finally { lock (accounting) volume.Reserved -= candidate.Allocated; }
         }
         throw new StorageCapacityException(lastError ?? "На доступных областях Storage недостаточно места с учётом квот и резервов.");
+    }
+
+    sealed record BlockCandidate(Volume Volume, StorageDisk Disk, long Free, long Allocated, long FileReservation, bool Pin);
+
+    // Call under accounting so ranking and acquiring space use the same snapshot.
+    BlockCandidate? SelectBlockVolume(Guid domain, int length, string metadataDisk, Guid? excluded, bool cache,
+        FilePlacement? placement, ref string? lastError)
+    {
+        bool Eligible(Volume volume) => volume.Config.Id != excluded && volume.Config.Mode == StorageVolumeMode.ReadWrite && volume.Error is null;
+        if (placement?.Preferred is { } preferred)
+        {
+            if (volumes.GetValueOrDefault(preferred.Config.Id) == preferred && Eligible(preferred) &&
+                CheckBlockVolume(preferred, domain, length, metadataDisk, cache, placement.Reserved, null, false, ref lastError) is { } onPreferred)
+            {
+                var credit = Math.Min(placement.Reserved, onPreferred.Allocated);
+                placement.Reserved -= credit;
+                preferred.Reserved += onPreferred.Allocated - credit;
+                return onPreferred;
+            }
+            placement.Release();
+        }
+
+        var byPriority = (placement?.Mode ?? balanceMode) == Priority;
+        var eligible = volumes.Values.Where(Eligible);
+        if (byPriority) eligible = eligible.OrderByDescending(volume => volume.Config.Priority).ThenBy(volume => volume.Config.Id);
+        var pin = placement?.SelectVolume == true;
+        BlockCandidate? best = null;
+        try
+        {
+            foreach (var volume in eligible)
+            {
+                var candidate = CheckBlockVolume(volume, domain, length, metadataDisk, cache, 0, placement?.Remaining, pin, ref lastError);
+                if (candidate is null) continue;
+                if (best is not null && Compare(candidate, best) <= 0) { candidate.Disk.Dispose(); continue; }
+                best?.Disk.Dispose();
+                best = candidate;
+                if (byPriority) break;
+            }
+            if (best is null) return null;
+            if (placement is not null)
+            {
+                placement.SelectVolume = false;
+                if (best.Pin)
+                {
+                    placement.Preferred = best.Volume;
+                    placement.Reserved = Math.Max(0, best.FileReservation - best.Allocated);
+                }
+            }
+            best.Volume.Reserved += Math.Max(best.Allocated, best.FileReservation);
+            return best;
+        }
+        catch { best?.Disk.Dispose(); throw; }
+    }
+
+    BlockCandidate? CheckBlockVolume(Volume volume, Guid domain, int length, string metadataDisk, bool cache, long credit,
+        long? remaining, bool pin, ref string? lastError)
+    {
+        var disk = TryOpen(volume);
+        if (disk is null) return null;
+        try
+        {
+            var space = disk.Space();
+            var allocated = Allocate(StorageBlockFile.HeaderSize + length, space.AllocationUnit);
+            var free = Writable(volume, space.Free, metadataDisk, domain == StorageMetadata.SystemArea, cache, credit);
+            if (allocated > free) return null;
+            var file = pin && remaining is { } size ? EstimateFile(Math.Max(length, size), space.AllocationUnit) : 0;
+            var candidate = new BlockCandidate(volume, disk, free, allocated, file <= free ? file : 0, pin && file <= free);
+            disk = null;
+            return candidate;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            volume.Error = lastError = error.Message;
+            return null;
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException error)
+        {
+            volume.Error = error.Message;
+            throw;
+        }
+        finally { disk?.Dispose(); }
+    }
+
+    static int Compare(BlockCandidate left, BlockCandidate right)
+    {
+        var result = left.Pin.CompareTo(right.Pin);
+        if (result == 0) result = left.Free.CompareTo(right.Free);
+        if (result == 0) result = left.Volume.Config.Priority.CompareTo(right.Volume.Config.Priority);
+        return result != 0 ? result : right.Volume.Config.Id.CompareTo(left.Volume.Config.Id);
+    }
+
+    static long EstimateFile(long size, int unit)
+    {
+        // Every non-final FastCDC chunk is at least Minimum bytes. Include the
+        // block header and up to one filesystem allocation unit of padding.
+        var blocks = size / StorageChunker.Minimum + (size % StorageChunker.Minimum == 0 ? 0 : 1);
+        var overhead = (long)StorageBlockFile.HeaderSize + unit - 1;
+        return blocks > (long.MaxValue - size) / overhead ? long.MaxValue : (size + blocks * overhead) / unit * unit;
     }
 
     internal async IAsyncEnumerable<StorageReceipt> PutStream(Guid domain, Stream input,
         [EnumeratorCancellation] CancellationToken cancellation = default)
     {
         if (domain == Guid.Empty) throw new ArgumentException("Укажите область дедупликации Storage.");
+        using var placement = BeginFile(input);
         await foreach (var chunk in StorageChunker.Split(input, cancellation))
-            yield return Put(domain, chunk, cancellation);
+        {
+            var receipt = Put(domain, chunk, cancellation, placement: placement);
+            placement.Advance(chunk.Length);
+            yield return receipt;
+        }
     }
 
     internal T Metadata<T>(Func<StorageIndex, T> action)
@@ -361,14 +508,14 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
-    long Writable(Volume volume, long free, string metadataDisk, bool system = false, bool cache = false)
+    long Writable(Volume volume, long free, string metadataDisk, bool system = false, bool cache = false, long credit = 0)
     {
         var sameDisk = volumes.Values.Where(item => item.Config.Disk == volume.Config.Disk).ToArray();
         var reserve = sameDisk.Max(item => item.Config.Reserve);
-        var pending = sameDisk.Sum(item => item.Reserved);
+        var pending = sameDisk.Sum(item => item.Reserved) - credit;
         var filesystem = Math.Max(0, free - Math.Min(free, reserve));
         if (volume.Config.Disk == metadataDisk) filesystem = Math.Max(0, filesystem - metadataReserve);
-        var quota = Math.Max(0, volume.Config.Limit - volume.Used - volume.Quarantined - volume.Reserved);
+        var quota = Math.Max(0, volume.Config.Limit - volume.Used - volume.Quarantined - (volume.Reserved - credit));
         if (!system)
         {
             foreach (var item in sameDisk.Where(item => item.Config.SystemReserve != 0))

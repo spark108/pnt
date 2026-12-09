@@ -40,6 +40,8 @@ internal sealed class StorageIndex : IDisposable
                   singleton INTEGER PRIMARY KEY CHECK(singleton=1));
                 CREATE TABLE IF NOT EXISTS local_pool_reserve(
                   singleton INTEGER PRIMARY KEY CHECK(singleton=1), percent INTEGER NOT NULL CHECK(percent BETWEEN 0 AND 100));
+                CREATE TABLE IF NOT EXISTS local_volume_balance(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT NOT NULL CHECK(mode IN ('same-volume','most-free','priority')));
                 CREATE TABLE IF NOT EXISTS local_replica_cache(
                   volume TEXT NOT NULL, domain TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL, version TEXT NOT NULL,
                   PRIMARY KEY(volume,domain,hash), FOREIGN KEY(volume,domain,hash) REFERENCES local_blocks(volume,domain,hash) ON DELETE CASCADE);
@@ -72,6 +74,21 @@ internal sealed class StorageIndex : IDisposable
         }
         using var read = Command("SELECT percent FROM local_pool_reserve WHERE singleton=1");
         return read.ExecuteScalar() is long stored ? (int)stored : 10;
+    }
+
+    internal string BalanceMode(string? mode = null)
+    {
+        if (mode is not null)
+        {
+            using var save = Command("""
+                INSERT INTO local_volume_balance(singleton,mode) VALUES(1,$mode)
+                ON CONFLICT(singleton) DO UPDATE SET mode=excluded.mode
+                """, ("$mode", mode));
+            save.ExecuteNonQuery();
+            return mode;
+        }
+        using var read = Command("SELECT mode FROM local_volume_balance WHERE singleton=1");
+        return (string?)read.ExecuteScalar() ?? StorageBlockStore.SameVolume;
     }
 
     internal StorageVolume[] Volumes()

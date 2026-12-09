@@ -34,6 +34,12 @@ static class StorageChecks
             ValueTask.FromException<int>(new IOException("Abrupt disconnect"));
     }
 
+    sealed class UnknownLength : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+    }
+
     static async Task CheckChunking()
     {
         var sample = new byte[12 * 1024 * 1024];
@@ -102,6 +108,7 @@ static class StorageChecks
             return;
         }
         await CheckDefaultVolume(root);
+        await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -292,8 +299,9 @@ static class StorageChecks
                 "A failed detachment changed the source mode.");
             var manual = blocks.Add(manualPath, 20_000_000, 0, 0);
             manualId = manual.Id;
+            blocks.SetBalanceMode("priority");
             Require(blocks.Put(StorageMetadata.General, [19, 25]).Volume == manual.Id,
-                "The default volume displaced a manually configured volume.");
+                "Priority mode did not keep the default volume behind a manually configured volume.");
             Require((await blocks.Detach(id, default)).Mode == StorageVolumeMode.Offline,
                 "A verified migration did not detach the source.");
         }
@@ -324,6 +332,92 @@ static class StorageChecks
                 "Restart recreated a removed default volume.");
         }
         Console.WriteLine("PASS: default Storage volume startup, write, detachment, restart, reattachment and permanent removal.");
+    }
+
+    static async Task CheckVolumeBalancing(string root, int unit)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "balance")).FullName;
+        var metadata = Path.Combine(folder, "metadata");
+        var mount = Directory.CreateDirectory(Path.Combine(folder, "mount")).FullName;
+        var first = Directory.CreateDirectory(Path.Combine(folder, "first")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(folder, "second")).FullName;
+        using (var store = new StorageBlockStore(metadata, mount, "balance", 0))
+        {
+            store.PoolReserve(0);
+            var a = store.Add(first, 7 * 1024 * 1024, 0, 10);
+            var b = store.Add(second, 8 * 1024 * 1024, 0, 0);
+            var files = new StorageFileSystem(store, "balance");
+            Require(store.BalanceMode() == "same-volume", "A fresh store did not prefer one volume per file.");
+            var data = new byte[StorageChunker.Maximum + 512 * 1024];
+            var original = await files.Write("general", "/whole", new MemoryStream(data), null, default);
+            var packed = files.InspectBlocks(original.File, original.Id, 0);
+            Require(packed.Length == 2 && packed.All(block => block.LocalVolumes.SequenceEqual([b.Id])),
+                "The full file did not stay on the roomier volume.");
+
+            data[0] = 12;
+            data[^1] = 13;
+            store.SetBalanceMode("most-free");
+            var split = await files.Write("general", "/split", new MemoryStream(data), null, default);
+            Require(files.InspectBlocks(split.File, split.Id, 0).SelectMany(block => block.LocalVolumes).SequenceEqual([a.Id, b.Id]),
+                "Per-block placement did not change to the volume with more room.");
+            var reused = await files.Write("general", "/reused", new MemoryStream(data), null, default);
+            Require(files.InspectBlocks(reused.File, reused.Id, 0).SelectMany(block => block.LocalVolumes).SequenceEqual([a.Id, b.Id]),
+                "Balancing duplicated or moved deduplicated blocks.");
+
+            store.SetBalanceMode("same-volume");
+            var bytes = new byte[StorageChunker.Minimum];
+            var allocated = (bytes.Length + StorageBlockFile.HeaderSize + unit - 1L) / unit * unit;
+            store.Configure(a.Id, mode: StorageVolumeMode.ReadOnly);
+            store.Configure(b.Id, limit: store.Status().Volumes.Single(volume => volume.Id == b.Id).Used + 2 * allocated + unit);
+            var domain = Guid.NewGuid();
+            using (var placement = store.BeginFile(Stream.Null, bytes.Length * 2L))
+            {
+                Require(store.Put(domain, bytes, placement: placement).Volume == b.Id, "The first block was misplaced.");
+                Require(store.Status().Volumes.Single(volume => volume.Id == b.Id).Reserved >= allocated,
+                    "The rest of the file was not reserved.");
+                Reject(() => store.Put(Guid.NewGuid(), bytes));
+                bytes[0] = 255;
+                Require(store.Put(domain, bytes, placement: placement).Volume == b.Id,
+                    "The file could not use its own reservation.");
+            }
+            Require(store.Status().Volumes.Single(volume => volume.Id == b.Id).Reserved == 0,
+                "Finishing an upload leaked a volume reservation.");
+
+            var status = store.Status().Volumes.ToDictionary(volume => volume.Id);
+            store.Configure(a.Id, limit: status[a.Id].Used + allocated + unit, mode: StorageVolumeMode.ReadWrite);
+            store.Configure(b.Id, limit: status[b.Id].Used + 2 * allocated + unit);
+            using (var input = new UnknownLength())
+            using (var placement = store.BeginFile(input))
+            {
+                var streamed = Enumerable.Range(1, 3).Select(value =>
+                {
+                    bytes[0] = (byte)value;
+                    return store.Put(domain, bytes, placement: placement).Volume;
+                }).ToArray();
+                Require(streamed.SequenceEqual([b.Id, b.Id, a.Id]),
+                    "The stream did not hold its preferred volume until it ran out of room.");
+            }
+
+            status = store.Status().Volumes.ToDictionary(volume => volume.Id);
+            store.Configure(a.Id, limit: status[a.Id].Used + 2 * allocated + unit);
+            store.Configure(b.Id, limit: status[b.Id].Used + 2 * allocated + 2 * unit);
+            using (var placement = store.BeginFile(Stream.Null, bytes.Length * 3L))
+            {
+                var spread = Enumerable.Range(4, 3).Select(value =>
+                {
+                    bytes[0] = (byte)value;
+                    var result = store.Put(domain, bytes, placement: placement);
+                    placement.Advance(bytes.Length);
+                    return result.Volume;
+                }).ToArray();
+                Require(spread.SequenceEqual([b.Id, a.Id, b.Id]),
+                    "A file larger than either volume did not fall back to free-space balancing.");
+            }
+            store.SetBalanceMode("priority");
+        }
+        using var restarted = new StorageBlockStore(metadata, mount, "balance", 0);
+        Require(restarted.BalanceMode() == "priority", "The local balance mode was lost on restart.");
+        Console.WriteLine("PASS: local volume affinity, free-space balancing, deduplication and file reservations.");
     }
 
     static async Task CheckMountedWrites(StorageControl core, StorageNetwork network, CancellationToken token)

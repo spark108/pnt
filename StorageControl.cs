@@ -294,6 +294,8 @@ internal sealed partial class StorageControl : IDisposable
     static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
         if (args is ["status"] or ["volume", "list"]) return store.Status();
+        if (args is ["volume", "balance"]) return store.BalanceMode();
+        if (args is ["volume", "balance", var balance]) return store.SetBalanceMode(balance);
         if (args is ["reserve"]) return store.PoolSpace();
         if (args is ["reserve", var percent])
         {
@@ -488,6 +490,8 @@ internal sealed partial class StorageControl : IDisposable
             if (status.DefaultVolumeError is { } defaultError)
                 Console.Error.WriteLine("pnt: том Storage по умолчанию: " + defaultError);
         }
+        else if (args is ["volume", "balance", ..])
+            Console.WriteLine($"Режим балансировки локальных томов: {payload.GetString()}.");
         else if (args is ["mount" or "unmount", ..])
         {
             var readableJson = new JsonSerializerOptions(App.Json)

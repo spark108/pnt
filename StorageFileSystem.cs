@@ -460,6 +460,7 @@ internal sealed partial class StorageFileSystem
         });
         try
         {
+            using var placement = blocks.BeginFile(data, component?.Size);
             using var digest = component is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var size = 0L;
             var batch = new List<StorageExtent>(32);
@@ -469,7 +470,8 @@ internal sealed partial class StorageFileSystem
                 size = checked(size + bytes.Length);
                 if (component is not null && size > component.Size) throw new IOException("Размер компонента PNT превышает подписанный.");
                 digest?.AppendData(bytes);
-                await Place(draft, block, bytes, peers, minimum, network, token);
+                await Place(draft, block, bytes, peers, minimum, network, token, placement);
+                placement.Advance(bytes.Length);
                 batch.Add(new(size - bytes.Length, bytes.Length, block.Hash));
                 if (batch.Count < 32) continue;
                 Change(meta => { meta.Stage(draft.Id, batch); return true; });

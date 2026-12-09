@@ -162,9 +162,9 @@ internal sealed partial class StorageFileSystem
     }
 
     async Task<StorageReceipt> PutWithReclaim(Guid area, byte[] bytes, StorageNetwork? network, CancellationToken token,
-        bool stableOnly = false)
+        bool stableOnly = false, StorageBlockStore.FilePlacement? placement = null)
     {
-        try { return blocks.Put(area, bytes, token, stableOnly); }
+        try { return blocks.Put(area, bytes, token, stableOnly, placement: placement); }
         catch (StorageCapacityException) when (network is not null)
         {
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -177,7 +177,7 @@ internal sealed partial class StorageFileSystem
                     if (!ReadMetadata(meta => meta.MayCache(block)) ||
                         !await network.HasBlock(replica.Source, block.Domain, replica.Version, block.Hash, budget.Token, stable: true)) continue;
                     if (!blocks.Evict(replica, index => new StorageMetadata(index).MayCache(block), budget.Token)) continue;
-                    try { return blocks.Put(area, bytes, token, stableOnly); }
+                    try { return blocks.Put(area, bytes, token, stableOnly, placement: placement); }
                     catch (StorageCapacityException) { }
                 }
             }
@@ -219,11 +219,11 @@ internal sealed partial class StorageFileSystem
     }
 
     async Task Place(StorageDraft draft, StorageBlockId block, byte[] bytes, StorageSyncTarget[] peers, int minimum,
-        StorageNetwork? network, CancellationToken token)
+        StorageNetwork? network, CancellationToken token, StorageBlockStore.FilePlacement placement)
     {
         var stored = 0;
         Exception? error = null;
-        try { await PutWithReclaim(draft.Area, bytes, network, token); stored++; }
+        try { await PutWithReclaim(draft.Area, bytes, network, token, placement: placement); stored++; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { error = e; }
         if (stored >= minimum) return;
         if (network is not null)
