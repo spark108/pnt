@@ -91,6 +91,15 @@ static class FtpChecks
             var remotePayload=RandomNumberGenerator.GetBytes(5*1024*1024+13);
             await otherStorage.UseFilesAsync(files=>files.Write("general","/remote-only.bin",new MemoryStream(remotePayload),null,stop.Token,caller),stop.Token);
             var remoteRead=otherStorage.UseFiles(files=>files.Open("general","/remote-only.bin"),stop.Token);
+            var remoteFile = otherStorage.UseFiles(files => files.Stat("general", "/remote-only.bin"), stop.Token);
+            var placement = WindowsStorageProperties.Execute(otherStorage, caller, info.Areas[0], remoteFile, "info", false, stop.Token);
+            Assert(placement.Contains("На этом узле\t0 %\n", StringComparison.Ordinal) &&
+                placement.Contains("Отказоустойчивость\t0\n", StringComparison.Ordinal),
+                "A file stored only on one remote node has no local data or tolerance for node failures");
+            var blockPage = WindowsStorageProperties.Execute(otherStorage, caller, info.Areas[0], remoteFile, "blocks\t0", false, stop.Token);
+            Assert(blockPage.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1).ToArray() is { Length: > 0 } rows &&
+                rows.All(row => row.Split('\t') is [_, _, _, "—", var peer, "1"] && peer == ids[2]),
+                "The block page did not count the single remote holder for each block");
             using(var recovered=new MemoryStream())
             {
                 var reader=otherStorage.UseFiles(files=>files.ReadDistributed(remoteRead,0,null,caller,stop.Token),stop.Token);

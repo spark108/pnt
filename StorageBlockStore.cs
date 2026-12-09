@@ -508,6 +508,11 @@ internal sealed class StorageBlockStore : IDisposable
         finally { layout.ExitReadLock(); }
     }
 
+    internal T MetadataOnReadableVolumes<T>(Func<StorageIndex, Guid[], T> action) => Metadata(index => action(index,
+        volumes.Values.Where(volume => volume.Error is null &&
+            volume.Config.Mode is StorageVolumeMode.ReadWrite or StorageVolumeMode.ReadOnly or StorageVolumeMode.Draining)
+            .Select(volume => volume.Config.Id).ToArray()));
+
     long Writable(Volume volume, long free, string metadataDisk, bool system = false, bool cache = false, long credit = 0)
     {
         var sameDisk = volumes.Values.Where(item => item.Config.Disk == volume.Config.Disk).ToArray();

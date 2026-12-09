@@ -19,6 +19,35 @@ internal sealed partial class StorageMetadata
         return (long)query.ExecuteScalar()!;
     }
 
+    internal StorageFileCoverage FileCoverage(Guid area, Guid version, string self, Guid[] readableVolumes)
+    {
+        var peers = SyncTargets().Where(target => target.Area == area && target.Node != self).Select(target => target.Node);
+        using var query = Query("""
+            WITH readable AS (SELECT value FROM json_each($volumes)),
+            eligible AS (SELECT value FROM json_each($peers)),
+            extents AS (SELECT hash, sum(length) AS bytes FROM vfs_parts WHERE version=$version GROUP BY hash),
+            known AS (
+              SELECT extents.bytes,
+                EXISTS(SELECT 1 FROM local_blocks b WHERE b.domain=$area AND b.hash=extents.hash
+                       AND b.volume IN readable) AS local,
+                EXISTS(SELECT 1 FROM local_blocks b JOIN local_volumes v ON v.id=b.volume
+                       WHERE b.domain=$area AND b.hash=extents.hash AND b.volume IN readable
+                         AND v.mode IN ($readWrite,$readOnly)
+                         AND NOT EXISTS(SELECT 1 FROM local_replica_cache c
+                           WHERE c.volume=b.volume AND c.domain=b.domain AND c.hash=b.hash)) AS stable,
+                (SELECT coalesce(sum(p.node IN eligible),0) FROM vfs_remote_placements p
+                 WHERE p.area=$area AND p.hash=extents.hash) AS remote
+              FROM extents
+            )
+            SELECT coalesce(sum(bytes*local),0), nullif(min(stable+remote),0)-1 FROM known
+            """, ("$area", Id(area)), ("$version", Id(version)), ("$peers", JsonSerializer.Serialize(peers)),
+            ("$volumes", JsonSerializer.Serialize(readableVolumes.Select(Id))),
+            ("$readWrite", (int)StorageVolumeMode.ReadWrite), ("$readOnly", (int)StorageVolumeMode.ReadOnly));
+        using var row = query.ExecuteReader();
+        row.Read();
+        return new(row.GetInt64(0), row.IsDBNull(1) ? null : row.GetInt32(1));
+    }
+
     internal bool MayCache(StorageBlockId block)
     {
         if (block.Domain == SystemArea) return false;

@@ -182,9 +182,12 @@ static class WindowsMountChecks
         using var read = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var info = Control(read, WindowsStorageProperties.QueryCode, "info");
         if (!info.Contains("Область\tgeneral", StringComparison.Ordinal)) throw new Exception("The ordinary user cannot inspect the mounted file.");
+        if (!info.Contains("На этом узле\t100 %\n", StringComparison.Ordinal) ||
+            !info.Contains("Отказоустойчивость\t0\n", StringComparison.Ordinal))
+            throw new Exception("One local copy must give full local placement and no tolerance for node failures.");
         var blocks = Control(read, WindowsStorageProperties.QueryCode, "blocks\t0");
-        if (blocks.Split('\n')[1].Split('\t') is not ["0", "12", { Length: 64 }, { Length: > 0 }, _])
-            throw new Exception("The block page is missing the file's published extent.");
+        if (blocks.Split('\n')[1].Split('\t') is not ["0", "12", { Length: 64 }, { Length: > 0 }, "—", "0"])
+            throw new Exception("The block page must report the local extent and zero remote copies.");
         var versions = Control(read, WindowsStorageProperties.QueryCode, "versions\t0");
         var previous = versions.Split('\n').Skip(1).Select(line => line.Split('\t')).Single(row => row is [_, _, "5", _, ""])[0];
         var denied = false;

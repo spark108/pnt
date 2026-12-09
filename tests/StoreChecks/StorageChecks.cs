@@ -109,6 +109,7 @@ static class StorageChecks
         }
         await CheckDefaultVolume(root);
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
+        await CheckFileCoverage(root);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -332,6 +333,66 @@ static class StorageChecks
                 "Restart recreated a removed default volume.");
         }
         Console.WriteLine("PASS: default Storage volume startup, write, detachment, restart, reattachment and permanent removal.");
+    }
+
+    static async Task CheckFileCoverage(string root)
+    {
+        const string self = "0000000000000001";
+        const string firstPeer = "0000000000000002";
+        const string secondPeer = "0000000000000003";
+        var folder = Directory.CreateDirectory(Path.Combine(root, "file-coverage")).FullName;
+        using var store = new StorageBlockStore(Path.Combine(folder, "metadata"), Path.Combine(folder, "mount"), self, 0);
+        var volume = store.Add(Directory.CreateDirectory(Path.Combine(folder, "volume")).FullName, 32 * 1024 * 1024, 0, 0);
+        var files = new StorageFileSystem(store, self);
+        var sample = new byte[2 * StorageChunker.Maximum + 1];
+        var version = await files.Write("general", "/coverage", new MemoryStream(sample), null, default);
+        var parts = files.InspectBlocks(version.File, version.Id, 0);
+        Require(parts.Length == 3 && parts[0].Extent.Hash == parts[1].Extent.Hash,
+            "The coverage fixture must include repeated extents.");
+        StorageFileCoverage Coverage() => files.InspectCoverage(version.File, version.Id);
+        Require(Coverage() == new StorageFileCoverage(version.Size, 0),
+            "Local coverage must include repeated logical bytes and count the local node once.");
+
+        files.AllowPeer(firstPeer, "general", true, sync: true);
+        files.AllowPeer(secondPeer, "general", true, sync: true);
+        store.Metadata(index =>
+        {
+            var meta = new StorageMetadata(index);
+            foreach (var hash in parts.Select(part => part.Extent.Hash).Distinct())
+                foreach (var node in new[] { self, firstPeer, secondPeer })
+                {
+                    var call = new StoragePeerCall(1, self, node, "store-block", Guid.NewGuid(), 0,
+                        StorageMetadata.General, version.Id, [hash]);
+                    meta.NotePlacement(new StoragePlacementProof(new StoragePlacement(call, Guid.NewGuid()), [], []));
+                }
+            return true;
+        });
+        Require(Coverage() == new StorageFileCoverage(version.Size, 2),
+            "Only two distinct remote holders and the local node can protect these blocks.");
+        files.AllowPeer(secondPeer, "general", true);
+        Require(Coverage() == new StorageFileCoverage(version.Size, 1) &&
+            files.InspectBlocks(version.File, version.Id, 0).All(part => part.RemoteNodes.SequenceEqual([firstPeer, secondPeer])),
+            "An ineligible peer must leave the resilience estimate while its receipt remains visible.");
+
+        var cached = store.Metadata(index =>
+        {
+            var location = index.Locations(new StorageBlockId(StorageMetadata.General, parts[0].Extent.Hash)).Single();
+            var replica = new StorageCachedReplica(location, firstPeer, version.Id);
+            using var transaction = index.Begin();
+            index.Cache(replica, transaction);
+            transaction.Commit();
+            return replica;
+        });
+        Require(Coverage() == new StorageFileCoverage(version.Size, 0),
+            "Cached bytes must count toward local coverage without increasing resilience.");
+        Require(store.Evict(cached, _ => true, default) && Coverage() == new StorageFileCoverage(1, 0),
+            "Removing the cached block must remove both extents from local coverage.");
+        files.AllowPeer(firstPeer, "general", false);
+        Require(Coverage() == new StorageFileCoverage(1, null),
+            "A single block with no eligible durable holder must yield unknown resilience.");
+        await store.Detach(volume.Id, default, (_, _, _) => Task.CompletedTask);
+        Require(Coverage() == new StorageFileCoverage(0, null), "Offline volumes must leave local coverage.");
+        Console.WriteLine("PASS: file coverage for repeated extents, eligible remote holders, cached blocks and offline volumes.");
     }
 
     static async Task CheckVolumeBalancing(string root, int unit)

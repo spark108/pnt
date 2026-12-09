@@ -9,6 +9,7 @@ internal static class WindowsStorageProperties
     internal const uint RestoreCode = 0x8a97a004;
     internal const int BufferSize = 4096;
     const int VersionsPerPage = 16;
+    static readonly CultureInfo DisplayCulture = CultureInfo.GetCultureInfo("ru-RU");
 
     internal static string Execute(StorageControl core, StorageNetwork network, StorageArea area, StorageFileInfo opened,
         string command, bool write, CancellationToken token)
@@ -27,10 +28,14 @@ internal static class WindowsStorageProperties
             {
                 var current = virtualFile ? opened : core.UseFiles(files => files.InspectFile(file), token);
                 var head = current.Heads.FirstOrDefault();
+                var coverage = !virtualFile && current.Heads is [var version]
+                    ? core.UseFiles(files => files.InspectCoverage(file, version.Id), token) : null;
                 return Reply(rows:
                 [
                     Row("Файл", current.Entry.Name), Row("Область", area.Name), Row("ID файла", file.ToString("D")),
                     Row("Размер", head is null ? "—" : Number(head.Size) + " байт"),
+                    Row("На этом узле", coverage is null ? "—" : Percent(coverage.LocalBytes, head!.Size)),
+                    Row("Отказоустойчивость", coverage?.ToleratedNodeFailures is { } failures ? Number(failures) : "—"),
                     Row("Создан", Date(current.Created)), Row("Изменён", head is null ? "—" : Date(head.Created)),
                     Row("Текущая версия", current.Heads.Length == 1 ? head!.Id.ToString("D") : current.Heads.Length > 1 ? "Конфликт версий" : "—"),
                     Row("Запись", area.Id == StorageMetadata.SystemArea ? "Только чтение" : "Доступна")
@@ -61,7 +66,8 @@ internal static class WindowsStorageProperties
                     var local = block.LocalVolumes.Length == 0 ? "—" : string.Join(", ", block.LocalVolumes.Take(8).Select(id => id.ToString("N")[..8]));
                     var remote = string.Join(", ", block.RemoteNodes.Take(16));
                     if (block.RemoteNodes.Length > 16) remote += " и ещё " + Number(block.RemoteNodes.Length - 16);
-                    var row = Row(Number(extent.Offset), Number(extent.Length), extent.Hash, local, remote.Length == 0 ? "—" : remote);
+                    var row = Row(Number(extent.Offset), Number(extent.Length), extent.Hash, local, remote.Length == 0 ? "—" : remote,
+                        Number(block.RemoteNodes.Length));
                     if (row.Length > capacity) break;
                     rows.Add(row);
                     capacity -= row.Length;
@@ -81,6 +87,14 @@ internal static class WindowsStorageProperties
     static string Row(params string[] values) => string.Join('\t', values.Select(Clean)) + "\n";
     static string Clean(string value) => new(value.Take(1024).Select(character => char.IsControl(character) ? ' ' : character).ToArray());
     static string Number(long value) => value.ToString(CultureInfo.InvariantCulture);
+    static string Percent(long localBytes, long size)
+    {
+        if (size == 0 || localBytes == size) return "100 %";
+        var percent = 100m * localBytes / size;
+        if (percent is > 0 and < 0.1m) return "< 0,1 %";
+        if (percent > 99.9m) return "> 99,9 %";
+        return percent.ToString("0.#", DisplayCulture) + " %";
+    }
     static string Date(long value) => value is > 0 and <= 253402300799999
         ? DateTimeOffset.FromUnixTimeMilliseconds(value).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss", CultureInfo.InvariantCulture) : "—";
 }

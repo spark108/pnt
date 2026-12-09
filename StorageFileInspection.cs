@@ -1,6 +1,7 @@
 namespace Pnt;
 
 internal record StorageInspectedBlock(StorageExtent Extent, Guid[] LocalVolumes, string[] RemoteNodes);
+internal record StorageFileCoverage(long LocalBytes, int? ToleratedNodeFailures);
 
 internal sealed partial class StorageFileSystem
 {
@@ -10,6 +11,14 @@ internal sealed partial class StorageFileSystem
     {
         LiveFile(meta, file);
         return meta.Versions(file, page, count);
+    });
+
+    internal StorageFileCoverage InspectCoverage(Guid file, Guid version) => blocks.MetadataOnReadableVolumes((index, volumes) =>
+    {
+        var meta = new StorageMetadata(index, members: generalMembers);
+        var entry = LiveFile(meta, file);
+        if (meta.Version(version).File != entry.Id) throw new FileNotFoundException("Версия относится к другому файлу.");
+        return meta.FileCoverage(entry.Area, version, node, volumes);
     });
 
     internal StorageInspectedBlock[] InspectBlocks(Guid file, Guid version, long offset) => blocks.Metadata(index =>
@@ -23,7 +32,7 @@ internal sealed partial class StorageFileSystem
         {
             var block = new StorageBlockId(entry.Area, extent.Hash);
             var local = index.Locations(block).Select(location => location.Volume).ToArray();
-            return new StorageInspectedBlock(extent, local, meta.PlacementHolders(block));
+            return new StorageInspectedBlock(extent, local, meta.PlacementHolders(block).Where(peer => peer != node).ToArray());
         }).ToArray();
     });
 

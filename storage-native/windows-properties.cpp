@@ -159,9 +159,9 @@ void Columns(Page& page, bool reset = true)
 {
     struct Column { const wchar_t* name; int weight; };
     const std::vector<Column> columns = page.tab == File
-        ? std::vector<Column>{{L"Свойство", 35}, {L"Значение", 65}}
+        ? std::vector<Column>{{L"Свойство", 43}, {L"Значение", 57}}
         : page.tab == Blocks
-        ? std::vector<Column>{{L"Смещение", 17}, {L"Байт", 12}, {L"SHA-256", 26}, {L"Тома", 17}, {L"Узлы", 28}}
+        ? std::vector<Column>{{L"Смещение", 17}, {L"Байт", 10}, {L"SHA-256", 24}, {L"Тома", 16}, {L"Узлы", 20}, {L"Копии", 13}}
         : std::vector<Column>{{L"Дата", 34}, {L"Байт", 11}, {L"Узел", 18}, {L"Состояние", 17}, {L"ID версии", 20}};
     if (reset) {
         ListView_DeleteAllItems(page.list);
@@ -202,10 +202,18 @@ void Render(Page& page, Reply reply)
                 ListView_InsertItem(page.list, &item);
             } else ListView_SetItemText(page.list, static_cast<int>(row), static_cast<int>(col), text);
         }
+        if (page.tab == Blocks && fields.size() == 5) {
+            wchar_t unknown[] = L"—";
+            ListView_SetItemText(page.list, static_cast<int>(row), 5, unknown);
+        }
     }
+    const bool hasDurability = page.tab == File && std::any_of(page.rows.begin(), page.rows.end(), [](const auto& row) {
+        return row.size() == 2 && row[0] == L"Отказоустойчивость";
+    });
     const auto message = !reply.error.empty() ? reply.error.c_str() : page.rows.empty() ? L"Записей нет."
-        : page.tab == Blocks ? L"Тома по локальному индексу. Узлы по подтверждениям размещения."
-        : page.tab == Versions ? L"Восстановление создаёт новую текущую версию." : L"";
+        : page.tab == Blocks ? L"Копии — число других узлов по квитанциям размещения."
+        : page.tab == Versions ? L"Восстановление создаёт новую текущую версию."
+        : hasDurability ? L"Отказоустойчивость — допустимое число отказов узлов." : L"";
     SetWindowTextW(page.status, message);
     Controls(page);
 }
