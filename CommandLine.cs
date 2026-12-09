@@ -63,6 +63,15 @@ static class CommandLine
             {
                 "--interactive" => ["-i"],
                 "--tap" => ["-t"],
+                "--all" when path == "storage ls" => ["-a"],
+                "--almost-all" => ["-A"],
+                "--directory" => ["-d"],
+                "--long" => ["-l"],
+                "--human-readable" => ["-h"],
+                "--one-per-line" => ["-1"],
+                "--time" => ["-t"],
+                "--size" => ["-S"],
+                "--reverse" => ["-r"],
                 _ => []
             })
             {
@@ -75,6 +84,15 @@ static class CommandLine
                     "--recursive" => "Рекурсивно удалить записи каталога.",
                     "--deleted" => "Включить историю удалённого файла.",
                     "--tap" => "Показать MAC, адреса и RTT сети TAP.",
+                    "--all" when path == "storage ls" => "Включить скрытые имена и записи текущего и родительского каталогов.",
+                    "--almost-all" => "Включить скрытые имена без записей текущего и родительского каталогов.",
+                    "--directory" => "Показать сам каталог.",
+                    "--long" => "Показать тип, размер и время изменения.",
+                    "--human-readable" => "Показать размер с единицами в длинном выводе.",
+                    "--one-per-line" => "Показать по одному имени на строку.",
+                    "--time" => "Сортировать по времени, сначала новые.",
+                    "--size" => "Сортировать по размеру, сначала большие.",
+                    "--reverse" => "Обратить порядок сортировки.",
                     "--json" => "Показать полный вывод в JSON.",
                     "--interactive" when path == "node list" => "Обновлять таблицу на месте до Ctrl+C.",
                     _ => "Интерактивный режим."
@@ -83,6 +101,11 @@ static class CommandLine
             foreach (var argument in arguments) command.Arguments.Add(argument);
             foreach (var option in named) command.Options.Add(option);
             foreach (var flag in switches) command.Options.Add(flag);
+            if (path == "storage ls") command.Validators.Add(result =>
+            {
+                if (result.GetValue(named[1]) is { } color && color is not ("auto" or "always" or "never"))
+                    result.AddError("Для --color укажите auto, always или never.");
+            });
             if(path.StartsWith("node "))command.Validators.Add(result=>
             {
                 if(result.GetValue(nodeTarget) is not null)result.AddError("Эта команда используется без ID перед подкомандой.");
@@ -107,7 +130,10 @@ static class CommandLine
                 var values = (dispatch ?? path).Split(' ').ToList();
                 if (scopedProxyGroup) values.Insert(2, result.GetValue(proxyGroupName)!);
                 foreach (var argument in arguments)
-                    if (result.GetValue(argument) is { } value) values.Add(value);
+                {
+                    var value = result.GetValue(argument) ?? (path == "storage ls" ? "." : null);
+                    if (value is not null) values.Add(value);
+                }
                 foreach (var option in named)
                     if (result.GetValue(option) is { } value) { values.Add(option.Name); values.Add(value); }
                 foreach (var flag in switches)
@@ -239,7 +265,10 @@ static class CommandLine
             [("node_id", "Узел с областью."), ("area", "Имя области.")]);
         Leaf("storage area remove", "Исключить пустую пользовательскую область.",
             [("area", "Имя области.")], flags: ["--confirm"]);
-        Leaf("storage ls", "Показать файлы и каталоги.", [("path?", "Путь к каталогу.")], [areaOption]);
+        Leaf("storage ls", "Показать содержимое каталога или указанный файл.",
+            [("path?", "Путь в области или путь на диске PNT в Windows.")],
+            [areaOption, ("--color", "Режим цвета auto, always или never. По умолчанию auto.", false)],
+            ["--all", "--almost-all", "--directory", "--long", "--human-readable", "--one-per-line", "--time", "--size", "--reverse", "--json"]);
         Leaf("storage stat", "Показать свойства файла или каталога.", [("path", "Путь в области.")], [areaOption]);
         Leaf("storage mkdir", "Создать каталог.", [("path", "Путь нового каталога.")], [areaOption]);
         Leaf("storage read", "Прочитать поток файла или диапазон.", [("path", "Путь к файлу.")],

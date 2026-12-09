@@ -227,6 +227,9 @@ internal sealed partial class StorageControl : IDisposable
             }
             else if (args is ["mount", "status"])
                 value = mounts?.Status(token) ?? Array.Empty<StorageMountStatus>();
+            else if (args is ["ls", var listPath, .. var listOptions] &&
+                listOptions is ["--view", ..] or ["--area", _, "--view", ..])
+                value = ListStorage(localFiles, listPath, listOptions, token);
             else if (args is ["mount", "enable", var mountedArea])
                 value = await MountService().Configure(mountedArea, enabled: true, token);
             else if (args is ["unmount", var unmountedArea])
@@ -282,6 +285,31 @@ internal sealed partial class StorageControl : IDisposable
         }
         if (download is not null) await download.Finish(token);
         await Peer.Send(stream, result, token);
+    }
+
+    StorageFileInfo[] ListStorage(StorageFileSystem files, string path, string[] options, CancellationToken token)
+    {
+        var areaOption = options is ["--area", var name, ..] ? name : null;
+        var flags = options[(areaOption is null ? 1 : 3)..];
+        var workingDirectory = flags is ["--cwd", var cwd, ..] ? cwd : null;
+        if (workingDirectory is not null) flags = flags[2..];
+        var localMounts = (StorageListing.HasDrive(path) || workingDirectory is not null) ? mounts?.Status(token) ?? [] : [];
+        var (area, logicalPath) = StorageListing.Resolve(path == "/" && workingDirectory is not null ? "." : path,
+            areaOption, localMounts, workingDirectory);
+        var entry = files.Stat(area, logicalPath);
+        if (!entry.Entry.Directory && (path.EndsWith('/') || path.EndsWith('\\')))
+            throw new IOException("Указанный путь ведёт к файлу.");
+        if (!entry.Entry.Directory || flags.Contains("--directory", StringComparer.Ordinal)) return [entry];
+
+        var contents = files.List(area, logicalPath);
+        if (flags.Contains("--all", StringComparer.Ordinal))
+        {
+            var parent = logicalPath == "/" ? entry : files.Stat(area, logicalPath[..(logicalPath.LastIndexOf('/') + 1)]);
+            return [entry with { Entry = entry.Entry with { Name = "." } },
+                parent with { Entry = parent.Entry with { Name = ".." } }, .. contents];
+        }
+        return flags.Contains("--almost-all", StringComparer.Ordinal) ? contents :
+            contents.Where(item => !item.Entry.Name.StartsWith('.')).ToArray();
     }
 
     bool Authorized(string? encoded)
@@ -463,9 +491,23 @@ internal sealed partial class StorageControl : IDisposable
             snapshot = snapshotPath;
             args[2] = "-";
         }
+        var requestArgs = args;
+        string[]? listingOutput = null;
+        if (args is ["ls", var listPath, .. var listOptions])
+        {
+            var area = listOptions is ["--area", var name, ..] ? name : null;
+            listingOutput = area is null ? listOptions : listOptions[2..];
+            var selection = listingOutput is ["--color", _, .. var flags] ? flags : listingOutput;
+            string[] areaOption = area is null ? [] : ["--area", area];
+            string[] cwdOption = area is null && StorageListing.IsRelative(listPath) ? ["--cwd", Directory.GetCurrentDirectory()] : [];
+            if (OperatingSystem.IsWindows() && StorageListing.HasDrive(listPath) && listPath.Length > 2 && listPath[2] is not ('/' or '\\'))
+                listPath = Path.GetFullPath(listPath);
+            requestArgs = ["ls", listPath == "." ? "/" : listPath, .. areaOption, "--view", .. cwdOption, .. selection.Where(option =>
+                option is "--directory" or "--all" or "--almost-all")];
+        }
         using var peer = await Peer.ConnectRaw(IPAddress.Loopback.ToString(), Certificate.Fingerprint(cert), cert, cancellation, port);
         await Peer.Send(peer.Stream, new Message(Request, Secret: secret,
-            StoreData: JsonSerializer.SerializeToElement(args, App.Json)), cancellation);
+            StoreData: JsonSerializer.SerializeToElement(requestArgs, App.Json)), cancellation);
         var response = await Peer.Read(peer.Stream, cancellation);
         if (response?.Type == Ready && source is not null)
             response = await Upload(peer.Stream, source, cancellation);
@@ -514,6 +556,8 @@ internal sealed partial class StorageControl : IDisposable
             Console.WriteLine(JsonSerializer.Serialize(payload, readableJson));
             if (args is ["mount", "enable", _] && payload.Deserialize<StorageMountStatus>(App.Json)?.Mounted != true) return 1;
         }
+        else if (listingOutput is not null)
+            StorageListing.Print(payload.Deserialize<StorageFileInfo[]>(App.Json)!, listingOutput);
         else if (args is ["sync", "status", ..] && !args.Contains("--json", StringComparer.Ordinal))
             StorageSyncOutput.Print(payload);
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));

@@ -216,6 +216,19 @@ static class StoreChecks
             afterCopy.GetProperty("blocks").GetInt64() == beforeCopy.GetProperty("blocks").GetInt64() &&
             missing > 0 && missing == beforeCopy.GetProperty("underReplicatedBlocks").GetInt64(),
             "Storage status must count deduplicated bytes and blocks below target without counting a shared block twice.");
+        Assert((await Invoke(key, ["copy", "/stream.bin", "/imported/.private"])) is { Error: null }, "The core could not create a hidden file.");
+        Assert((await ListNames(["ls", "/imported", "--view"])).SequenceEqual(["отчёты"]) &&
+            (await ListNames(["ls", "/imported", "--view", "--all"])).ToHashSet().SetEquals([".", "..", ".private", "отчёты"]) &&
+            (await ListNames(["ls", "/imported", "--view", "--almost-all"])).ToHashSet().SetEquals([".private", "отчёты"]) &&
+            (await ListNames(["ls", @"imported\.private", "--view"])).SequenceEqual([".private"]) &&
+            (await ListNames(["ls", "/imported", "--view", "--directory"])).SequenceEqual(["imported"]),
+            "Storage ls must distinguish hidden entries, explicit files, and the directory itself.");
+        var mounted = new StorageMountStatus(Guid.NewGuid(), "test-area", @"G:\", true, null);
+        Assert(StorageListing.Resolve(@"g:\temp\..\путь", null, [mounted]) == ("test-area", "/путь") &&
+            StorageListing.Resolve("G:", null, [mounted]) == ("test-area", "/") &&
+            StorageListing.Resolve(@".\child", null, [mounted], @"G:\folder") == ("test-area", "/folder/child") &&
+            (await Invoke(key, ["ls", @"C:\", "--view"]))?.Error is not null,
+            "Windows paths must resolve through mounted Storage areas and reject an unknown drive.");
         Console.WriteLine("PASS: Storage volume administration through authenticated loopback core API");
 
         async Task<System.Text.Json.JsonElement> GeneralAreaStatus()
@@ -224,6 +237,13 @@ static class StoreChecks
             Assert(reply is { Error: null, StoreData: not null }, "The core could not report Storage area status: " + reply?.Error);
             return reply!.StoreData!.Value.GetProperty("areas").EnumerateArray()
                 .Single(area => area.GetProperty("name").GetString() == "general");
+        }
+
+        async Task<string[]> ListNames(string[] args)
+        {
+            var reply = await Invoke(key, args);
+            Assert(reply is { Error: null, StoreData: not null }, "Storage ls failed: " + reply?.Error);
+            return reply!.StoreData!.Value.EnumerateArray().Select(item => item.GetProperty("entry").GetProperty("name").GetString()!).ToArray();
         }
 
         async Task<Peer> OpenFileRequest(string[] args)

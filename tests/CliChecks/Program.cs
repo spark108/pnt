@@ -44,6 +44,13 @@ await Invoke("storage", "mount", "status");
 Require(executed is ["storage", "mount", "status"], "Storage mount status lost its original dispatch.");
 await Invoke("storage", "unmount", "general");
 Require(executed is ["storage", "unmount", "general"], "Storage unmount did not dispatch.");
+await Invoke("storage", "ls", "-lah", "-S", "-r", "--color=never", @"G:\Мои файлы");
+Require(executed is ["storage", "ls", @"G:\Мои файлы", "--color", "never", "--all", "--long", "--human-readable", "--size", "--reverse"],
+    "Storage ls lost combined flags, the Windows path or the color mode.");
+await Invoke("storage", "ls", "-A", "-1", "--area", "system");
+Require(executed is ["storage", "ls", ".", "--area", "system", "--almost-all", "--one-per-line"],
+    "Storage ls did not default to the selected area's root.");
+Require((await Invoke("storage", "ls", "--color=on")).Code != 17 && executed is null, "Storage ls accepted an invalid color mode.");
 await Invoke("storage", "sync", "status", "--node", "0123456789abcdef", "--json");
 Require(executed is ["storage", "sync", "status", "--node", "0123456789abcdef", "--json"],
     "Storage sync status lost its raw output switch or node filter.");
