@@ -5,12 +5,12 @@ using System.Text.Json;
 namespace Pnt;
 
 internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<TapStatus[]> tap, Func<int> reserve,
-    Func<byte[]?>? ownerNode)
+    Func<byte[]?>? ownerNode, StorageSystemLocalFiles? localFiles)
 {
     internal const string Root = "/.pnt";
     readonly long created = App.Now;
 
-    internal sealed record Resource(string Path, StorageFileInfo Info, byte[]? Content);
+    internal sealed record Resource(string Path, StorageFileInfo Info, byte[]? Content, StorageSystemLocalFiles.Snapshot? LocalFile = null);
 
     internal Resource[] Resources(bool includeLocal)
     {
@@ -53,6 +53,23 @@ internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<
     internal Resource Directory(string path, Guid parent) => new(path, new(Entry(path, parent, true), [], created), null);
 
     internal Resource Json<T>(string path, T data, long? modified = null) => File(path, JsonSerializer.SerializeToUtf8Bytes(data, App.Json), modified ?? created);
+
+    internal Resource[] LocalChildren(string directory)
+    {
+        var prefix = directory + "/";
+        return (localFiles?.Sources ?? []).Where(source => source.VirtualPath.StartsWith(prefix, StringComparison.Ordinal) &&
+            source.VirtualPath.LastIndexOf('/') == directory.Length)
+            .Select(source => localFiles!.Describe(source)).OfType<StorageSystemLocalFiles.Snapshot>().Select(LocalFile).ToArray();
+    }
+
+    Resource LocalFile(StorageSystemLocalFiles.Snapshot file)
+    {
+        var path = file.Source.VirtualPath;
+        var entry = Entry(path, Id(path[..path.LastIndexOf('/')]), false);
+        var version = new StorageVersion(Id(FormattableString.Invariant($"{path}:{file.Size}:{file.Modified}")),
+            entry.Id, file.Size, "", node, file.Modified, StorageSystemLocalFiles.Profile, [], true);
+        return new(path, new(entry, [version], file.Modified), null, file);
+    }
 
     Resource File(string path, byte[] bytes, long modified)
     {

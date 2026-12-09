@@ -254,9 +254,12 @@ static class StorageChecks
         var node = Certificate.Id(identity);
         var mountRoot = Path.Combine(installation, "storage");
         var metadata = Path.Combine(data, "storage", "metadata");
+        var diagnostic = Path.Combine(data, "startup-fixture.log");
+        File.WriteAllText(diagnostic, "startup failure outside Storage");
+        var localFiles = new StorageSystemLocalFiles([new("/var/logs/local/startup.log", diagnostic)]);
         Guid id;
         StorageRead read;
-        using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
+        using (var service = new StorageControl(data, node, identity, installationDirectory: installation, systemLocalFiles: localFiles))
         {
             using var db = new Store(Path.Combine(data, "pnt.db"));
             var host = new Service(db, identity, 0) { Storage = service };
@@ -602,7 +605,7 @@ static class StorageChecks
 
         core.UseFiles(files =>
         {
-            foreach (var path in new[] { "/etc/pnt", "/var/logs", "/var/dist", "/var/www", "/mnt" })
+            foreach (var path in new[] { "/etc/pnt", "/bin/pnt", "/var/logs", "/var/dist", "/var/www", "/mnt" })
                 Require(files.Stat("system", path).Entry.Directory, $"The fixed system directory {path} is missing.");
             Require(files.Open("system", config).Version.Size == 2 && files.Open("system", logPath).Version.Size > 2,
                 "Scoped subsystem publication was not visible in system.");
@@ -614,9 +617,15 @@ static class StorageChecks
             Reject(() => files.List("system", "/mnt/system/mnt"));
             Require(files.Open("system", "/mnt/general/renamed").Version.Id == files.Open("general", "/renamed").Version.Id,
                 "The area mount did not serve the target version.");
+            var startup = files.Open("system", "/var/logs/local/startup.log");
+            Require(startup.LocalFile is not null && files.Read(startup, 8, 7, token).Single().Span.SequenceEqual("failure"u8),
+                "Startup diagnostics did not read from the local file range.");
+            Require(files.List("system", "/var/logs", includeLocal: false).All(item => item.Entry.Name != "local"),
+                "FTPS-style listing exposed local diagnostics.");
+            Reject(() => files.Open("system", "/var/logs/local/startup.log", includeLocal: false));
             return true;
         }, token);
-        Console.WriteLine("PASS: system namespace, scoped publication, finite mount views.");
+        Console.WriteLine("PASS: system namespace, scoped publication, finite mount views and protected local projections.");
 
         static async Task Denied(Func<Task<StorageVersion>> write)
         {

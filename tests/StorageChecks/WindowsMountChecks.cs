@@ -20,7 +20,9 @@ static class WindowsMountChecks
         {
             using var cert = Certificate.Load(Path.Combine(sandbox.FullName, "node.pfx"));
             using var metadata = new Store(Path.Combine(sandbox.FullName, "node.db"));
-            using var core = new StorageControl(sandbox.FullName, Certificate.Id(cert), cert, installationDirectory: sandbox.FullName);
+            var localFiles = PrepareLocalProjection(sandbox.FullName);
+            using var core = new StorageControl(sandbox.FullName, Certificate.Id(cert), cert, installationDirectory: sandbox.FullName,
+                systemLocalFiles: localFiles);
             var network = new StorageNetwork(metadata, cert);
             core.Start(default);
             var areas = core.UseFiles(files => files.Areas(), default);
@@ -56,6 +58,7 @@ static class WindowsMountChecks
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
+            CheckLocalProjectionAccess(system.Path + "\\");
             try
             {
                 File.WriteAllText(Path.Combine(system.Path + "\\", "denied.txt"), "denied");
@@ -74,6 +77,57 @@ static class WindowsMountChecks
             Console.WriteLine("PASS: native WinFsp writes, file and directory metadata, pool size, system protection and version inspection through file handles.");
         }
         finally { sandbox.Delete(recursive: true); }
+    }
+
+    static StorageSystemLocalFiles PrepareLocalProjection(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "diagnostics")).FullName;
+        var path = Path.Combine(folder, "fixture.log");
+        var bytes = new byte[300_000];
+        new Random(42).NextBytes(bytes);
+        File.WriteAllBytes(path, bytes);
+        var source = new StorageSystemLocalFiles.Source("/var/logs/local/fixture.log", path, AppendOnly: true);
+        var files = new StorageSystemLocalFiles([source]);
+        var snapshot = files.Describe(source) ?? throw new Exception("The local projection rejected a regular file.");
+        File.AppendAllText(path, "appended");
+        var read = snapshot.Read(31, 280_000, default).SelectMany(chunk => chunk.ToArray()).ToArray();
+        if (!read.AsSpan().SequenceEqual(bytes.AsSpan(31, 280_000)) || snapshot.Read(0, null, default).Sum(chunk => chunk.Length) != bytes.Length)
+            throw new Exception("The local file projection changed bytes or exceeded the opened size.");
+
+        var replacement = Path.Combine(folder, "replacement.log");
+        File.WriteAllBytes(replacement, bytes);
+        File.Move(replacement, path, overwrite: true);
+        try
+        {
+            _ = snapshot.Read(0, 16, default).First();
+            throw new Exception("The local projection mixed bytes from the live file and its replacement.");
+        }
+        catch (IOException) { }
+
+        var junction = Directory.CreateDirectory(Path.Combine(root, "diagnostics-link")).FullName;
+        try
+        {
+            SetJunction(junction, folder);
+            if (files.Describe(source with { PhysicalPath = Path.Combine(junction, "fixture.log") }) is not null)
+                throw new Exception("The local projection followed an NTFS junction.");
+        }
+        finally { Directory.Delete(junction); }
+        return files;
+    }
+
+    static void CheckLocalProjectionAccess(string system)
+    {
+        var folder = Path.Combine(system, "var", "logs", "local");
+        var path = Path.Combine(folder, "fixture.log");
+        if (!Directory.EnumerateFiles(folder).Select(Path.GetFileName).Contains("fixture.log"))
+            throw new Exception("WinFsp did not expose the local log in the system namespace.");
+        try
+        {
+            _ = File.ReadAllBytes(path);
+            throw new Exception("WinFsp exposed an administrator-only local log to a standard user.");
+        }
+        catch (UnauthorizedAccessException) { }
+        Console.WriteLine("PASS: bounded local file reads, rotation detection, NTFS junction rejection and WinFsp protection of local logs.");
     }
 
     static void CheckLinks(string volume, string nativeFolder, string folder, string file)

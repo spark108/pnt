@@ -22,6 +22,7 @@ internal sealed partial class StorageControl : IDisposable
     readonly string? defaultVolume;
     readonly bool automaticMount;
     readonly StorageOwnerFiles ownerFiles;
+    readonly StorageSystemLocalFiles? systemLocalFiles;
     readonly object gate = new();
     readonly byte[]? authority;
     readonly string? initializationError;
@@ -32,13 +33,15 @@ internal sealed partial class StorageControl : IDisposable
     internal long Created { get; } = App.Now;
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
-        string? installationDirectory = null)
+        string? installationDirectory = null, StorageSystemLocalFiles? systemLocalFiles = null)
     {
         directory = Path.Combine(data, "storage");
         ownerFiles = new StorageOwnerFiles(Path.Combine(directory, "owner"));
         this.node = node;
         this.identity = identity;
         this.automaticMount = automaticMount;
+        this.systemLocalFiles = systemLocalFiles ?? (automaticMount
+            ? StorageSystemLocalFiles.ForService(data, App.ConfigDir, Environment.ProcessPath ?? "") : null);
         defaultVolume = installationDirectory is null ? null : Path.GetFullPath(Path.Combine(installationDirectory, "blocks"));
         mountRoot = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "PNT", "mount", "storage")
@@ -124,7 +127,7 @@ internal sealed partial class StorageControl : IDisposable
             var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
-                () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"));
+                () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles);
             active++;
             return (localBlocks, localFiles);
         }

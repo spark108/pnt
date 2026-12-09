@@ -2,7 +2,7 @@ namespace Pnt;
 
 internal sealed partial class StorageFileSystem
 {
-    static readonly string[] systemVirtualDirectories = ["/mnt"];
+    static readonly string[] systemVirtualDirectories = ["/bin", "/bin/pnt", "/mnt", "/etc/pnt/local", "/var/logs/local"];
 
     static bool IsSystem(string area) => area.Equals("system", StringComparison.OrdinalIgnoreCase);
 
@@ -23,12 +23,37 @@ internal sealed partial class StorageFileSystem
         var path = LogicalPath(parts);
         if (Within(path, StorageSystemView.Root)) return systemView.Resolve(path, includeLocal);
         if (Named(path, "/mnt/system")) return SystemMountDescriptor();
-        if (Named(path, "/mnt")) return SystemDirectory("/mnt");
-        if (Within(path, "/mnt")) throw new FileNotFoundException("Virtual PNT resource not found.");
+        if (Within(path, "/bin") || Within(path, "/mnt") || Within(path, "/etc/pnt/local") || Within(path, "/var/logs/local"))
+        {
+            var directory = systemVirtualDirectories.SingleOrDefault(candidate => Named(path, candidate));
+            if (directory is not null) return SystemDirectory(directory, includeLocal);
+            var parent = path[..path.LastIndexOf('/')];
+            var localParent = systemVirtualDirectories.SingleOrDefault(candidate => Named(parent, candidate));
+            if (includeLocal && localParent is not null && SystemLocalDirectory(localParent))
+            {
+                var file = systemView.LocalChildren(localParent).SingleOrDefault(candidate => Named(path, candidate.Path));
+                if (file is not null) return file;
+            }
+            throw new FileNotFoundException("Виртуальный ресурс PNT не найден.");
+        }
         return null;
     }
 
-    StorageSystemView.Resource SystemDirectory(string path) => systemView.Directory(path, StorageMetadata.SystemArea);
+    static bool SystemLocalDirectory(string path) => path is "/bin/pnt" or "/etc/pnt/local" or "/var/logs/local";
+
+    StorageSystemView.Resource SystemDirectory(string path, bool includeLocal)
+    {
+        if (!includeLocal && path is "/etc/pnt/local" or "/var/logs/local")
+            throw new FileNotFoundException("Виртуальный ресурс PNT не найден.");
+        var parent = path switch
+        {
+            "/bin/pnt" => StorageSystemView.Id("/bin"),
+            "/etc/pnt/local" or "/var/logs/local" => ReadMetadata(meta => meta.Resolve(StorageMetadata.SystemArea,
+                StoragePath.Parse(path[..path.LastIndexOf('/')])).Id),
+            _ => StorageMetadata.SystemArea
+        };
+        return systemView.Directory(path, parent);
+    }
 
     StorageSystemView.Resource SystemMountDescriptor() => systemView.Json("/mnt/system", new { Area = "system", Path = "/" });
 
@@ -37,8 +62,11 @@ internal sealed partial class StorageFileSystem
         Folder(folder.Info.Entry);
         return folder.Path switch
         {
+            "/bin" => [SystemDirectory("/bin/pnt", includeLocal).Info],
             "/mnt" => [.. ReadMetadata(meta => meta.Areas().Where(area => area.Id != StorageMetadata.SystemArea)
                 .Select(area => MountRootInfo(meta, area)).ToArray()), SystemMountDescriptor().Info],
+            var path when SystemLocalDirectory(path) => includeLocal
+                ? systemView.LocalChildren(path).Select(resource => resource.Info).ToArray() : [],
             _ => systemView.Resources(includeLocal).Where(resource => resource.Info.Entry.Parent == folder.Info.Entry.Id)
                 .Select(resource => resource.Info).ToArray()
         };
@@ -55,9 +83,21 @@ internal sealed partial class StorageFileSystem
         var children = meta.Children(Folder(directory).Id);
         if (directory.Id == StorageMetadata.SystemArea)
         {
-            var entries = children.Where(child => !Named(child.Name, ".pnt") && !Named(child.Name, "mnt"));
+            var entries = children.Where(child => !Named(child.Name, ".pnt") && !Named(child.Name, "bin") && !Named(child.Name, "mnt"));
             return [.. entries.Select(child => Info(meta, child)), systemView.Directory(StorageSystemView.Root, directory.Id).Info,
-                systemView.Directory("/mnt", directory.Id).Info];
+                systemView.Directory("/bin", directory.Id).Info, systemView.Directory("/mnt", directory.Id).Info];
+        }
+        if (directory.Area == StorageMetadata.SystemArea && directory.Parent is { } parentId &&
+            (Named(directory.Name, "pnt") || Named(directory.Name, "logs")))
+        {
+            var parent = meta.Entry(parentId);
+            if (parent.Parent == StorageMetadata.SystemArea &&
+                (Named(directory.Name, "pnt") && Named(parent.Name, "etc") || Named(directory.Name, "logs") && Named(parent.Name, "var")))
+            {
+                var entries = children.Where(child => !Named(child.Name, "local")).Select(child => Info(meta, child));
+                var localPath = Named(parent.Name, "etc") ? "/etc/pnt/local" : "/var/logs/local";
+                return includeLocal ? [.. entries, systemView.Directory(localPath, directory.Id).Info] : entries.ToArray();
+            }
         }
         return children.Select(child => Info(meta, child)).ToArray();
     }

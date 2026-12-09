@@ -17,7 +17,7 @@ internal static class WindowsStorageProperties
         try
         {
             var file = opened.Entry.Id;
-            var virtualFile = opened.Heads.Any(version => version.Profile == "pnt-system-view");
+            var virtualFile = opened.Heads.Any(version => version.Profile is "pnt-system-view" or StorageSystemLocalFiles.Profile);
             if (write)
             {
                 if (virtualFile || !Guid.TryParse(command, out var revision)) throw new ArgumentException("Укажите версию этого файла PNT.");

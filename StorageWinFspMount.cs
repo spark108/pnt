@@ -57,14 +57,17 @@ internal sealed class StorageWinFspMount : IDisposable
         }
         static readonly byte[] readOnly = Security(FileSystemRights.ReadAndExecute);
         static readonly byte[] readWrite = Security(FileSystemRights.Modify);
+        static readonly byte[] localRead = Security(FileSystemRights.Read, "SY", "BA");
         readonly ConcurrentDictionary<OpenFile, byte> writableFiles = new();
         bool ReadOnly => area.Id == StorageMetadata.SystemArea;
-        byte[] Descriptor => ReadOnly ? readOnly : readWrite;
+        byte[] Descriptor(StorageFileInfo entry) => StorageSystemLocalFiles.IsRestricted(entry) ? localRead :
+            ReadOnly ? readOnly : readWrite;
 
-        static byte[] Security(FileSystemRights rights)
+        static byte[] Security(FileSystemRights rights, params string[] trustees)
         {
             var access = $"0x{(int)(rights | FileSystemRights.Synchronize):X}";
-            var value = new RawSecurityDescriptor($"O:SYG:BAD:P(A;;{access};;;WD)");
+            var entries = string.Concat((trustees.Length == 0 ? ["WD"] : trustees).Select(trustee => $"(A;;{access};;;{trustee})"));
+            var value = new RawSecurityDescriptor("O:SYG:BAD:P" + entries);
             var buffer = new byte[value.BinaryLength];
             value.GetBinaryForm(buffer, 0);
             return buffer;
@@ -143,13 +146,13 @@ internal sealed class StorageWinFspMount : IDisposable
         {
             var info = core.UseFiles(files => files.Stat(area.Name, Portable(fileName)), token);
             attributes = Info(info).FileAttributes;
-            if (securityDescriptor is not null) securityDescriptor = Descriptor;
+            if (securityDescriptor is not null) securityDescriptor = Descriptor(info);
             return STATUS_SUCCESS;
         }
 
         public override int GetSecurity(object fileNode, object fileDesc, ref byte[] securityDescriptor)
         {
-            securityDescriptor = Descriptor;
+            securityDescriptor = Descriptor(((OpenFile)fileNode).Entry);
             return STATUS_SUCCESS;
         }
 

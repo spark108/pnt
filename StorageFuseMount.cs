@@ -130,15 +130,15 @@ internal sealed class StorageFuseMount : IDisposable
         {
             if (handle != 0 && descriptors.TryGetValue(handle, out var descriptor))
             {
-                mode = Mode(descriptor.Directory is not null);
                 var info = descriptor.File?.Info;
+                mode = Mode(descriptor.Directory is not null, info?.Version.Profile == StorageSystemLocalFiles.Profile);
                 size = info?.Size ?? 0;
                 modified = (info?.Version.Created ?? 0) / 1000;
                 return 0;
             }
             var path = Decode(pointer);
             var item = core.UseFiles(files => files.Stat(area, path), lifetime.Token);
-            mode = Mode(item.Entry.Directory);
+            mode = Mode(item.Entry.Directory, StorageSystemLocalFiles.IsRestricted(item));
             var version = item.Heads.FirstOrDefault();
             size = version?.Size ?? 0;
             modified = (version?.Created ?? item.Created) / 1000;
@@ -147,8 +147,8 @@ internal sealed class StorageFuseMount : IDisposable
         catch (Exception error) { return Failure(error); }
     }
 
-    int Mode(bool directory) => (directory ? 0x4000 : 0x8000) |
-        (area == "system" ? (directory ? 0x16d : 0x124) : (directory ? 0x1ff : 0x1b6));
+    int Mode(bool directory, bool ownerOnly) => (directory ? 0x4000 : 0x8000) |
+        (ownerOnly ? 0x100 : area == "system" ? (directory ? 0x16d : 0x124) : (directory ? 0x1ff : 0x1b6));
 
     int Open(IntPtr pointer, int flags, out ulong handle)
     {

@@ -3,7 +3,8 @@ using System.Security.Cryptography;
 namespace Pnt;
 
 internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads, long Created);
-internal record StorageRead(Guid Area, StorageVersion Version, byte[]? Content = null);
+internal record StorageRead(Guid Area, StorageVersion Version, byte[]? Content = null,
+    StorageSystemLocalFiles.Snapshot? LocalFile = null);
 
 internal sealed partial class StorageFileSystem
 {
@@ -15,13 +16,13 @@ internal sealed partial class StorageFileSystem
 
     internal StorageFileSystem(StorageBlockStore blocks, string node,
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
-        Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null)
+        Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null)
     {
         this.blocks = blocks;
         this.node = node;
         this.identity = identity;
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
-        systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode);
+        systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
         Change(meta => { meta.Initialize(); meta.InitializeSystemDirectories(); meta.BootstrapJournal(identity); return true; });
     }
 
@@ -248,7 +249,7 @@ internal sealed partial class StorageFileSystem
             var directory = systemVirtualDirectories.SingleOrDefault(path => StorageSystemView.Id(path) == id);
             var folder = directory is null
                 ? systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id)
-                : SystemDirectory(directory);
+                : SystemDirectory(directory, includeLocal: true);
             if (folder is null) throw;
             return SystemViewChildren(folder, includeLocal: true);
         }
@@ -340,7 +341,7 @@ internal sealed partial class StorageFileSystem
             {
                 var view = resource.Info.Heads.SingleOrDefault();
                 if (view is null || (version is not null && view.Id != version)) throw new FileNotFoundException("Версия ресурса PNT не найдена.");
-                return new(StorageMetadata.SystemArea, view, resource.Content);
+                return new(StorageMetadata.SystemArea, view, resource.Content, resource.LocalFile);
             }
         }
         return ReadMetadata(meta =>
@@ -383,6 +384,11 @@ internal sealed partial class StorageFileSystem
             yield return VirtualRange(content, offset, length, token);
             yield break;
         }
+        if (read.LocalFile is { } local)
+        {
+            foreach (var bytes in local.Read(offset, length, token)) yield return bytes;
+            yield break;
+        }
         foreach (var (extent, start, count) in Range(read, offset, length, token))
             yield return Slice(blocks.Read(new(read.Area, extent.Hash), token), extent.Length, start, count);
     }
@@ -393,6 +399,11 @@ internal sealed partial class StorageFileSystem
         if (read.Content is { } content)
         {
             yield return VirtualRange(content, offset, length, token);
+            yield break;
+        }
+        if (read.LocalFile is { } local)
+        {
+            foreach (var bytes in local.Read(offset, length, token)) yield return bytes;
             yield break;
         }
         string[]? peers = null;
