@@ -75,6 +75,7 @@ static class CommandLine
                     "--recursive" => "Рекурсивно удалить записи каталога.",
                     "--deleted" => "Включить историю удалённого файла.",
                     "--tap" => "Показать MAC, адреса и RTT сети TAP.",
+                    "--json" => "Показать полный вывод в JSON.",
                     "--interactive" when path == "node list" => "Обновлять таблицу на месте до Ctrl+C.",
                     _ => "Интерактивный режим."
                 }
@@ -216,7 +217,7 @@ static class CommandLine
             [("node_id", "ID узла PNT.")], [areaOption]);
         Group("storage sync", "Обмен журналом Storage с допущенными узлами.");
         var syncNodeOption = ("--node", "Ограничить операцию указанным узлом.", false);
-        Leaf("storage sync status", "Показать допущенных участников и известные границы журнала.", options: [syncNodeOption]);
+        Leaf("storage sync status", "Показать допущенных участников и известные границы журнала.", options: [syncNodeOption], flags: ["--json"]);
         Leaf("storage sync start", "Запросить недостающие операции журнала.", options: [syncNodeOption]);
         Leaf("storage sync snapshot", "Сохранить подписанный снимок журнала области.", [("file", "Путь к файлу снимка.")], [areaOption]);
         Leaf("storage sync restore", "Проверить снимок журнала и применить недостающие операции.", [("file", "Файл снимка.")]);

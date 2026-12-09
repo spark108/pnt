@@ -514,6 +514,8 @@ internal sealed partial class StorageControl : IDisposable
             Console.WriteLine(JsonSerializer.Serialize(payload, readableJson));
             if (args is ["mount", "enable", _] && payload.Deserialize<StorageMountStatus>(App.Json)?.Mounted != true) return 1;
         }
+        else if (args is ["sync", "status", ..] && !args.Contains("--json", StringComparer.Ordinal))
+            StorageSyncOutput.Print(payload);
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));
         return 0;
     }

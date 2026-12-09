@@ -44,6 +44,9 @@ await Invoke("storage", "mount", "status");
 Require(executed is ["storage", "mount", "status"], "Storage mount status lost its original dispatch.");
 await Invoke("storage", "unmount", "general");
 Require(executed is ["storage", "unmount", "general"], "Storage unmount did not dispatch.");
+await Invoke("storage", "sync", "status", "--node", "0123456789abcdef", "--json");
+Require(executed is ["storage", "sync", "status", "--node", "0123456789abcdef", "--json"],
+    "Storage sync status lost its raw output switch or node filter.");
 Require((await Invoke("install", "--package", "kits/PNT Debian.tar.gz", "-r", "root@192.0.2.20")).Code == 17 &&
     executed is ["install", "-r", "root@192.0.2.20", "--package", "kits/PNT Debian.tar.gz"], "Remote installation lost the local bundle path.");
 Require((await Invoke("install", "--package", "kit.tar.gz")).Code != 0 && executed is null, "Remote bundle accepted without an SSH server.");
