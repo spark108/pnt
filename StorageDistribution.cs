@@ -46,20 +46,30 @@ internal sealed partial class StorageMetadata
 
 internal sealed partial class StorageFileSystem
 {
-    internal const string DistributionRoot = "/pnt/distribution/";
+    internal const string DistributionRoot = "/var/dist/";
 
     internal StorageDistributionEntry? Distribution(string? name, string? hash) => ReadMetadata(meta => meta.Distribution(name, hash));
     internal CachedComponent[] DistributionCatalog() => ReadMetadata(meta => meta.DistributionCatalog());
 
-    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token)
+    internal static string DistributionPath(CachedComponent component)
     {
         const string release = "pnt-release-";
         var name = component.Name;
+        if (WebBundle.IsName(name)) return $"{WebBundle.StorageRoot}{name[8..]}/{component.Sha256}/{WebBundle.Archive}";
         var revisionEnd = release.Length + 40;
         var location = name.StartsWith(release, StringComparison.Ordinal) && name.Length > revisionEnd + 1 &&
             name[revisionEnd] == '-' && name.AsSpan(release.Length, 40).ToString().All(Uri.IsHexDigit)
             ? $"releases/{name[release.Length..revisionEnd]}/{name[(revisionEnd + 1)..]}"
             : $"dependencies/{name}";
+        return DistributionRoot + location + "/" + component.Sha256;
+    }
+
+    static bool ValidBootstrapPath(string[] parts, CachedComponent component) =>
+        string.Equals("/" + string.Join('/', parts), DistributionPath(component), StringComparison.Ordinal);
+
+    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token)
+    {
+        var name = component.Name;
         if (Distribution(name, component.Sha256) is { } existing && Open("system", existing.Path).Version.Size == component.Size)
         {
             // The loopback upload must be consumed fully before its final reply.
@@ -74,9 +84,7 @@ internal sealed partial class StorageFileSystem
             if (await input.ReadAsync(buffer.AsMemory(0, 1), token) != 0) throw new IOException("Дистрибутив превышает подписанный размер.");
             return;
         }
-        var path = WebBundle.IsName(name) ? $"{WebBundle.StorageRoot}{name[8..]}/{component.Sha256}/{WebBundle.Archive}" :
-            DistributionRoot + location + "/" + component.Sha256;
-        await StoreBootstrapComponent(path, component, input, token);
+        await StoreBootstrapComponent(DistributionPath(component), component, input, token);
     }
 
     internal async Task CopyDistribution(StorageDistributionEntry entry, Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,

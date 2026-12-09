@@ -268,32 +268,40 @@ sealed partial class ComponentCache
             try { component = JsonSerializer.Deserialize<CachedComponent>(await File.ReadAllBytesAsync(path, token), App.Json); }
             catch (JsonException) { continue; }
             if (!Valid(component) || !string.Equals(path, Manifest(component!.Name), StringComparison.Ordinal)) continue;
-            var destination = StoragePathFor(component);
-            if (storedComponents.TryGetValue(component.Sha256, out var saved) && saved.Path == destination) continue;
-            var exists = core.UseFiles(files =>
+            var destination = StorageFileSystem.DistributionPath(component);
+            var legacy = LegacyBootstrapPath(component);
+            if (storedComponents.TryGetValue(component.Sha256, out var saved) && (saved.Path == destination || saved.Path == legacy)) continue;
+            var mirrored = core.UseFiles(files =>
             {
-                try { return files.Open("system", destination).Version.Size == component.Size; }
-                catch (FileNotFoundException) { return false; }
+                foreach (var candidate in new[] { destination, legacy })
+                {
+                    try { if (files.Open("system", candidate).Version.Size == component.Size) return candidate; }
+                    catch (FileNotFoundException) { }
+                }
+                return null;
             }, token);
-            if (!exists)
+            if (mirrored is null)
             {
                 if (Size(component.Sha256) != component.Size) continue;
                 await using var source = Open(Blob(component.Sha256));
                 await core.UseFilesAsync(files => files.StoreBootstrapComponent(destination, component, source, token), token);
+                mirrored = destination;
                 count++;
             }
-            storedComponents[component.Sha256] = (destination, component.Size);
+            storedComponents[component.Sha256] = (mirrored, component.Size);
             if (count >= 2) break;
         }
         return count;
     }
 
-    static string StoragePathFor(CachedComponent component)
+    // Older offline bootstraps did not record these mirrors in the distribution catalog.
+    static string LegacyBootstrapPath(CachedComponent component)
     {
         const string prefix = "pnt-release-";
-        if (component.Name.StartsWith(prefix, StringComparison.Ordinal) && component.Name.Length > prefix.Length + 41 &&
-            component.Name[prefix.Length + 40] == '-' && component.Name.Substring(prefix.Length, 40).All(Uri.IsHexDigit))
-            return $"/pnt/releases/{component.Name.Substring(prefix.Length, 40)}/{component.Name[(prefix.Length + 41)..]}";
+        var revisionEnd = prefix.Length + 40;
+        if (component.Name.StartsWith(prefix, StringComparison.Ordinal) && component.Name.Length > revisionEnd + 1 &&
+            component.Name[revisionEnd] == '-' && component.Name.AsSpan(prefix.Length, 40).ToString().All(Uri.IsHexDigit))
+            return $"/pnt/releases/{component.Name[prefix.Length..revisionEnd]}/{component.Name[(revisionEnd + 1)..]}";
         return $"/pnt/dependencies/{component.Name}/{component.Sha256}";
     }
 

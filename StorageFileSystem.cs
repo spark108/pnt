@@ -225,7 +225,7 @@ internal sealed partial class StorageFileSystem
             if (SystemMountTarget(parts) is { } target) return List(target.Area, target.Path, includeLocal: false);
             if (ResolveSystemView(parts, includeLocal) is { } folder) return SystemViewChildren(folder, includeLocal);
         }
-        return ReadMetadata(meta => DirectoryChildren(meta, meta.Resolve(meta.Area(area).Id, parts), includeLocal));
+        return ReadMetadata(meta => DirectoryChildren(meta, ResolveStored(meta, meta.Area(area), parts), includeLocal));
     }
 
     internal StorageFileInfo Stat(string area, string path, bool includeLocal = true)
@@ -238,7 +238,7 @@ internal sealed partial class StorageFileSystem
                     Stat(target.Area, target.Path, includeLocal: false);
             if (ResolveSystemView(parts, includeLocal) is { } resource) return resource.Info;
         }
-        return ReadMetadata(meta => Info(meta, meta.Resolve(meta.Area(area).Id, parts)));
+        return ReadMetadata(meta => Info(meta, ResolveStored(meta, meta.Area(area), parts)));
     }
 
     internal StorageFileInfo[] List(Guid id)
@@ -311,7 +311,7 @@ internal sealed partial class StorageFileSystem
         var parts = StoragePath.Parse(path);
         if (IsSystem(area) && SystemMountTarget(parts) is { } target)
             return Versions(target.Area, target.Path, deleted);
-        return ReadMetadata(meta => meta.Versions(FileEntry(meta.Resolve(meta.Area(area).Id, parts, deleted)).Id));
+        return ReadMetadata(meta => meta.Versions(FileEntry(ResolveStored(meta, meta.Area(area), parts, deleted)).Id));
     }
 
     static StorageVersion Select(StorageMetadata meta, Guid file, Guid? version)
@@ -347,7 +347,7 @@ internal sealed partial class StorageFileSystem
         return ReadMetadata(meta =>
         {
             var area = meta.Area(name);
-            var entry = FileEntry(meta.Resolve(area.Id, parts));
+            var entry = FileEntry(ResolveStored(meta, area, parts));
             var value = Select(meta, entry.Id, version);
             meta.Verify(area.Id, value);
             return new StorageRead(area.Id, value);
@@ -445,7 +445,7 @@ internal sealed partial class StorageFileSystem
     internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
     {
         var parts = StoragePath.Parse(path);
-        if (parts.Length < 2 || (parts[0] != "pnt" && !(parts[0] == "web" && WebBundle.IsName(component.Name))) ||
+        if (!ValidBootstrapPath(parts, component) ||
             !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
             component.Size is <= 0 or > ComponentCache.MaxSize)
             throw new ArgumentException("Недопустимый системный компонент PNT Storage.");

@@ -78,6 +78,27 @@ internal sealed partial class StorageFileSystem
         return Info(meta, entry);
     }
 
+    static StorageEntry ResolveStored(StorageMetadata meta, StorageArea area, string[] parts, bool includeDeleted = false)
+    {
+        string[]? moved = area.Id != StorageMetadata.SystemArea ? null : parts switch
+        {
+            [var pnt, var distribution, .. var suffix] when Named(pnt, "pnt") && Named(distribution, "distribution") => ["var", "dist", .. suffix],
+            [var web, .. var suffix] when Named(web, "web") => ["var", "www", .. suffix],
+            _ => null
+        };
+        if (moved is null) return meta.Resolve(area.Id, parts, includeDeleted);
+
+        StorageEntry original;
+        try { original = meta.Resolve(area.Id, parts, includeDeleted); }
+        catch (FileNotFoundException) { return meta.Resolve(area.Id, moved, includeDeleted) with { Name = parts[^1] }; }
+        if (!original.Directory || meta.Children(original.Id).Length != 0) return original;
+
+        // The migration leaves the former directories in place. Empty directories can show the new
+        // location while an old, colliding file stays independently addressable.
+        try { return meta.Resolve(area.Id, moved, includeDeleted) with { Name = parts[^1] }; }
+        catch (FileNotFoundException) { return original; }
+    }
+
     StorageFileInfo[] DirectoryChildren(StorageMetadata meta, StorageEntry directory, bool includeLocal)
     {
         var children = meta.Children(Folder(directory).Id);

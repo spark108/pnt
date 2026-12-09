@@ -54,6 +54,7 @@ static class WebChecks
         Environment.SetEnvironmentVariable("PNT_DATA_DIR",folder);Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL","0");
         using var cert=Certificate.Load(Path.Combine(folder,"node.pfx"));
         using var db=new Store(Path.Combine(folder,"pnt.db"));var self=Certificate.Id(cert);db.Set("self",self);db.Set("cluster","test");
+        CheckLegacySystemCatalog(folder, self);
         using(var tiles=new TileHandler())
         using(var tileHttp=new HttpClient(tiles))
         using(var imagery=new NasaImagery(tileHttp))
@@ -162,8 +163,15 @@ static class WebChecks
                 await components.Publish(WebBundle.Name(revision),package,default);
                 File.Delete(package);
             }
-            Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null)?.Path.StartsWith("/web/",StringComparison.Ordinal),default)==true,
+            Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null)?.Path.StartsWith(WebBundle.StorageRoot,StringComparison.Ordinal),default)==true,
                 "Web bundle was not stored in the system web folder.");
+            Assert(storage.UseFiles(files =>
+            {
+                var bundle = files.Distribution(WebBundle.Name(revision), null)!;
+                var legacy = "/web/" + bundle.Path[WebBundle.StorageRoot.Length..];
+                return files.Open("system", legacy).Version.Id == files.Open("system", bundle.Path).Version.Id &&
+                    files.Versions("system", legacy, false).Any(version => version.Head);
+            }, default), "The legacy web path no longer resolves to the current bundle and history.");
             panel.Assets=new(components,revision);
             Assert((await client.GetAsync("/")).IsSuccessStatusCode,"Web panel was not served from Storage.");
             Assert(state.GetProperty("traffic")[0].GetProperty("sentBytesPerSecond").GetDouble()==250000,"Web state omitted link throughput");
@@ -327,6 +335,45 @@ static class WebChecks
             Console.WriteLine("PASS: geolocation, web auth/CSRF, local Cesium assets, SSE live ping and proxy rule management.");
         }
         finally{await panel.Stop();}
+    }
+
+    static void CheckLegacySystemCatalog(string folder, string self)
+    {
+        using var blocks = new StorageBlockStore(Path.Combine(folder, "legacy-catalog"), Path.Combine(folder, "mount"), self);
+        blocks.Metadata(index =>
+        {
+            using var tx = index.Begin();
+            var meta = new StorageMetadata(index, tx);
+            meta.Initialize();
+            var area = StorageMetadata.SystemArea;
+            var oldWeb = meta.Insert(area, area, "web", true);
+            var oldRevision = meta.Insert(area, oldWeb.Id, new string('c', 40), true);
+            var hash = new string('1', 64);
+            var oldBundle = meta.Insert(area, oldRevision.Id, hash, true);
+            var archive = meta.Insert(area, oldBundle.Id, WebBundle.Archive, false);
+            var manifest = new CachedComponent(WebBundle.Name(oldRevision.Name), hash, 17, self, [], []);
+            meta.RecordDistribution($"/web/{oldRevision.Name}/{hash}/{WebBundle.Archive}", manifest);
+
+            var oldPnt = meta.Insert(area, area, "pnt", true);
+            var oldDistribution = meta.Insert(area, oldPnt.Id, "distribution", true);
+            var oldDependencies = meta.Insert(area, oldDistribution.Id, "dependencies", true);
+            var dependency = meta.Insert(area, oldDependencies.Id, "example", true);
+            var component = meta.Insert(area, dependency.Id, hash, false);
+            meta.RecordDistribution($"/pnt/distribution/dependencies/example/{hash}", manifest with { Name = "example" });
+
+            for (var i = 0; i < 2; i++)
+            {
+                meta.InitializeSystemDirectories();
+                var webPath = $"{WebBundle.StorageRoot}{oldRevision.Name}/{hash}/{WebBundle.Archive}";
+                var distPath = $"{StorageFileSystem.DistributionRoot}dependencies/example/{hash}";
+                Assert(meta.Distribution(manifest.Name, hash)?.Path == webPath &&
+                    meta.Resolve(area, StoragePath.Parse(webPath)).Id == archive.Id, "Migration broke the old web bundle catalog.");
+                Assert(meta.Distribution("example", hash)?.Path == distPath &&
+                    meta.Resolve(area, StoragePath.Parse(distPath)).Id == component.Id, "Migration broke the old distribution catalog.");
+            }
+            tx.Commit();
+            return true;
+        });
     }
 
     static async Task CheckSystemWriter(StorageControl core, string self)

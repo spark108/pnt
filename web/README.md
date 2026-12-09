@@ -3,7 +3,7 @@
 The `/proxy` page is built from `proxy/ProxyPanel.jsx`. After changing the React source, run
 `npm ci` and `npm run build` in `web/proxy`, then include the updated `proxy.js`.
 The release kit carries the built assets as an optional web archive. The installer publishes
-it to `system/web/<commit>/<sha256>/web.zip` in PNT Storage. Running the panel does not require
+it to `system/var/www/<commit>/<sha256>/web.zip` in PNT Storage. Running the panel does not require
 Node.js. To publish a directory of assets for the current version, run
 `pnt cache web-publish-directory installed web` on a node with PNT Storage.
 For a browser check, run the WebChecks server described below and use

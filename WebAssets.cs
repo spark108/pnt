@@ -6,7 +6,7 @@ namespace Pnt;
 internal static class WebBundle
 {
     internal const string Archive = "web.zip";
-    internal const string StorageRoot = "/web/";
+    internal const string StorageRoot = "/var/www/";
     internal const int Maximum = 24 * 1024 * 1024;
     static readonly string[] Names = ["index.html", "proxy/index.html", "proxy/proxy.css", "proxy/proxy.js", "geography.json", "cesium.zip"];
 

@@ -13,8 +13,13 @@ internal sealed partial class StorageMetadata
         SystemDirectory(etc.Id, "pnt", "/etc/pnt");
         var variable = SystemDirectory(SystemArea, "var", "/var");
         SystemDirectory(variable.Id, "logs", "/var/logs");
-        SystemDirectory(variable.Id, "dist", "/var/dist");
-        SystemDirectory(variable.Id, "www", "/var/www");
+        var distribution = SystemDirectory(variable.Id, "dist", "/var/dist");
+        var web = SystemDirectory(variable.Id, "www", "/var/www");
+
+        if (Child(SystemArea, "pnt") is { Directory: true } pnt && Child(pnt.Id, "distribution") is { Directory: true } legacy)
+            MoveSystemContents(legacy, distribution, "/pnt/distribution/", StorageFileSystem.DistributionRoot);
+        if (Child(SystemArea, "web") is { Directory: true } oldWeb)
+            MoveSystemContents(oldWeb, web, "/web/", WebBundle.StorageRoot);
     }
 
     StorageEntry SystemDirectory(Guid parent, string name, string path)
@@ -30,6 +35,26 @@ internal sealed partial class StorageMetadata
         return new StorageEntry(id, SystemArea, parent, name, true, false);
     }
 
+    void MoveSystemContents(StorageEntry source, StorageEntry destination, string sourcePath, string destinationPath)
+    {
+        foreach (var child in Children(source.Id))
+        {
+            var oldPath = sourcePath + child.Name;
+            var newPath = destinationPath + child.Name;
+            var existing = Child(destination.Id, child.Name);
+            if (existing is null)
+            {
+                // Preserve entry IDs, history and block references while changing the directory and catalog paths.
+                Move(child, destination.Id, child.Name);
+                Execute("""
+                    UPDATE vfs_distribution SET path=$new || substr(path,length($old)+1)
+                      WHERE path=$old OR substr(path,1,length($old)+1)=$old || '/'
+                    """, ("$old", oldPath), ("$new", newPath));
+            }
+            else if (child.Directory && existing.Directory)
+                MoveSystemContents(child, existing, oldPath + '/', newPath + '/');
+        }
+    }
 }
 
 internal sealed partial class StorageFileSystem
