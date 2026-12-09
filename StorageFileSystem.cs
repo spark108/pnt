@@ -218,38 +218,40 @@ internal sealed partial class StorageFileSystem
 
     internal StorageFileInfo[] List(string area, string path, bool includeLocal = true)
     {
-        if (IsSystem(area) && StorageSystemView.Contains(path))
+        var parts = StoragePath.Parse(path);
+        if (IsSystem(area))
         {
-            var resource = systemView.Resolve(path, includeLocal);
-            return VirtualChildren(resource.Info.Entry, includeLocal);
+            if (SystemMountTarget(parts) is { } target) return List(target.Area, target.Path, includeLocal: false);
+            if (ResolveSystemView(parts, includeLocal) is { } folder) return SystemViewChildren(folder, includeLocal);
         }
-        var actual = ReadMetadata(meta => meta.Children(Folder(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))).Id)
-            .Select(entry => Info(meta, entry)).ToArray());
-        return IsSystem(area) && StoragePath.Parse(path).Length == 0
-            ? [.. actual, systemView.Resolve(StorageSystemView.Root, includeLocal).Info] : actual;
+        return ReadMetadata(meta => DirectoryChildren(meta, meta.Resolve(meta.Area(area).Id, parts), includeLocal));
     }
 
-    internal StorageFileInfo Stat(string area, string path, bool includeLocal = true) => IsSystem(area) && StorageSystemView.Contains(path)
-        ? systemView.Resolve(path, includeLocal).Info : ReadMetadata(meta => Info(meta, meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path))));
+    internal StorageFileInfo Stat(string area, string path, bool includeLocal = true)
+    {
+        var parts = StoragePath.Parse(path);
+        if (IsSystem(area))
+        {
+            if (SystemMountTarget(parts) is { } target)
+                return target.Path == "/" ? ReadMetadata(meta => MountRootInfo(meta, meta.Area(target.Area))) :
+                    Stat(target.Area, target.Path, includeLocal: false);
+            if (ResolveSystemView(parts, includeLocal) is { } resource) return resource.Info;
+        }
+        return ReadMetadata(meta => Info(meta, meta.Resolve(meta.Area(area).Id, parts)));
+    }
 
     internal StorageFileInfo[] List(Guid id)
     {
-        if (id == StorageMetadata.SystemArea) return List("system", "/");
-        try { return ReadMetadata(meta => meta.Children(Folder(meta.Entry(id)).Id).Select(entry => Info(meta, entry)).ToArray()); }
+        try { return ReadMetadata(meta => DirectoryChildren(meta, meta.Entry(id), includeLocal: true)); }
         catch (FileNotFoundException)
         {
-            var item = systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id);
-            if (item is null) throw;
-            return VirtualChildren(item.Info.Entry, includeLocal: true);
+            var directory = systemVirtualDirectories.SingleOrDefault(path => StorageSystemView.Id(path) == id);
+            var folder = directory is null
+                ? systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id)
+                : SystemDirectory(directory);
+            if (folder is null) throw;
+            return SystemViewChildren(folder, includeLocal: true);
         }
-    }
-
-    static bool IsSystem(string area) => area.Equals("system", StringComparison.OrdinalIgnoreCase);
-
-    StorageFileInfo[] VirtualChildren(StorageEntry entry, bool includeLocal)
-    {
-        Folder(entry);
-        return systemView.Resources(includeLocal).Where(resource => resource.Info.Entry.Parent == entry.Id).Select(resource => resource.Info).ToArray();
     }
 
     internal StorageEntry Mkdir(string name, string path) => Change(meta =>
@@ -303,8 +305,13 @@ internal sealed partial class StorageFileSystem
         foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);
     }
 
-    internal StorageVersion[] Versions(string area, string path, bool deleted) => ReadMetadata(meta =>
-        meta.Versions(FileEntry(meta.Resolve(meta.Area(area).Id, StoragePath.Parse(path), deleted)).Id));
+    internal StorageVersion[] Versions(string area, string path, bool deleted)
+    {
+        var parts = StoragePath.Parse(path);
+        if (IsSystem(area) && SystemMountTarget(parts) is { } target)
+            return Versions(target.Area, target.Path, deleted);
+        return ReadMetadata(meta => meta.Versions(FileEntry(meta.Resolve(meta.Area(area).Id, parts, deleted)).Id));
+    }
 
     static StorageVersion Select(StorageMetadata meta, Guid file, Guid? version)
     {
@@ -325,17 +332,21 @@ internal sealed partial class StorageFileSystem
 
     internal StorageRead Open(string name, string path, Guid? version = null, bool includeLocal = true)
     {
-        if (IsSystem(name) && StorageSystemView.Contains(path))
+        var parts = StoragePath.Parse(path);
+        if (IsSystem(name))
         {
-            var resource = systemView.Resolve(path, includeLocal);
-            var view = resource.Info.Heads.SingleOrDefault();
-            if (view is null || (version is not null && view.Id != version)) throw new FileNotFoundException("Версия ресурса PNT не найдена.");
-            return new(StorageMetadata.SystemArea, view, resource.Content);
+            if (SystemMountTarget(parts) is { } target) return Open(target.Area, target.Path, version, includeLocal: false);
+            if (ResolveSystemView(parts, includeLocal) is { } resource)
+            {
+                var view = resource.Info.Heads.SingleOrDefault();
+                if (view is null || (version is not null && view.Id != version)) throw new FileNotFoundException("Версия ресурса PNT не найдена.");
+                return new(StorageMetadata.SystemArea, view, resource.Content);
+            }
         }
         return ReadMetadata(meta =>
         {
             var area = meta.Area(name);
-            var entry = FileEntry(meta.Resolve(area.Id, StoragePath.Parse(path)));
+            var entry = FileEntry(meta.Resolve(area.Id, parts));
             var value = Select(meta, entry.Id, version);
             meta.Verify(area.Id, value);
             return new StorageRead(area.Id, value);

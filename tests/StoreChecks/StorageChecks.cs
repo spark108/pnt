@@ -275,6 +275,7 @@ static class StorageChecks
                     "The default volume is not writable.");
                 id = volume.Id;
                 await CheckMountedWrites(service, new StorageNetwork(db, identity), timeout.Token);
+                await CheckSystemNamespace(service, node, timeout.Token);
                 read = await service.UseFilesAsync(async files =>
                 {
                     await files.Write("general", "/boot.bin", new MemoryStream([17, 9, 34]), null, timeout.Token);
@@ -584,6 +585,44 @@ static class StorageChecks
             try { action(); }
             catch (StorageWriteConflictException) { return; }
             throw new Exception("A stale writable handle replaced a concurrently published version.");
+        }
+    }
+
+    static async Task CheckSystemNamespace(StorageControl core, string node, CancellationToken token)
+    {
+        const string config = "/etc/pnt/configuration/settings.json";
+        var logPath = $"/var/logs/{node}/fixture/health.json";
+        using var settings = new MemoryStream("{}"u8.ToArray());
+        using var health = new MemoryStream("{\"ready\":true}"u8.ToArray());
+        await core.PublishSystem(StorageSystemWriter.Configuration, config, settings, token);
+        await core.PublishSystem(StorageSystemWriter.Logs, logPath, health, token);
+        await Denied(() => core.PublishSystem(StorageSystemWriter.Configuration, "/etc/pnt/local/identity.pfx", Stream.Null, token));
+        await Denied(() => core.PublishSystem(StorageSystemWriter.Logs, "/var/logs/another/fixture/health.json", Stream.Null, token));
+        await Denied(() => core.UseFilesAsync(files => files.Write("system", config, Stream.Null, null, token), token));
+
+        core.UseFiles(files =>
+        {
+            foreach (var path in new[] { "/etc/pnt", "/var/logs", "/var/dist", "/var/www", "/mnt" })
+                Require(files.Stat("system", path).Entry.Directory, $"The fixed system directory {path} is missing.");
+            Require(files.Open("system", config).Version.Size == 2 && files.Open("system", logPath).Version.Size > 2,
+                "Scoped subsystem publication was not visible in system.");
+            var mount = files.Stat("system", "/mnt");
+            Require(files.List(mount.Entry.Id).Any(item => item.Entry.Name == "system" && !item.Entry.Directory),
+                "A WinFsp-style traversal would expand the system mount descriptor.");
+            Require(files.Read(files.Open("system", "/mnt/system"), 0, null, token).Single().Span.SequenceEqual("{\"area\":\"system\",\"path\":\"/\"}"u8),
+                "The self-mount descriptor does not identify the canonical system root.");
+            Reject(() => files.List("system", "/mnt/system/mnt"));
+            Require(files.Open("system", "/mnt/general/renamed").Version.Id == files.Open("general", "/renamed").Version.Id,
+                "The area mount did not serve the target version.");
+            return true;
+        }, token);
+        Console.WriteLine("PASS: system namespace, scoped publication, finite mount views.");
+
+        static async Task Denied(Func<Task<StorageVersion>> write)
+        {
+            try { await write(); }
+            catch (UnauthorizedAccessException) { return; }
+            throw new Exception("An unauthorized system write succeeded.");
         }
     }
 

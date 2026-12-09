@@ -4,15 +4,13 @@ using System.Text.Json;
 
 namespace Pnt;
 
-internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<TapStatus[]> tap, Func<int> reserve, Func<byte[]?>? ownerNode)
+internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<TapStatus[]> tap, Func<int> reserve,
+    Func<byte[]?>? ownerNode)
 {
     internal const string Root = "/.pnt";
     readonly long created = App.Now;
 
     internal sealed record Resource(string Path, StorageFileInfo Info, byte[]? Content);
-
-    internal static bool Contains(string path) => StoragePath.Parse(path).FirstOrDefault() is { } name &&
-        StoragePath.Key(name) == StoragePath.Key(Root[1..]);
 
     internal Resource[] Resources(bool includeLocal)
     {
@@ -52,9 +50,9 @@ internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<
             ?? throw new FileNotFoundException("Виртуальный ресурс PNT не найден.");
     }
 
-    Resource Directory(string path, Guid parent) => new(path, new(Entry(path, parent, true), [], created), null);
+    internal Resource Directory(string path, Guid parent) => new(path, new(Entry(path, parent, true), [], created), null);
 
-    Resource Json<T>(string path, T data, long? modified = null) => File(path, JsonSerializer.SerializeToUtf8Bytes(data, App.Json), modified ?? created);
+    internal Resource Json<T>(string path, T data, long? modified = null) => File(path, JsonSerializer.SerializeToUtf8Bytes(data, App.Json), modified ?? created);
 
     Resource File(string path, byte[] bytes, long modified)
     {
@@ -68,5 +66,5 @@ internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<
     static StorageEntry Entry(string path, Guid parent, bool directory) =>
         new(Id(path), StorageMetadata.SystemArea, parent, path[(path.LastIndexOf('/') + 1)..], directory, false);
 
-    static Guid Id(string path) => new(SHA256.HashData(Encoding.UTF8.GetBytes("PNT System View:" + path)).AsSpan(0, 16));
+    internal static Guid Id(string path) => new(SHA256.HashData(Encoding.UTF8.GetBytes("PNT System View:" + path)).AsSpan(0, 16));
 }
