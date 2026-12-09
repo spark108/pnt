@@ -136,6 +136,13 @@ static int pnt_mkdir(const char *path, mode_t mode)
 static int pnt_unlink(const char *path) { return callbacks()->change(PNT_UNLINK, path, NULL, 0, 0); }
 static int pnt_rmdir(const char *path) { return callbacks()->change(PNT_RMDIR, path, NULL, 0, 0); }
 
+static int pnt_reject_link(const char *source, const char *target)
+{
+    (void)source;
+    (void)target;
+    return -EOPNOTSUPP;
+}
+
 static int pnt_rename(const char *path, const char *target, unsigned flags)
 {
     if (flags > 1) return -EINVAL;
@@ -169,6 +176,8 @@ static const struct fuse_operations operations = {
     .mkdir = pnt_mkdir,
     .unlink = pnt_unlink,
     .rmdir = pnt_rmdir,
+    .link = pnt_reject_link,
+    .symlink = pnt_reject_link,
     .rename = pnt_rename,
     .statfs = pnt_statfs,
     .readdir = pnt_readdir,

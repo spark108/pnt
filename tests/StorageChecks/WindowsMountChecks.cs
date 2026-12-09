@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.Versioning;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -50,6 +51,7 @@ static class WindowsMountChecks
             File.Delete(first);
             if (new DriveInfo(general.Path + "\\").TotalSize <= 0) throw new Exception("WinFsp did not report the Storage pool size.");
             CheckBasicInformation(folder);
+            CheckLinks(general.Path + "\\", sandbox.FullName, folder, second);
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
@@ -72,6 +74,72 @@ static class WindowsMountChecks
         }
         finally { sandbox.Delete(recursive: true); }
     }
+
+    static void CheckLinks(string volume, string nativeFolder, string folder, string file)
+    {
+        const uint supportsReparsePoints = 0x80, supportsHardLinks = 0x00400000;
+        if (!GetVolumeInformation(volume, IntPtr.Zero, 0, out _, out _, out var features, IntPtr.Zero, 0))
+            throw NativeError("WinFsp GetVolumeInformation");
+        if ((features & (supportsReparsePoints | supportsHardLinks)) != 0)
+            throw new Exception("WinFsp advertises link creation in PNT Storage.");
+
+        const uint allowUnprivilegedCreate = 2, directoryLink = 1;
+        var hard = Path.Combine(folder, "hard-link.txt");
+        var symbolic = Path.Combine(folder, "symbolic-link.txt");
+        var junction = Path.Combine(folder, "symbolic-directory");
+        if (CreateHardLink(hard, file, IntPtr.Zero) || CreateSymbolicLink(symbolic, file, allowUnprivilegedCreate) ||
+            CreateSymbolicLink(junction, folder, allowUnprivilegedCreate | directoryLink) ||
+            Directory.EnumerateFileSystemEntries(folder).Any(path => path == hard || path == symbolic || path == junction))
+            throw new Exception("A rejected link operation left an entry on the WinFsp volume.");
+
+        var outsideLink = Path.Combine(nativeFolder, "outside-link.txt");
+        if (CreateSymbolicLink(outsideLink, file, allowUnprivilegedCreate))
+        {
+            try { CheckContents(outsideLink); }
+            finally { File.Delete(outsideLink); }
+            Console.WriteLine("PASS: WinFsp rejects in-volume links and allows reads through an external Windows symbolic link.");
+            return;
+        }
+        if (Marshal.GetLastPInvokeError() != 1314) throw NativeError("External CreateSymbolicLink");
+
+        var outsideJunction = Path.Combine(nativeFolder, "outside-junction");
+        Directory.CreateDirectory(outsideJunction);
+        try
+        {
+            SetJunction(outsideJunction, folder);
+            CheckContents(Path.Combine(outsideJunction, Path.GetFileName(file)));
+        }
+        finally { Directory.Delete(outsideJunction); }
+        Console.WriteLine("PASS: WinFsp rejects in-volume links and allows reads through an external NTFS junction.");
+
+        void CheckContents(string path)
+        {
+            if (File.ReadAllText(path) != "write append" || File.ReadAllText(file) != "write append")
+                throw new Exception("The external link did not resolve to the original content on WinFsp.");
+        }
+    }
+
+    static void SetJunction(string path, string target)
+    {
+        using var handle = CreateFile(path, 0x40000000, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        if (handle.IsInvalid) throw NativeError("Open external junction");
+
+        // Windows mount-point reparse data stores the substitute name and display name separately.
+        var substitute = Encoding.Unicode.GetBytes("\\??\\" + target);
+        var display = Encoding.Unicode.GetBytes(target);
+        var data = new byte[20 + substitute.Length + display.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(data, 0xA0000003);
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(4), checked((ushort)(data.Length - 8)));
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(10), checked((ushort)substitute.Length));
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(12), checked((ushort)(substitute.Length + 2)));
+        BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(14), checked((ushort)display.Length));
+        substitute.CopyTo(data, 16);
+        display.CopyTo(data, 18 + substitute.Length);
+        if (!DeviceIoControl(handle, 0x000900A4, data, data.Length, [], 0, out _, IntPtr.Zero))
+            throw NativeError("Set external NTFS junction");
+    }
+
+    static IOException NativeError(string operation) => new($"{operation} failed with {Marshal.GetLastPInvokeError()}.");
 
     static void CheckBasicInformation(string folder)
     {
@@ -147,4 +215,20 @@ static class WindowsMountChecks
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool SetFileTime(SafeFileHandle file, IntPtr creationTime, IntPtr lastAccessTime, ref long lastWriteTime);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetVolumeInformation(string root, IntPtr label, uint labelSize, out uint serial, out uint maxComponentLength,
+        out uint flags, IntPtr filesystemName, uint filesystemNameSize);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool CreateSymbolicLink(string link, string target, uint flags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool CreateHardLink(string link, string existing, IntPtr reserved);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
 }

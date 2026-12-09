@@ -27,6 +27,7 @@ internal sealed class StorageWinFspMount : IDisposable
             CasePreservedNames = true,
             UnicodeOnDisk = true,
             PersistentAcls = true,
+            ReparsePoints = false,
             DeviceControl = true
         };
         try
