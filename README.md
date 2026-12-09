@@ -110,7 +110,9 @@ pnt ping example.com
 
 Routes are confirmed before tasks are sent. Output streams back in real time. An uncertain result after sending a command is not retried automatically. Linux uses `/bin/sh -c`; Windows uses `cmd.exe /d /s /c`, as the service account.
 
-Update both the CLI and target nodes for interactive terminal support. Interactive sessions use Linux PTY / [Windows ConPTY](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session). The remote shell handles editing and history. Interactive mode requires an attached terminal and one explicit node. After exit or disconnect, the client restores terminal modes and starts the local prompt on a fresh line. Linux sessions default to in-memory history without a history file.
+Update both the CLI and target nodes for interactive terminal support. Interactive sessions use Linux PTY / [Windows ConPTY](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session). The remote shell handles editing and history. Interactive mode requires an attached terminal and one explicit node. After exit or disconnect, the client restores terminal modes and starts the local prompt on a fresh line.
+
+On Linux, a directly launched `bash` uses `~/.pnt_bash_history` in the service account's home by default. PNT sets Bash to append new history before each prompt, so completed commands are available on reconnect after a dropped connection. History is local to that node and service account. Bash startup files can override `HISTFILE`, history settings and the prompt hook. Other shells follow their own history rules.
 
 `pnt ping <IPv4/domain>` separately measures external ICMP latency from available members and reports the fastest exit and the paths used to contact them.
 

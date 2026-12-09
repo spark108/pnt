@@ -7,6 +7,7 @@ static class TerminalChecks
     {
         var state=Path.Combine(Path.GetTempPath(),"pnt-terminal-state-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(state);
         Environment.SetEnvironmentVariable("PNT_DATA_DIR",state);
+        if (OperatingSystem.IsLinux()) Environment.SetEnvironmentVariable("HISTFILE", "/dev/null");
         Assert(Key(ConsoleKey.LeftArrow)=="\u001b[D"&&Key(ConsoleKey.RightArrow)=="\u001b[C","Arrow encoding failed");
         Assert(Key(ConsoleKey.UpArrow)=="\u001b[A"&&Key(ConsoleKey.DownArrow)=="\u001b[B","History keys failed");
         Assert(Key(ConsoleKey.Home)=="\u001b[H"&&Key(ConsoleKey.End)=="\u001b[F"&&Key(ConsoleKey.Delete)=="\u001b[3~","Line editing failed");
@@ -66,6 +67,7 @@ static class TerminalChecks
         await Peer.Send(client.GetStream(),new Message("exec-input",RequestId:request.RequestId,Output:"echo PNT_RPC\rexit 0\r"));
         Assert((await reading).Contains("PNT_RPC"),"Framed PTY output missing");await serving.WaitAsync(timeout.Token);
         Console.WriteLine("PASS: terminal keys, modifiers, real PTY editing/history, ANSI output, clean session exit and framed terminal RPC.");
+        await BashHistoryChecks.Run();
     }
 
     static void CheckScreenCleanup()
