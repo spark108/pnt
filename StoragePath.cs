@@ -23,6 +23,7 @@ internal static class StoragePath
     }
 
     internal static string Key(string name) => name.ToUpperInvariant();
+    internal static bool IsHiddenName(string name) => name.StartsWith('.');
 
     internal static string[] Parse(string input)
     {

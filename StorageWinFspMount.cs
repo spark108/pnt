@@ -106,6 +106,7 @@ internal sealed class StorageWinFspMount : IDisposable
             var modified = Time(version?.Created ?? value.Created);
             var basic = value.Entry.BasicInfo;
             var attributes = (FileAttributes)(basic?.Attributes ?? 0);
+            if (StoragePath.IsHiddenName(value.Entry.Name)) attributes |= FileAttributes.Hidden;
             if (value.Entry.Directory) attributes |= FileAttributes.Directory;
             else if (ReadOnly) attributes |= FileAttributes.ReadOnly;
             return new FileInfo

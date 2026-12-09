@@ -51,6 +51,7 @@ static class WindowsMountChecks
             File.Delete(first);
             if (new DriveInfo(general.Path + "\\").TotalSize <= 0) throw new Exception("WinFsp did not report the Storage pool size.");
             CheckBasicInformation(folder);
+            CheckHiddenNames(folder);
             CheckLinks(general.Path + "\\", sandbox.FullName, folder, second);
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
@@ -140,6 +141,43 @@ static class WindowsMountChecks
     }
 
     static IOException NativeError(string operation) => new($"{operation} failed with {Marshal.GetLastPInvokeError()}.");
+
+    static void CheckHiddenNames(string folder)
+    {
+        var dotFile = Path.Combine(folder, ".hidden-file");
+        var dotDirectory = Path.Combine(folder, ".hidden-folder");
+        var visibleFile = Path.Combine(folder, "visible-file");
+        var visibleDirectory = Path.Combine(folder, "visible-folder");
+        const FileAttributes hidden = FileAttributes.Hidden;
+        const FileAttributes retained = FileAttributes.NotContentIndexed;
+        bool Hidden(string path) => (File.GetAttributes(path) & hidden) != 0;
+
+        File.WriteAllText(dotFile, "hidden content");
+        Directory.CreateDirectory(dotDirectory);
+        var visible = Directory.EnumerateFileSystemEntries(folder, "*", new EnumerationOptions { AttributesToSkip = hidden });
+        if (!Hidden(dotFile) || !Hidden(dotDirectory) || visible.Contains(dotFile) || visible.Contains(dotDirectory) ||
+            File.ReadAllText(dotFile) != "hidden content")
+            throw new Exception("WinFsp must report leading-dot files and directories as hidden and keep them accessible by name.");
+
+        File.SetAttributes(dotFile, File.GetAttributes(dotFile) | retained);
+        File.Move(dotFile, visibleFile);
+        Directory.Move(dotDirectory, visibleDirectory);
+        if (Hidden(visibleFile) || Hidden(visibleDirectory) || (File.GetAttributes(visibleFile) & retained) == 0 ||
+            !visible.Contains(visibleFile) || !visible.Contains(visibleDirectory))
+            throw new Exception("Removing the leading dot must clear derived Hidden and keep manually set attributes.");
+
+        File.Move(visibleFile, dotFile);
+        if (!Hidden(dotFile)) throw new Exception("Adding the leading dot must set Hidden.");
+        File.Move(dotFile, visibleFile);
+        File.SetAttributes(visibleFile, hidden | retained);
+        File.Move(visibleFile, dotFile);
+        File.Move(dotFile, visibleFile);
+        if (!Hidden(visibleFile)) throw new Exception("Removing the leading dot must preserve an explicitly stored Hidden attribute.");
+
+        File.Delete(visibleFile);
+        Directory.Delete(visibleDirectory);
+        Console.WriteLine("PASS: native WinFsp derives Hidden from leading dots and preserves explicitly stored attributes.");
+    }
 
     static void CheckBasicInformation(string folder)
     {

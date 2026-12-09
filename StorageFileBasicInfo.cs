@@ -40,6 +40,10 @@ internal sealed partial class StorageFileSystem
             if (entry.Deleted) throw new FileNotFoundException("Объект PNT Storage удалён.");
             var previous = entry.BasicInfo ?? new StorageBasicInfo();
             var updated = change.ApplyTo(previous);
+            const uint hidden = (uint)FileAttributes.Hidden;
+            // Windows can return the name-derived bit when it updates another attribute.
+            if (StoragePath.IsHiddenName(entry.Name) && (previous.Attributes.GetValueOrDefault() & hidden) == 0)
+                updated = updated with { Attributes = updated.Attributes & ~hidden };
             if (updated == previous) return Info(meta, entry);
             meta.SetBasicInfo(id, updated);
             return Info(meta, entry with { BasicInfo = updated });

@@ -309,7 +309,7 @@ internal sealed partial class StorageControl : IDisposable
                 parent with { Entry = parent.Entry with { Name = ".." } }, .. contents];
         }
         return flags.Contains("--almost-all", StringComparer.Ordinal) ? contents :
-            contents.Where(item => !item.Entry.Name.StartsWith('.')).ToArray();
+            contents.Where(item => !StoragePath.IsHiddenName(item.Entry.Name)).ToArray();
     }
 
     bool Authorized(string? encoded)
