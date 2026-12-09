@@ -141,6 +141,7 @@ static class WebChecks
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
         var revision=new string('a',40);
         using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
+        await CheckSystemWriter(storage, self);
         using var components=new ComponentCache(db,cert);
         components.BindStorage(storage);
         var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
@@ -326,5 +327,52 @@ static class WebChecks
             Console.WriteLine("PASS: geolocation, web auth/CSRF, local Cesium assets, SSE live ping and proxy rule management.");
         }
         finally{await panel.Stop();}
+    }
+
+    static async Task CheckSystemWriter(StorageControl core, string self)
+    {
+        const string path = "/etc/pnt/web/policy.json";
+        using var original = new MemoryStream("{}"u8.ToArray());
+        using var replacement = new MemoryStream("{\"enabled\":true}"u8.ToArray());
+        var first = await core.PublishSystem(StorageSystemWriter.Configuration, path, original, default);
+        var second = await core.PublishSystem(StorageSystemWriter.Configuration, path, replacement, default);
+        Assert(second.File == first.File && second.Parents.SequenceEqual([first.Id]) &&
+            core.UseFiles(files => files.Stat("system", path).Heads.Single().Id == second.Id, default),
+            "Kernel publication did not preserve system file history.");
+        foreach (var (section, reserved) in new[]
+        {
+            (StorageSystemWriter.Configuration, "/etc/pnt/LoCaL/config.json"),
+            (StorageSystemWriter.Configuration, "/var/www/index.html"),
+            (StorageSystemWriter.Logs, "/var/logs/local/startup.log"),
+            (StorageSystemWriter.Logs, "/var/logs/another-node/service/start.json")
+        })
+        {
+            try
+            {
+                await core.PublishSystem(section, reserved, Stream.Null, default);
+                throw new Exception("A scoped writer accepted a path owned by another subsystem.");
+            }
+            catch (UnauthorizedAccessException) { }
+        }
+        using var tooLarge = new MemoryStream(new byte[1024 * 1024 + 1]);
+        try
+        {
+            await core.PublishSystem(StorageSystemWriter.Configuration, path, tooLarge, default);
+            throw new Exception("The kernel accepted an oversized configuration file.");
+        }
+        catch (IOException) { }
+        Assert(core.UseFiles(files => files.Stat("system", path).Heads.Single().Id == second.Id, default),
+            "An invalid publication changed a committed system file.");
+        var log = await core.PublishSystem(StorageSystemWriter.Logs, $"/var/logs/{self}/web/latest.json", Stream.Null, default);
+        Assert(log.Size == 0, "The node could not publish its own subsystem log.");
+        var pending = Enumerable.Range(0, 6).Select(i => Task.Run(async () =>
+        {
+            using var update = new MemoryStream(Encoding.UTF8.GetBytes($"{{\"update\":{i}}}"));
+            try { return await core.PublishSystem(StorageSystemWriter.Configuration, path, update, default); }
+            catch (StorageWriteConflictException) { return null; }
+        }));
+        var completed = await Task.WhenAll(pending);
+        var final = core.UseFiles(files => files.Stat("system", path).Heads.Single(), default);
+        Assert(completed.Any(version => version?.Id == final.Id), "Concurrent kernel writes did not retain one consistent head.");
     }
 }

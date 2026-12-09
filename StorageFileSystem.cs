@@ -22,7 +22,7 @@ internal sealed partial class StorageFileSystem
         this.identity = identity;
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode);
-        Change(meta => { meta.Initialize(); meta.BootstrapJournal(identity); return true; });
+        Change(meta => { meta.Initialize(); meta.InitializeSystemDirectories(); meta.BootstrapJournal(identity); return true; });
     }
 
     T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index, members: generalMembers)));
@@ -431,15 +431,17 @@ internal sealed partial class StorageFileSystem
     }
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
-        StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null, bool requireLive = false)
+        StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null, bool requireLive = false,
+        bool systemOwned = false)
     {
+        var privileged = component is not null || systemOwned;
         var minimum = 1;
         StorageSyncTarget[] peers = [];
         var draft = Change(meta =>
         {
-            var area = component is null ? Writable(meta, name) : meta.Area("system");
+            var area = privileged ? meta.Area("system") : Writable(meta, name);
             if (network is not null) peers = meta.SyncTargets().Where(peer => peer.Area == area.Id && peer.Node != node).ToArray();
-            if (component is not null)
+            if (privileged)
             {
                 var parent = meta.Entry(area.Id);
                 foreach (var subdir in StoragePath.Parse(path)[..^1])
@@ -452,7 +454,7 @@ internal sealed partial class StorageFileSystem
             current ??= meta.Child(target.Parent.Id, target.Name);
             if (createOnly && current is not null) throw new StoragePathOccupiedException();
             if (file is not null && Select(meta, FileEntry(current!).Id, null).Id != basis) throw new StorageWriteConflictException();
-            minimum = component is not null ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
+            minimum = privileged ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
             if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
             else if (basis is not null) throw new FileNotFoundException("Файл для базовой версии не найден.");
@@ -493,7 +495,7 @@ internal sealed partial class StorageFileSystem
                     NewFile(meta, draft.Area, draft.Parent, draft.Name);
                 if (requireLive && entry.Deleted) throw new FileNotFoundException("Файл PNT Storage был удалён.");
                 if (file is not null && Select(meta, entry.Id, null).Id != draft.Base) throw new StorageWriteConflictException();
-                if (component is null && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
+                if (!privileged && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
                     draft.Base is { } parent ? [parent] : []);
