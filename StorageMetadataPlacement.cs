@@ -4,6 +4,7 @@ namespace Pnt;
 
 internal record StorageGcArea(Guid Area, string? Name, long PhysicalBlocks, long ReferencedCopies, long PendingCopies,
     long CopiesWithoutKnownReference, long UnreferencedBytes);
+internal record StorageAreaStatus(string Name, long LogicalBytes, long UniqueBytes, long Blocks, long UnderReplicatedBlocks);
 
 internal sealed partial class StorageMetadata
 {
@@ -17,6 +18,49 @@ internal sealed partial class StorageMetadata
             )
             """);
         return (long)query.ExecuteScalar()!;
+    }
+
+    internal StorageAreaStatus[] AreaStatus(string self, Guid[] readableVolumes)
+    {
+        var defaults = Areas().Select(area => new { area = Id(area.Id), target = StoragePolicy.Default(area).Target });
+        var peers = SyncTargets().Where(peer => peer.Node != self).Select(peer => new { area = Id(peer.Area), node = peer.Node });
+        return Read("""
+            WITH RECURSIVE
+            readable AS (SELECT value FROM json_each($volumes)),
+            eligible AS (SELECT value->>'area', value->>'node' FROM json_each($peers)),
+            entry_targets(id,area,target) AS (
+              SELECT r.id,r.area,coalesce(p.target,d.value->>'target')
+              FROM json_each($defaults) d JOIN vfs_entries r ON r.id=d.value->>'area'
+              LEFT JOIN vfs_policies p ON p.entry=r.id
+              UNION ALL
+              SELECT e.id,e.area,coalesce(p.target,t.target)
+              FROM entry_targets t JOIN vfs_entries e ON e.area=t.area AND e.parent=t.id
+              LEFT JOIN vfs_policies p ON p.entry=e.id
+            ),
+            blocks AS (
+              SELECT t.area,p.hash,sum(p.length) AS logical_bytes,max(p.length) AS unique_bytes,max(t.target) AS target
+              FROM entry_targets t JOIN vfs_versions v ON v.entry=t.id JOIN vfs_parts p ON p.version=v.id
+              GROUP BY t.area,p.hash
+            ),
+            totals AS (
+              SELECT b.area,sum(b.logical_bytes) AS logical_bytes,sum(b.unique_bytes) AS unique_bytes,count(*) AS blocks,
+                sum(b.target > (
+                  EXISTS(SELECT 1 FROM local_blocks l JOIN local_volumes v ON v.id=l.volume
+                         WHERE l.domain=b.area AND l.hash=b.hash AND l.volume IN readable
+                           AND v.mode IN ($readWrite,$readOnly)
+                           AND NOT EXISTS(SELECT 1 FROM local_replica_cache c
+                             WHERE c.volume=l.volume AND c.domain=l.domain AND c.hash=l.hash))
+                  + (SELECT count(*) FILTER (WHERE (p.area,p.node) IN eligible) FROM vfs_remote_placements p
+                     WHERE p.area=b.area AND p.hash=b.hash)
+                )) AS under_replicated
+              FROM blocks b GROUP BY b.area
+            )
+            SELECT a.name,coalesce(t.logical_bytes,0),coalesce(t.unique_bytes,0),coalesce(t.blocks,0),coalesce(t.under_replicated,0)
+            FROM vfs_areas a LEFT JOIN totals t ON t.area=a.id ORDER BY a.name_key
+            """, row => new StorageAreaStatus(row.GetString(0), row.GetInt64(1), row.GetInt64(2), row.GetInt64(3), row.GetInt64(4)),
+            ("$defaults", JsonSerializer.Serialize(defaults)), ("$peers", JsonSerializer.Serialize(peers)),
+            ("$volumes", JsonSerializer.Serialize(readableVolumes.Select(Id))),
+            ("$readWrite", (int)StorageVolumeMode.ReadWrite), ("$readOnly", (int)StorageVolumeMode.ReadOnly)).ToArray();
     }
 
     internal StorageFileCoverage FileCoverage(Guid area, Guid version, string self, Guid[] readableVolumes)

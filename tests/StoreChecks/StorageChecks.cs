@@ -110,6 +110,7 @@ static class StorageChecks
         await CheckDefaultVolume(root);
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         await CheckFileCoverage(root);
+        await CheckAreaStatus(root);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -393,6 +394,71 @@ static class StorageChecks
         await store.Detach(volume.Id, default, (_, _, _) => Task.CompletedTask);
         Require(Coverage() == new StorageFileCoverage(0, null), "Offline volumes must leave local coverage.");
         Console.WriteLine("PASS: file coverage for repeated extents, eligible remote holders, cached blocks and offline volumes.");
+    }
+
+    static async Task CheckAreaStatus(string root)
+    {
+        const string self = "0000000000000001";
+        const string peer = "0000000000000002";
+        const string readOnlyPeer = "0000000000000003";
+        var folder = Directory.CreateDirectory(Path.Combine(root, "area-status")).FullName;
+        using var store = new StorageBlockStore(Path.Combine(folder, "metadata"), Path.Combine(folder, "mount"), self, 0);
+        var volume = store.Add(Directory.CreateDirectory(Path.Combine(folder, "volume")).FullName, 32 * 1024 * 1024, 0, 0);
+        var files = new StorageFileSystem(store, self);
+        var size = StorageChunker.Maximum;
+        var payload = new byte[2 * size + 1];
+        var general = await files.Write("general", "/data.bin", new MemoryStream(payload), null, default);
+        var parts = files.InspectBlocks(general.File, general.Id, 0);
+        var shared = parts[0].Extent.Hash;
+        Require(parts.Length == 3 && parts[1].Extent.Hash == shared, "Expected two equal chunks and a tail.");
+
+        files.Mkdir("general", "/protected");
+        var old = await files.Write("general", "/protected/shared.bin", new MemoryStream(payload, 0, size), null, default);
+        await files.Write("general", "/protected/shared.bin", new MemoryStream(), old.Id, default);
+        files.SetPolicy("general", "/protected", StoragePolicy.For("protected"));
+        files.Remove("general", "/protected/shared.bin", false);
+
+        files.CreateArea("custom", "capacity");
+        await files.Write("custom", "/data.bin", new MemoryStream(payload, 0, size), null, default);
+        store.Put(StorageMetadata.General, "unreferenced"u8.ToArray(), default);
+        var expected = new StorageAreaStatus("general", 3L * size + 1, size + 1, 2, 2);
+        Require(files.AreaStatus().SequenceEqual([new("custom", size, size, 1, 0), expected, new("system", 0, 0, 0, 0)]),
+            "Area totals must count retained histories, separate deduplication domains and exclude unreferenced blocks.");
+
+        files.AllowPeer(peer, "general", true, sync: true);
+        files.AllowPeer(readOnlyPeer, "general", true);
+        store.Metadata(index =>
+        {
+            var meta = new StorageMetadata(index);
+            foreach (var hash in parts.Select(part => part.Extent.Hash).Distinct())
+                foreach (var node in new[] { self, peer, readOnlyPeer })
+                {
+                    var request = new StoragePeerCall(1, self, node, "store-block", Guid.NewGuid(), 0,
+                        StorageMetadata.General, general.Id, [hash]);
+                    meta.NotePlacement(new StoragePlacementProof(new StoragePlacement(request, Guid.NewGuid()), [], []));
+                }
+            return true;
+        });
+        StorageAreaStatus GeneralStatus() => files.AreaStatus().Single(area => area.Name == "general");
+        Require(GeneralStatus() == expected with { UnderReplicatedBlocks = 1 },
+            "The shared block must meet the highest inherited target. Ineligible receipts must not count.");
+        files.AllowPeer(readOnlyPeer, "general", true, sync: true);
+        Require(GeneralStatus() == expected with { UnderReplicatedBlocks = 0 },
+            "Independent eligible copies must satisfy the replication targets.");
+
+        store.Metadata(index =>
+        {
+            var location = index.Locations(new StorageBlockId(StorageMetadata.General, shared)).Single();
+            using var transaction = index.Begin();
+            index.Cache(new StorageCachedReplica(location, peer, general.Id), transaction);
+            transaction.Commit();
+            return true;
+        });
+        Require(GeneralStatus() == expected with { UnderReplicatedBlocks = 1 }, "Cached blocks must not raise durable counts.");
+        await store.Detach(volume.Id, default, (_, _, _) => Task.CompletedTask);
+        Require(files.AreaStatus().Single(area => area.Name == "custom").UnderReplicatedBlocks == 1,
+            "Indexed blocks on an offline volume must not satisfy a replication target.");
+        Console.WriteLine("PASS: per-area deduplication and replication counts for retained histories, inherited targets and eligible copies.");
     }
 
     static async Task CheckVolumeBalancing(string root, int unit)

@@ -207,7 +207,24 @@ static class StoreChecks
             Assert(output.ToArray().SequenceEqual(new byte[] { 0, 0, 0, 0, 73 }) &&
                 (await Peer.Read(download.Stream))?.Error is null, "Framed range read returned the wrong data.");
         }
+        var beforeCopy = await GeneralAreaStatus();
+        Assert((await Invoke(key, ["copy", "/stream.bin", "/copy.bin"])) is { Error: null }, "The core could not copy the file.");
+        var afterCopy = await GeneralAreaStatus();
+        var missing = afterCopy.GetProperty("underReplicatedBlocks").GetInt64();
+        Assert(afterCopy.GetProperty("logicalBytes").GetInt64() - beforeCopy.GetProperty("logicalBytes").GetInt64() == 4194307 &&
+            afterCopy.GetProperty("uniqueBytes").GetInt64() == beforeCopy.GetProperty("uniqueBytes").GetInt64() &&
+            afterCopy.GetProperty("blocks").GetInt64() == beforeCopy.GetProperty("blocks").GetInt64() &&
+            missing > 0 && missing == beforeCopy.GetProperty("underReplicatedBlocks").GetInt64(),
+            "Storage status must count deduplicated bytes and blocks below target without counting a shared block twice.");
         Console.WriteLine("PASS: Storage volume administration through authenticated loopback core API");
+
+        async Task<System.Text.Json.JsonElement> GeneralAreaStatus()
+        {
+            var reply = await Invoke(key, ["status"]);
+            Assert(reply is { Error: null, StoreData: not null }, "The core could not report Storage area status: " + reply?.Error);
+            return reply!.StoreData!.Value.GetProperty("areas").EnumerateArray()
+                .Single(area => area.GetProperty("name").GetString() == "general");
+        }
 
         async Task<Peer> OpenFileRequest(string[] args)
         {

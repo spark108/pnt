@@ -44,6 +44,8 @@ internal sealed partial class StorageFileSystem
     });
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
     internal long UniqueBytes() => ReadMetadata(meta => meta.UniqueBytes());
+    internal StorageAreaStatus[] AreaStatus() => blocks.MetadataOnReadableVolumes((index, volumes) =>
+        new StorageMetadata(index, members: generalMembers).AreaStatus(node, volumes));
     internal StorageGcArea[] GcPlan(string? name) => ReadMetadata(meta => meta.GcPlan(name is null ? null : meta.Area(name).Id));
 
     internal void AllowPeer(string peer, string area, bool allowed, bool sync = false)

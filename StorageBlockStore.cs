@@ -6,7 +6,8 @@ namespace Pnt;
 internal record StorageVolumeStatus(Guid Id, string Node, string Path, string Disk, StorageVolumeMode Mode,
     StorageVolumeMode State, long Limit, long Reserve, int Priority, long Used, long Reserved,
     long Total, long Free, long Writable, string? Error, long SystemReserve);
-internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve, string? DefaultVolumeError = null);
+internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve,
+    string? DefaultVolumeError = null, StorageAreaStatus[]? Areas = null);
 internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool Reused);
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
 internal record StorageDrain(Guid Volume, int Moved, int Remaining, string? Error);

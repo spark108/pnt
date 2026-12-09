@@ -293,7 +293,8 @@ internal sealed partial class StorageControl : IDisposable
 
     static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
-        if (args is ["status"] or ["volume", "list"]) return store.Status();
+        if (args is ["status"]) return store.Status() with { Areas = files.AreaStatus() };
+        if (args is ["volume", "list"]) return store.Status();
         if (args is ["volume", "balance"]) return store.BalanceMode();
         if (args is ["volume", "balance", var balance]) return store.SetBalanceMode(balance);
         if (args is ["reserve"]) return store.PoolSpace();
@@ -489,6 +490,20 @@ internal sealed partial class StorageControl : IDisposable
             Console.WriteLine($"Физические тома: доступно {status.Free} / {status.Capacity} байт. Резерв метаданных: {status.MetadataReserve} байт.");
             if (status.DefaultVolumeError is { } defaultError)
                 Console.Error.WriteLine("pnt: том Storage по умолчанию: " + defaultError);
+            if (args is ["status"] && status.Areas is { Length: > 0 } areas)
+            {
+                Console.WriteLine();
+                CliOutput.Table(["Область", "Уникальные блоки", "Сэкономлено, байт", "Сэкономлено, %", "Блоки ниже цели"],
+                    areas.Select(area =>
+                    {
+                        var saved = area.LogicalBytes - area.UniqueBytes;
+                        var percent = area.LogicalBytes == 0 ? 0m : 100m * saved / area.LogicalBytes;
+                        var displayPercent = percent is > 0 and < 0.01m ? "< 0,01" : percent > 99.99m ? "> 99,99" :
+                            percent.ToString("0.##", CultureInfo.GetCultureInfo("ru-RU"));
+                        return new CliCell[] { area.Name, area.Blocks.ToString(), saved.ToString(), displayPercent,
+                            area.UnderReplicatedBlocks.ToString() };
+                    }));
+            }
         }
         else if (args is ["volume", "balance", ..])
             Console.WriteLine($"Режим балансировки локальных томов: {payload.GetString()}.");
