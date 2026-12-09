@@ -73,6 +73,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         proxy.GroupChanged = WakeGroupSync;
         Storage?.Attach(storageNetwork);
         Storage?.Start(stop.Token);
+        var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
+            ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
         var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
@@ -100,6 +102,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             await storageWork;
             await mountWork;
             await componentWork;
+            await diagnosticsWork;
             await ftp.Stop();
             await web.Stop();
             control.Stop();

@@ -49,6 +49,17 @@ authorityAcl.SetAccessRuleProtection(true, false);
 authorityAcl.AddAccessRule(new FileSystemAccessRule(identity, FileSystemRights.FullControl, AccessControlType.Allow));
 new FileInfo(authority).SetAccessControl(authorityAcl);
 var authorityDescriptor = new FileInfo(authority).GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
+var diagnostics = Directory.CreateDirectory(Path.Combine(fixture, "diagnostics"));
+var diagnosticsAcl = new DirectorySecurity();
+diagnosticsAcl.SetSecurityDescriptorBinaryForm(storageAcl.GetSecurityDescriptorBinaryForm(), AccessControlSections.Access);
+diagnostics.SetAccessControl(diagnosticsAcl);
+var startupLog = new FileInfo(Path.Combine(diagnostics.FullName, "startup.log"));
+File.WriteAllText(startupLog.FullName, "local startup failure");
+var startupAcl = new FileSecurity();
+startupAcl.SetSecurityDescriptorBinaryForm(authorityDescriptor, AccessControlSections.Access);
+startupLog.SetAccessControl(startupAcl);
+var diagnosticsDescriptor = diagnostics.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
+var startupDescriptor = startupLog.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
 File.SetAttributes(database, FileAttributes.ReadOnly);
 var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/access.ps1"));
 // Delete an enumerated SQLite temporary file immediately before SetAccessControl.
@@ -72,9 +83,11 @@ File.WriteAllText(instrumented,helperSource.Replace("try {Write-PntAcl}","try {t
 var failureScript=". '"+instrumented.Replace("'","''")+"'; try {Set-PntDirectoryAcl -DataPath '"+fixture.Replace("'","''")+"' -GroupSid '"+group.Value+"' -AdministratorSid '"+identity.Value+"'}catch{if($_.Exception.GetBaseException().Message -eq 'persistent-acl-failure'){exit 0};exit 2};exit 3";
 using(var failure=Process.Start(new ProcessStartInfo("powershell.exe"){UseShellExecute=false,ArgumentList={"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-Command","$ErrorActionPreference='Stop';"+failureScript}})!){failure.WaitForExit();if(failure.ExitCode!=0)throw new Exception("Persistent ACL error was suppressed");}
 File.Delete(instrumented);
+string[] privateDirectories = [storage.FullName, diagnostics.FullName];
 foreach (var path in Directory.EnumerateFileSystemEntries(fixture, "*", SearchOption.AllDirectories).Prepend(fixture))
 {
-    if (path == storage.FullName || path.StartsWith(storage.FullName + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+    if (privateDirectories.Any(privatePath => path == privatePath ||
+        path.StartsWith(privatePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))) continue;
     var isDirectory = Directory.Exists(path);
     FileSystemSecurity security = isDirectory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
     var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
@@ -100,6 +113,10 @@ if (!storage.GetAccessControl(AccessControlSections.Access).AreAccessRulesProtec
     !authorityDescriptor.SequenceEqual(new FileInfo(authority).GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm()) ||
     !File.ReadAllBytes(authority).SequenceEqual(new byte[] { 8, 9, 10 }))
     throw new Exception("PNT access repair changed the private Storage authority.");
+if (!diagnosticsDescriptor.SequenceEqual(diagnostics.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm()) ||
+    !startupDescriptor.SequenceEqual(startupLog.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm()) ||
+    File.ReadAllText(startupLog.FullName) != "local startup failure")
+    throw new Exception("PNT access repair changed private startup diagnostics.");
 var nextSidecar = Path.Combine(fixture, "pnt.db-journal");
 File.WriteAllText(nextSidecar, "new private sidecar");
 AssertPrivate(nextSidecar);

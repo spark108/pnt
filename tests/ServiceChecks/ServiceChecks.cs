@@ -34,10 +34,47 @@ try{
  Assert(File.Exists(path+".previous")&&File.ReadAllText(path+".previous").Contains(new string('x',100)),"Running log rotation lost prior log");
  }
  Assert(File.ReadAllText(path).Contains("new-log"),"Rotation did not keep logging");
+ CheckStartupDiagnostics(directory);
  await CheckIndependentMeasurements(directory);
- Console.WriteLine("PASS: independent ping during blocked sync, disk-full log failures never escape, retries are bounded, recovery and runtime rotation");
+ Console.WriteLine("PASS: independent ping during blocked sync, local startup diagnostics, disk-full log recovery and runtime rotation");
 }finally{Directory.Delete(directory,true);}
 }
+
+static void CheckStartupDiagnostics(string directory)
+{
+ var data=Path.Combine(directory,"startup");
+ var previous=Console.Error;
+ using var captured=new StringWriter();
+ Console.SetError(captured);
+ try
+ {
+  using(var diagnostics=StorageServiceDiagnostics.Open(data,mirrorError:true))
+  {
+   Console.Error.WriteLine("kept in native journal");
+   diagnostics.RecordFailure(new IOException("failed before Storage was opened"));
+  }
+  Console.Error.WriteLine("after diagnostic scope");
+ }
+ finally{Console.SetError(previous);}
+ var startup=StorageServiceDiagnostics.StartupPath(data);
+ var log=File.ReadAllText(startup);
+ Assert(log.Contains("kept in native journal")&&log.Contains("failed before Storage was opened")&&
+  !log.Contains("after diagnostic scope"),"Startup and runtime errors must persist before Storage, and the stderr mirror must be scoped");
+ Assert(captured.ToString().Contains("kept in native journal")&&captured.ToString().Contains("after diagnostic scope"),
+  "Recording local diagnostics must preserve stderr and restore it on exit");
+ if(OperatingSystem.IsLinux())
+ {
+  var privateModes=UnixFileMode.GroupRead|UnixFileMode.GroupWrite|UnixFileMode.GroupExecute|
+   UnixFileMode.OtherRead|UnixFileMode.OtherWrite|UnixFileMode.OtherExecute;
+  Assert((File.GetUnixFileMode(startup)&privateModes)==0&&
+   (File.GetUnixFileMode(Path.GetDirectoryName(startup)!)&privateModes)==0,"A local user can read startup diagnostics");
+ }
+ var blocked=Path.Combine(directory,"blocked");
+ File.WriteAllText(blocked,"data directory is unavailable");
+ using var unavailable=StorageServiceDiagnostics.Open(blocked,mirrorError:true);
+ unavailable.RecordFailure(new IOException("diagnostic file is unavailable"));
+}
+
 static async Task CheckIndependentMeasurements(string directory)
 {
  Environment.SetEnvironmentVariable("PNT_DISABLE_QUIC","1");Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL","0");

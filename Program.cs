@@ -121,24 +121,7 @@ static class App
                 using var certificate = LoadServiceCertificate();
                 return await StorageControl.Command(Dir, certificate, storageArgs);
             }
-            if (a is ["serve"])
-            {
-                LocalAccess.DemandAdministrator();
-                Directory.CreateDirectory(Dir);
-                using var owner = Store.AcquireOwnership(Dir);
-                if (OperatingSystem.IsWindows()) LocalAccess.Prepare();
-                var databasePath = Path.Combine(Dir, "pnt.db");
-                LocalAccess.ProtectDatabase(databasePath);
-                using var local = new Store(databasePath);
-                var identityPath = Path.Combine(Dir, "node.pfx");
-                using var identity = Certificate.Load(identityPath);
-                LocalAccess.AllowGroupRead(identityPath);
-                using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
-                    installationDirectory: InstallationDirectory);
-                if (OperatingSystem.IsWindows() && !Environment.UserInteractive) WindowsServiceHost.Run(local, identity, storage);
-                else await new Service(local, identity) { Storage = storage }.Run();
-                return 0;
-            }
+            if (a is ["serve"]) return await RunService();
             using var cert = LoadServiceCertificate();
             using var db = Store.Connect(cert);
             if(a is ["_node-provision",var provisionAction]){await Provisioning.Run(db,cert,provisionAction);return 0;}
@@ -147,6 +130,35 @@ static class App
             return await CommandSelectors.Run(selectorPlan,expanded=>ExecuteResolved(db,cert,expanded,true),Console.In,Console.Error,!Console.IsInputRedirected);
         }
         catch (Exception e) { CliOutput.Error("pnt: " + e.GetBaseException().Message); return 1; }
+    }
+
+    static async Task<int> RunService()
+    {
+        LocalAccess.DemandAdministrator();
+        var windowsService = OperatingSystem.IsWindows() && !Environment.UserInteractive;
+        using var diagnostics = StorageServiceDiagnostics.Open(Dir, mirrorError: !windowsService);
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            using var owner = Store.AcquireOwnership(Dir);
+            if (OperatingSystem.IsWindows()) LocalAccess.Prepare();
+            var databasePath = Path.Combine(Dir, "pnt.db");
+            LocalAccess.ProtectDatabase(databasePath);
+            using var local = new Store(databasePath);
+            var identityPath = Path.Combine(Dir, "node.pfx");
+            using var identity = Certificate.Load(identityPath);
+            LocalAccess.AllowGroupRead(identityPath);
+            using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
+                installationDirectory: InstallationDirectory);
+            if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(local, identity, storage, diagnostics);
+            else await new Service(local, identity) { Storage = storage }.Run();
+            return 0;
+        }
+        catch (Exception error)
+        {
+            diagnostics.RecordFailure(error);
+            throw;
+        }
     }
 
     static async Task<int> ExecuteResolved(Store db,System.Security.Cryptography.X509Certificates.X509Certificate2 cert,string[] a,bool selectionConfirmed=false)

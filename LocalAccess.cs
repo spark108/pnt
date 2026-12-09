@@ -52,8 +52,10 @@ static class LocalAccess
             Directory.CreateDirectory(App.Dir);
             Run("chown","root:pnt",App.Dir);
             var storage = Path.Combine(App.Dir, "storage");
-            Run("find",App.Dir,"-xdev","-path",storage,"-prune","-o","-type","d","-exec","chgrp","pnt","{}","+","-exec","chmod","2770","{}","+");
-            Run("find", App.Dir, "-xdev", "-path", storage, "-prune", "-o", "-type", "f",
+            var diagnostics = Path.Combine(App.Dir, StorageServiceDiagnostics.DirectoryName);
+            Run("find", App.Dir, "-xdev", "(", "-path", storage, "-o", "-path", diagnostics, ")", "-prune", "-o",
+                "-type", "d", "-exec", "chgrp", "pnt", "{}", "+", "-exec", "chmod", "2770", "{}", "+");
+            Run("find", App.Dir, "-xdev", "(", "-path", storage, "-o", "-path", diagnostics, ")", "-prune", "-o", "-type", "f",
                 "!", "-path", Path.Combine(App.Dir, "pnt.db"),
                 "!", "-path", Path.Combine(App.Dir, "pnt.db-*"),
                 "!", "-path", Path.Combine(App.Dir, "core.lock"),

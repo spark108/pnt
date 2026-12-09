@@ -54,8 +54,8 @@ function Set-PntDirectoryAcl {
         try{$entries=@(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)}
         catch{if(Test-PntMissingItem $_){continue};throw}
         foreach($entry in $entries){
-            # Storage owns its private DACL and never grants PNTAdmin access to its database or authority key.
-            if($current -eq $directory -and $entry.Name -ieq 'storage'){continue}
+            # Storage and startup diagnostics manage their private DACLs.
+            if($current -eq $directory -and $entry.Name -in @('storage','diagnostics')){continue}
             if(($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){continue}
             if(-not (Set-PntItemAcl $entry.FullName ([bool]$entry.PSIsContainer))){continue}
             if($entry.PSIsContainer){$pending.Enqueue($entry.FullName)}
