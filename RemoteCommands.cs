@@ -42,9 +42,13 @@ static class RemoteCommands
                     var message=await response;
                     if (message.Type == "exec-output")
                     {
-                        var writer = message.Stderr ? Console.Error : Console.Out;
-                        writer.Write(message.Output);
-                        writer.Flush();
+                        if (terminal is not null) terminal.Write(message.Output, message.Stderr);
+                        else
+                        {
+                            var writer = message.Stderr ? Console.Error : Console.Out;
+                            writer.Write(message.Output);
+                            writer.Flush();
+                        }
                     }
                     else if (message.Type == "exec-exit") return message.ExitCode;
                     else if (message.Type == "error") throw new Exception(message.Error ?? "Ошибка выполнения команды.");

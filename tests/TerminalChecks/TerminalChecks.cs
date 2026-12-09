@@ -14,6 +14,8 @@ static class TerminalChecks
         Assert(Key(ConsoleKey.C,ctrl:true)=="\u0003"&&Key(ConsoleKey.D,ctrl:true)=="\u0004"&&Key(ConsoleKey.L,ctrl:true)=="\u000c","Control combinations failed");
         Assert(Key(ConsoleKey.B,'b',alt:true)=="\u001bb"&&Key(ConsoleKey.Tab,shift:true)=="\u001b[Z","Alt/Shift combinations failed");
         Assert(Key(ConsoleKey.F7)=="\u001b[18~"&&Key(ConsoleKey.Enter)=="\r"&&Key(ConsoleKey.Backspace)=="\u007f","Terminal special keys failed");
+        CheckScreenCleanup();
+        if (OperatingSystem.IsWindows() && !Console.IsInputRedirected && !Console.IsOutputRedirected) CheckWindowsCursor();
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var session=ShellSession.Start(OperatingSystem.IsWindows()?"cmd.exe /d /q":"bash --noprofile --norc -i",true,Path.GetTempPath(),100,30);
         var text=session.Output.ReadToEndAsync(timeout.Token);
@@ -64,5 +66,45 @@ static class TerminalChecks
         await Peer.Send(client.GetStream(),new Message("exec-input",RequestId:request.RequestId,Output:"echo PNT_RPC\rexit 0\r"));
         Assert((await reading).Contains("PNT_RPC"),"Framed PTY output missing");await serving.WaitAsync(timeout.Token);
         Console.WriteLine("PASS: terminal keys, modifiers, real PTY editing/history, ANSI output, clean session exit and framed terminal RPC.");
+    }
+
+    static void CheckScreenCleanup()
+    {
+        var regular = new TerminalScreen();
+        regular.Observe("\u001b[?25lfirst line\r\nremote$ ");
+        Assert(!regular.EndSequence().Contains("\u001b[?1049l") && regular.EndSequence().EndsWith("\r\n"),
+            "Ordinary output restored an old cursor position or reused the last line");
+
+        var fullscreen = new TerminalScreen();
+        fullscreen.Observe("\u001b[?25;10");
+        fullscreen.Observe("49hfullscreen\u001b]unclosed title");
+        Assert(fullscreen.EndSequence().StartsWith("\u001b\\\u001b[?1049l") && fullscreen.EndSequence().EndsWith("\r\n"),
+            "Disconnect did not release the alternate screen and finish the last line");
+        fullscreen.Observe("\a\u001b[?1049");
+        fullscreen.Observe("lnormal output");
+        Assert(!fullscreen.EndSequence().Contains("\u001b[?1049l"), "Cleanup restored an alternate screen already released by the shell");
+
+        var legacy = new TerminalScreen();
+        legacy.Observe("\u001b[?47h");
+        Assert(legacy.EndSequence().StartsWith("\u001b[?47l"), "Legacy alternate buffer was not restored");
+        legacy.Observe("\u001b]title \u001b[?1049h\a");
+        Assert(legacy.EndSequence().StartsWith("\u001b[?47l"), "Terminal title was misread as an alternate buffer command");
+        Console.WriteLine("PASS: terminal cleanup on the primary screen and after interrupted fullscreen programs.");
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    static void CheckWindowsCursor()
+    {
+        var previousControlC = Console.TreatControlCAsInput;
+        int lastRemoteRow;
+        using (var terminal = new InteractiveTerminal())
+        {
+            terminal.Write("remote output\r\nremote$ ", false);
+            lastRemoteRow = Console.CursorTop;
+        }
+        Assert(Console.CursorLeft == 0 && Console.CursorTop == Math.Min(lastRemoteRow + 1, Console.BufferHeight - 1),
+            "The local Windows cursor did not continue below the remote output");
+        Assert(Console.TreatControlCAsInput == previousControlC, "Windows Ctrl+C mode was not restored");
+        Console.WriteLine("PASS: live Windows cursor and Ctrl+C mode after remote output.");
     }
 }

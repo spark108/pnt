@@ -33,6 +33,7 @@ sealed class InteractiveTerminal:IDisposable
 {
     readonly bool previousControlC;
     readonly List<(IntPtr Handle,uint Mode)> modes=[];
+    readonly TerminalScreen screen = new();
     internal InteractiveTerminal()
     {
         if(Console.IsInputRedirected||Console.IsOutputRedirected)throw new IOException("Интерактивной оболочке нужен терминал без перенаправления ввода/вывода.");
@@ -43,16 +44,80 @@ sealed class InteractiveTerminal:IDisposable
             if(GetConsoleMode(handle,out var mode)&&SetConsoleMode(handle,mode|4))modes.Add((handle,mode));
         }
     }
+    internal void Write(string? output, bool stderr)
+    {
+        if (!stderr || !Console.IsErrorRedirected) screen.Observe(output);
+        var writer = stderr ? Console.Error : Console.Out;
+        writer.Write(output);
+        writer.Flush();
+    }
     public void Dispose()
     {
-        try{Console.Out.Write("\u001b[0m\u001b[?25h\u001b[?2004l\u001b[?9001l\u001b[?1004l\u001b[?1049l");Console.Out.Flush();}
+        try { Console.Out.Write(screen.EndSequence()); Console.Out.Flush(); }
         finally
         {
-            foreach(var item in modes)SetConsoleMode(item.Handle,item.Mode);
+            // stdout and stderr can share a Windows console mode.
+            for (var i = modes.Count - 1; i >= 0; i--) SetConsoleMode(modes[i].Handle, modes[i].Mode);
             Console.TreatControlCAsInput=previousControlC;
         }
     }
     [DllImport("kernel32.dll")]static extern IntPtr GetStdHandle(int channel);
     [DllImport("kernel32.dll")]static extern bool GetConsoleMode(IntPtr handle,out uint mode);
     [DllImport("kernel32.dll")]static extern bool SetConsoleMode(IntPtr handle,uint mode);
+}
+
+sealed class TerminalScreen
+{
+    enum State { Text, Escape, Csi, PrivateMode, ControlString, StringEscape }
+
+    State state;
+    int alternateMode, pendingMode, parameter;
+
+    internal void Observe(string? output)
+    {
+        foreach (var value in output.AsSpan())
+        {
+            if (value is '\u0018' or '\u001a') { state = State.Text; continue; }
+            if (state is State.ControlString or State.StringEscape)
+            {
+                state = value == '\a' || state == State.StringEscape && value == '\\' ? State.Text :
+                    value == '\u001b' ? State.StringEscape : State.ControlString;
+                continue;
+            }
+            if (value == '\u001b') { state = State.Escape; continue; }
+
+            switch (state)
+            {
+                case State.Text when value == '\u009b':
+                    state = State.Csi;
+                    break;
+                case State.Escape:
+                    if (value == 'c') alternateMode = 0;
+                    state = value switch { '[' => State.Csi, ']' or 'P' or 'X' or '^' or '_' => State.ControlString, _ => State.Text };
+                    break;
+                case State.Csi:
+                    state = value == '?' ? State.PrivateMode : State.Text;
+                    parameter = pendingMode = 0;
+                    break;
+                case State.PrivateMode:
+                    if (char.IsAsciiDigit(value)) parameter = Math.Min(parameter * 10 + value - '0', 1050);
+                    else
+                    {
+                        if (parameter is 47 or 1047 or 1049) pendingMode = parameter;
+                        parameter = 0;
+                        if (value == ';') break;
+                        if (pendingMode != 0 && value is 'h' or 'l') alternateMode = value == 'h' ? pendingMode : 0;
+                        state = State.Text;
+                    }
+                    break;
+            }
+        }
+    }
+
+    internal string EndSequence()
+    {
+        var finishControlString = state is State.ControlString or State.StringEscape ? "\u001b\\" : "";
+        var restoreScreen = alternateMode == 0 ? "" : $"\u001b[?{alternateMode}l";
+        return finishControlString + restoreScreen + "\u001b[0m\u001b[?25h\u001b[?2004l\u001b[?9001l\u001b[?1004l\r\n";
+    }
 }
