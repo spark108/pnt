@@ -59,9 +59,10 @@ internal sealed class StorageWinFspMount : IDisposable
         static readonly byte[] readWrite = Security(FileSystemRights.Modify);
         static readonly byte[] localRead = Security(FileSystemRights.Read, "SY", "BA");
         readonly ConcurrentDictionary<OpenFile, byte> writableFiles = new();
-        bool ReadOnly => area.Id == StorageMetadata.SystemArea;
+        bool ReadOnly => area.Id == StorageMetadata.SystemArea || core.AuditReadOnly;
+        // Keep namespace ACLs independent of the temporary mode so cached ACLs do not extend it.
         byte[] Descriptor(StorageFileInfo entry) => StorageSystemLocalFiles.IsRestricted(entry) ? localRead :
-            ReadOnly ? readOnly : readWrite;
+            area.Id == StorageMetadata.SystemArea ? readOnly : readWrite;
 
         static byte[] Security(FileSystemRights rights, params string[] trustees)
         {
@@ -86,6 +87,7 @@ internal sealed class StorageWinFspMount : IDisposable
                 StorageDirectoryNotEmptyException => STATUS_DIRECTORY_NOT_EMPTY,
                 StorageWriteConflictException => STATUS_SHARING_VIOLATION,
                 StorageCapacityException => STATUS_DISK_FULL,
+                StorageAuditReadOnlyException => STATUS_MEDIA_WRITE_PROTECTED,
                 OperationCanceledException when token.IsCancellationRequested => STATUS_CANCELLED,
                 ArgumentException or OverflowException => STATUS_INVALID_PARAMETER,
                 _ => STATUS_UNEXPECTED_IO_ERROR
@@ -126,7 +128,7 @@ internal sealed class StorageWinFspMount : IDisposable
 
         FileInfo Info(OpenFile item, bool refresh = false)
         {
-            if (refresh && !ReadOnly)
+            if (refresh && area.Id != StorageMetadata.SystemArea)
             {
                 try { item.Entry = core.UseFiles(files => files.Stat(area.Name, item.Entry.Entry.Id), token); }
                 catch (FileNotFoundException) { }
@@ -162,6 +164,8 @@ internal sealed class StorageWinFspMount : IDisposable
             fileNode = fileDesc = null!;
             fileInfo = default;
             normalizedName = null!;
+            const FileSystemRights changes = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
+            if (ReadOnly && (grantedAccess & (uint)changes) != 0) return STATUS_MEDIA_WRITE_PROTECTED;
             var path = Portable(fileName);
             var handle = core.UseFiles(files =>
             {

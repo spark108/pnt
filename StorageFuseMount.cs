@@ -147,8 +147,10 @@ internal sealed class StorageFuseMount : IDisposable
         catch (Exception error) { return Failure(error); }
     }
 
+    bool ReadOnly => area == "system" || core.AuditReadOnly;
+
     int Mode(bool directory, bool ownerOnly) => (directory ? 0x4000 : 0x8000) |
-        (ownerOnly ? 0x100 : area == "system" ? (directory ? 0x16d : 0x124) : (directory ? 0x1ff : 0x1b6));
+        (ownerOnly ? 0x100 : ReadOnly ? (directory ? 0x16d : 0x124) : (directory ? 0x1ff : 0x1b6));
 
     int Open(IntPtr pointer, int flags, out ulong handle)
     {
@@ -158,7 +160,7 @@ internal sealed class StorageFuseMount : IDisposable
             var path = Decode(pointer);
             if (descriptors.Count >= 4096) return -24;
             var write = (flags & WriteFlag) != 0;
-            if (write && area == "system") return -30;
+            if ((write || (flags & (CreateFlag | TruncateFlag)) != 0) && ReadOnly) return -30;
             if ((flags & CreateFlag) != 0)
                 core.UseFilesAsync(files => files.Write(area, path, Stream.Null, null, lifetime.Token, network, createOnly: true),
                     lifetime.Token).GetAwaiter().GetResult();
@@ -209,7 +211,7 @@ internal sealed class StorageFuseMount : IDisposable
                     if (descriptors.TryGetValue(handle, out var descriptor)) descriptor.File?.Flush();
                     break;
                 case FileOperation.Resize:
-                    if (area == "system") return -30;
+                    if (ReadOnly) return -30;
                     if (descriptors.TryGetValue(handle, out var opened) && opened.File is { } existing)
                         existing.Resize(argument);
                     else
@@ -275,6 +277,7 @@ internal sealed class StorageFuseMount : IDisposable
         StorageDirectoryNotEmptyException => -39,
         StorageWriteConflictException => -11,
         StorageCapacityException => -28,
+        StorageAuditReadOnlyException => -30,
         UnauthorizedAccessException => -13,
         ArgumentException or OverflowException => -22,
         OperationCanceledException => -4,

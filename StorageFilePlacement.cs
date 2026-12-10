@@ -32,9 +32,9 @@ internal sealed partial class StorageFileSystem
     {
         try
         {
-            if (BlockPriority(block) >= StoragePriority.High || !ReadMetadata(meta => meta.MayCache(block)) ||
+            if (AuditReadOnly || BlockPriority(block) >= StoragePriority.High || !ReadMetadata(meta => meta.MayCache(block)) ||
                 !await network.HasBlock(source, block.Domain, read.Version.Id, block.Hash, token, stable: true)) return;
-            blocks.Put(block.Domain, bytes, token, cache: (source, read.Version.Id));
+            UserMutation(() => blocks.Put(block.Domain, bytes, token, cache: (source, read.Version.Id)));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException) { }
     }
@@ -67,6 +67,7 @@ internal sealed partial class StorageFileSystem
     internal async Task<StorageReplicaRun[]> Replicate(StorageNetwork network, string? name, string? path, bool repair,
         CancellationToken token)
     {
+        DemandWrite(WriteAccess.User);
         await replication.WaitAsync(token);
         try
         {
@@ -161,11 +162,11 @@ internal sealed partial class StorageFileSystem
         };
     }
 
-    internal void CanAcceptPlacement(string peer, Guid area) => ReadMetadata(meta =>
+    internal void CanAcceptPlacement(string peer, Guid area) => UserMutation(() => ReadMetadata(meta =>
     {
         RequireSync(meta, peer, area);
         return true;
-    });
+    }));
 
     internal async Task<StorageReceipt> AcceptPlacement(string peer, Guid area, byte[] bytes, CancellationToken token,
         StorageNetwork network, bool retained = false, StoragePriority priority = StoragePriority.Medium)
@@ -175,13 +176,16 @@ internal sealed partial class StorageFileSystem
         var localPriority = BlockPriority(block);
         var receipt = await PutWithReclaim(area, bytes, network, token, stableOnly: true, allowReclaim: !retained,
             priority: localPriority < priority ? localPriority : priority);
-        if (retained && !blocks.PinPlacement(receipt.Block, receipt.Volume, token))
-            throw new IOException("Том больше не может закрепить принятый блок Storage.");
-        Change(meta =>
+        UserMutation(() =>
         {
-            RequireSync(meta, peer, area);
-            meta.NotePlacement(peer, receipt.Block);
-            return true;
+            if (retained && !blocks.PinPlacement(receipt.Block, receipt.Volume, token))
+                throw new IOException("Том больше не может закрепить принятый блок Storage.");
+            return Change(meta =>
+            {
+                RequireSync(meta, peer, area);
+                meta.NotePlacement(peer, receipt.Block);
+                return true;
+            });
         });
         return receipt;
     }
@@ -194,10 +198,10 @@ internal sealed partial class StorageFileSystem
 
     async Task<StorageReceipt> PutWithReclaim(Guid area, byte[] bytes, StorageNetwork? network, CancellationToken token,
         bool stableOnly = false, StorageBlockStore.FilePlacement? placement = null, bool allowReclaim = true,
-        StoragePriority priority = StoragePriority.Medium)
+        StoragePriority priority = StoragePriority.Medium, WriteAccess access = WriteAccess.User)
     {
-        try { return blocks.Put(area, bytes, token, stableOnly, placement: placement); }
-        catch (StorageCapacityException) when (network is not null && allowReclaim)
+        try { return WithWriteAccess(access, () => blocks.Put(area, bytes, token, stableOnly, placement: placement)); }
+        catch (StorageCapacityException) when (network is not null && allowReclaim && !AuditReadOnly)
         {
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
             budget.CancelAfter(TimeSpan.FromSeconds(5));
@@ -216,12 +220,12 @@ internal sealed partial class StorageFileSystem
                     if (!network.CanReclaim(peers)) continue;
                     try { await PlaceRemoteBlock(Guid.NewGuid(), block, blocks.Read(block, budget.Token), network, budget.Token); }
                     catch (Exception error) when (PlacementFailure(error, budget.Token)) { continue; }
-                    if (!blocks.TryEvict(candidate.Location, index =>
+                    if (!UserMutation(() => blocks.TryEvict(candidate.Location, index =>
                         {
                             var meta = new StorageMetadata(index);
                             return !meta.HasDraftReference(block) && meta.BlockPriority(block) < priority;
-                        }, budget.Token)) continue;
-                    try { return blocks.Put(area, bytes, token, stableOnly, placement: placement); }
+                        }, budget.Token))) continue;
+                    try { return WithWriteAccess(access, () => blocks.Put(area, bytes, token, stableOnly, placement: placement)); }
                     catch (StorageCapacityException) { }
                 }
             }
@@ -269,11 +273,12 @@ internal sealed partial class StorageFileSystem
 
     async Task Place(StorageDraft draft, StorageBlockId block, byte[] bytes, StorageSyncTarget[] peers, int minimum,
         StorageNetwork? network, CancellationToken token, StorageBlockStore.FilePlacement placement,
-        StoragePriority priority = StoragePriority.Medium)
+        StoragePriority priority, WriteAccess access)
     {
         var stored = 0;
         Exception? error = null;
-        try { await PutWithReclaim(draft.Area, bytes, network, token, placement: placement, priority: priority); stored++; }
+        try { await PutWithReclaim(draft.Area, bytes, network, token, placement: placement, priority: priority, access: access); stored++; }
+        catch (StorageAuditReadOnlyException) { throw; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { error = e; }
         if (stored >= minimum) return;
         if (network is not null)
@@ -297,6 +302,7 @@ internal sealed partial class StorageFileSystem
     async Task SaveRemotePlacement(StorageSyncTarget peer, Guid transfer, StorageBlockId block, byte[] bytes, StorageNetwork network,
         CancellationToken token, bool retained = false, StoragePriority priority = StoragePriority.Medium)
     {
+        DemandWrite(WriteAccess.User);
         var proof = await network.PlaceBlock(peer.Node, block.Domain, transfer, block, bytes, token, retained, priority);
         Change(meta => { RequireSync(meta, peer.Node, block.Domain); meta.NotePlacement(proof); return true; });
     }

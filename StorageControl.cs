@@ -24,6 +24,9 @@ internal sealed partial class StorageControl : IDisposable
     readonly StorageOwnerFiles ownerFiles;
     readonly StorageSystemLocalFiles? systemLocalFiles;
     readonly object gate = new();
+    readonly ReaderWriterLockSlim auditGate = new(LockRecursionPolicy.SupportsRecursion);
+    readonly Func<bool>? auditReadOnly;
+    readonly Func<bool>? auditSystemWrites;
     readonly byte[]? authority;
     readonly string? initializationError;
     StorageBlockStore? store;
@@ -33,13 +36,16 @@ internal sealed partial class StorageControl : IDisposable
     internal long Created { get; } = App.Now;
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
-        string? installationDirectory = null, StorageSystemLocalFiles? systemLocalFiles = null)
+        string? installationDirectory = null, StorageSystemLocalFiles? systemLocalFiles = null,
+        Func<bool>? auditReadOnly = null, Func<bool>? auditSystemWrites = null)
     {
         directory = Path.Combine(data, "storage");
         ownerFiles = new StorageOwnerFiles(Path.Combine(directory, "owner"));
         this.node = node;
         this.identity = identity;
         this.automaticMount = automaticMount;
+        this.auditReadOnly = auditReadOnly;
+        this.auditSystemWrites = auditSystemWrites;
         this.systemLocalFiles = systemLocalFiles ?? (automaticMount
             ? StorageSystemLocalFiles.ForService(data, App.ConfigDir, Environment.ProcessPath ?? "") : null);
         defaultVolume = installationDirectory is null ? null : Path.GetFullPath(Path.Combine(installationDirectory, "blocks"));
@@ -74,6 +80,41 @@ internal sealed partial class StorageControl : IDisposable
     StorageNetwork? clusterNetwork;
 
     internal void Attach(StorageNetwork network) => clusterNetwork = network;
+
+    internal bool AuditReadOnly => auditReadOnly?.Invoke() == true;
+
+    internal bool AuditReady(CancellationToken token = default)
+    {
+        if (!AuditReadOnly) return false;
+        try
+        {
+            return UseFiles(files =>
+            {
+                auditGate.EnterReadLock();
+                try { return AuditReadOnly && files.Area("system").Id == StorageMetadata.SystemArea; }
+                finally { auditGate.ExitReadLock(); }
+            }, token);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException or ObjectDisposedException)
+        { return false; }
+    }
+
+    internal T ChangeAuditState<T>(Func<T> change)
+    {
+        lock (gate)
+        {
+            if (stopped) throw new ObjectDisposedException(nameof(StorageControl));
+            active++;
+        }
+        try
+        {
+            // Allow independent writes until switching the durable mode needs an exclusive barrier.
+            auditGate.EnterWriteLock();
+            try { return change(); }
+            finally { auditGate.ExitWriteLock(); }
+        }
+        finally { Leave(); }
+    }
 
     internal void Start(CancellationToken token)
     {
@@ -118,17 +159,25 @@ internal sealed partial class StorageControl : IDisposable
         return bytes;
     }
 
+    internal static string ReadLocalAuthority(string directory)
+    {
+        var key = ReadAuthority(Path.Combine(directory, "storage", Authority));
+        try { return Convert.ToBase64String(key); }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
     (StorageBlockStore Blocks, StorageFileSystem Files) Enter(CancellationToken token)
     {
         lock (gate)
         {
             token.ThrowIfCancellationRequested();
             if (stopped || authority is null) throw new IOException(initializationError ?? "Служба PNT Storage недоступна.");
-            var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
+            var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token,
+                auditGate: auditGate, auditReadOnly: auditReadOnly);
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
                 () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles,
-                () => clusterNetwork?.StoragePlacements() ?? []);
+                () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites);
             active++;
             return (localBlocks, localFiles);
         }
@@ -218,6 +267,7 @@ internal sealed partial class StorageControl : IDisposable
             }
             else if (args is ["write", _, var writePath, .. var writeOptions])
             {
+                if (AuditReadOnly) throw new StorageAuditReadOnlyException();
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
                 var createOnly = writeOptions.Contains("--new", StringComparer.Ordinal);
@@ -253,6 +303,7 @@ internal sealed partial class StorageControl : IDisposable
             else if (args is ["sync", "restore", _])
             {
                 if (network is null) throw new IOException("Проверка участников Storage недоступна.");
+                if (AuditReadOnly) throw new StorageAuditReadOnlyException();
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
                 value = new { Restored = await StorageSnapshot.Restore(localFiles, network, upload, directory, token) };
@@ -323,45 +374,53 @@ internal sealed partial class StorageControl : IDisposable
             count == buffer.Length && CryptographicOperations.FixedTimeEquals(buffer, authority);
     }
 
+    internal bool HasLocalAuthority(string? supplied) => Authorized(supplied);
+
     static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
         if (args is ["status"]) return store.Status() with { Areas = files.AreaStatus() };
         if (args is ["volume", "list"]) return store.Status();
         if (args is ["volume", "balance"]) return store.BalanceMode();
-        if (args is ["volume", "balance", var balance]) return store.SetBalanceMode(balance);
+        if (args is ["volume", "balance", var balance]) return files.UserMutation(() => store.SetBalanceMode(balance));
         if (args is ["reserve"]) return store.PoolSpace();
         if (args is ["reserve", var percent])
         {
             if (!int.TryParse(percent, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
                 throw new ArgumentException("Укажите процент от 0 до 100.");
-            store.PoolReserve(value);
-            return store.PoolSpace();
+            return files.UserMutation(() =>
+            {
+                store.PoolReserve(value);
+                return store.PoolSpace();
+            });
         }
         if (args is ["volume", "status", var which])
             return store.Status().Volumes.SingleOrDefault(item => item.Id == Id(which)) ??
                 throw new ArgumentException("Область Storage не найдена.");
         if (args is ["volume", "add", var path, .. var options])
-            return store.Add(path, OptionSize(options, "--limit") ?? long.MaxValue, OptionSize(options, "--reserve") ?? 0,
-                OptionInteger(options, "--priority") ?? 0, OptionSize(options, "--system-reserve") ?? 0);
+            return files.UserMutation(() => store.Add(path, OptionSize(options, "--limit") ?? long.MaxValue, OptionSize(options, "--reserve") ?? 0,
+                OptionInteger(options, "--priority") ?? 0, OptionSize(options, "--system-reserve") ?? 0));
         if (args is ["volume", "limit", var quotaId, var limit, .. var quotaOptions])
-            return store.Configure(Id(quotaId), Size(limit), OptionSize(quotaOptions, "--reserve"),
-                systemReserve: OptionSize(quotaOptions, "--system-reserve"));
+            return files.UserMutation(() => store.Configure(Id(quotaId), Size(limit), OptionSize(quotaOptions, "--reserve"),
+                systemReserve: OptionSize(quotaOptions, "--system-reserve")));
         if (args is ["volume", "mode", var modeId, var mode])
-            return store.Configure(Id(modeId), mode: mode switch
+            return files.UserMutation(() => store.Configure(Id(modeId), mode: mode switch
             {
                 "read-write" => StorageVolumeMode.ReadWrite,
                 "read-only" => StorageVolumeMode.ReadOnly,
                 _ => throw new ArgumentException("Укажите read-write, read-only или offline.")
-            });
+            }));
         if (args is ["volume", "remove", var removeId, "--confirm"])
         {
-            store.Remove(Id(removeId));
-            return "Пустая область исключена из конфигурации Storage.";
+            return files.UserMutation(() =>
+            {
+                store.Remove(Id(removeId));
+                return "Пустая область исключена из конфигурации Storage.";
+            });
         }
-        if (args is ["volume", "drain", var drainId, "--confirm"]) return store.Drain(Id(drainId), token);
-        if (args is ["scrub"]) return store.Scrub(cancellation: token);
-        if (args is ["scrub", "--volume", var scrubId]) return store.Scrub(Id(scrubId), token);
-        if (args is ["gc", "--temporary"]) return new { RemovedTemporaryFiles = store.CleanTemporary(token) };
+        if (args is ["volume", "drain", var drainId, "--confirm"]) return files.UserMutation(() => store.Drain(Id(drainId), token));
+        if (args is ["scrub"]) return files.UserMutation(() => store.Scrub(cancellation: token));
+        if (args is ["scrub", "--volume", var scrubId]) return files.UserMutation(() => store.Scrub(Id(scrubId), token));
+        if (args is ["gc", "--temporary"]) return files.UserMutation(() => new { RemovedTemporaryFiles = store.CleanTemporary(token) });
         if (args is ["gc", .. var gc] && gc.Contains("--dry-run") && !gc.Contains("--temporary"))
             return files.GcPlan(Option(gc.Where(value => value != "--dry-run").ToArray(), "--area"));
         if (args is ["area", "list"]) return files.Areas();
@@ -499,7 +558,7 @@ internal sealed partial class StorageControl : IDisposable
         var authorityPath = Path.Combine(data, "storage", Authority);
         if (!File.Exists(authorityPath))
             throw new IOException("Ключ управления Storage недоступен. Проверьте запуск обновлённой службы PNT и права администратора.");
-        var secret = Convert.ToBase64String(ReadAuthority(authorityPath));
+        var secret = ReadLocalAuthority(data);
         if (args is ["import", var importSource, var importDestination, .. var importOptions])
             return await Import(cert, port, secret, importSource, importDestination, importOptions, cancellation);
         var input = args switch { ["write", ..] => 1, ["sync", "restore", _] => 2, _ => 0 };
@@ -661,9 +720,11 @@ internal sealed partial class StorageControl : IDisposable
     {
         lock (gate)
         {
+            if (stopped) return;
             stopped = true;
             while (active > 0) Monitor.Wait(gate);
             store?.Dispose();
+            auditGate.Dispose();
             if (authority is not null) CryptographicOperations.ZeroMemory(authority);
         }
     }

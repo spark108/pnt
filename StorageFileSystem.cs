@@ -6,23 +6,34 @@ internal record StorageFileInfo(StorageEntry Entry, StorageVersion[] Heads, long
 internal record StorageRead(Guid Area, StorageVersion Version, byte[]? Content = null,
     StorageSystemLocalFiles.Snapshot? LocalFile = null);
 
+internal sealed class StorageAuditReadOnlyException() : IOException("PNT Storage доступен только для чтения во время аудита.");
+
 internal sealed partial class StorageFileSystem
 {
+    enum WriteAccess { User, System, Internal }
+
     readonly StorageBlockStore blocks;
     readonly string node;
     readonly System.Security.Cryptography.X509Certificates.X509Certificate2? identity;
     readonly Func<string[]> generalMembers;
     readonly Func<NodePlacement[]> nodePlacements;
     readonly StorageSystemView systemView;
+    readonly ReaderWriterLockSlim? auditGate;
+    readonly Func<bool>? auditReadOnly;
+    readonly Func<bool>? auditSystemWrites;
 
     internal StorageFileSystem(StorageBlockStore blocks, string node,
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
         Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null,
-        Func<NodePlacement[]>? placements = null)
+        Func<NodePlacement[]>? placements = null, ReaderWriterLockSlim? auditGate = null, Func<bool>? auditReadOnly = null,
+        Func<bool>? auditSystemWrites = null)
     {
         this.blocks = blocks;
         this.node = node;
         this.identity = identity;
+        this.auditGate = auditGate;
+        this.auditReadOnly = auditReadOnly;
+        this.auditSystemWrites = auditSystemWrites;
         nodePlacements = placements ?? (() => []);
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
@@ -33,17 +44,39 @@ internal sealed partial class StorageFileSystem
             meta.MarkPublishedDistributionPriorities();
             meta.BootstrapJournal(identity);
             return true;
-        });
+        }, WriteAccess.Internal);
     }
 
+    bool AuditReadOnly => auditReadOnly?.Invoke() == true;
+
+    void DemandWrite(WriteAccess access)
+    {
+        if (access != WriteAccess.Internal && AuditReadOnly &&
+            (access != WriteAccess.System || auditSystemWrites?.Invoke() != true))
+            throw new StorageAuditReadOnlyException();
+    }
+
+    T WithWriteAccess<T>(WriteAccess access, Func<T> operation)
+    {
+        auditGate?.EnterReadLock();
+        try
+        {
+            DemandWrite(access);
+            return operation();
+        }
+        finally { auditGate?.ExitReadLock(); }
+    }
+
+    internal T UserMutation<T>(Func<T> operation) => WithWriteAccess(WriteAccess.User, operation);
+
     T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index, members: generalMembers)));
-    T Change<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index =>
+    T Change<T>(Func<StorageMetadata, T> operation, WriteAccess access = WriteAccess.User) => WithWriteAccess(access, () => blocks.Metadata(index =>
     {
         using var transaction = index.Begin();
         var result = operation(new StorageMetadata(index, transaction, generalMembers));
         transaction.Commit();
         return result;
-    });
+    }));
 
     internal StorageArea[] Areas() => ReadMetadata(meta => meta.Areas());
     internal (StorageArea[] Areas, HashSet<Guid> Disabled) MountSettings() => ReadMetadata(meta => (meta.Areas(), meta.DisabledMounts()));
@@ -52,7 +85,7 @@ internal sealed partial class StorageFileSystem
         var area = meta.Area(name);
         meta.SetMount(area.Id, enabled);
         return area;
-    });
+    }, WriteAccess.Internal);
     internal StorageArea Area(string name) => ReadMetadata(meta => meta.Area(name));
     internal long UniqueBytes() => ReadMetadata(meta => meta.UniqueBytes());
     internal StorageAreaStatus[] AreaStatus() => blocks.MetadataOnReadableVolumes((index, volumes) =>
@@ -469,6 +502,9 @@ internal sealed partial class StorageFileSystem
         bool systemOwned = false)
     {
         var privileged = component is not null || systemOwned;
+        // Remotely received components can still be read and staged locally, but only this
+        // coordinator's signed publications may be saved to system during audit.
+        var access = systemOwned || component?.Publisher == node ? WriteAccess.System : WriteAccess.User;
         var minimum = 1;
         var priority = StoragePriority.Medium;
         StorageSyncTarget[] peers = [];
@@ -498,7 +534,7 @@ internal sealed partial class StorageFileSystem
             var pending = new StorageDraft(Guid.NewGuid(), area.Id, target.Parent.Id, current?.Id, target.Name, basis);
             meta.Start(pending);
             return pending;
-        });
+        }, access);
         try
         {
             using var placement = blocks.BeginFile(data, component?.Size);
@@ -511,11 +547,11 @@ internal sealed partial class StorageFileSystem
                 size = checked(size + bytes.Length);
                 if (component is not null && size > component.Size) throw new IOException("Размер компонента PNT превышает подписанный.");
                 digest?.AppendData(bytes);
-                await Place(draft, block, bytes, peers, minimum, network, token, placement, priority);
+                await Place(draft, block, bytes, peers, minimum, network, token, placement, priority, access);
                 placement.Advance(bytes.Length);
                 batch.Add(new(size - bytes.Length, bytes.Length, block.Hash));
                 if (batch.Count < 32) continue;
-                Change(meta => { meta.Stage(draft.Id, batch); return true; });
+                Change(meta => { meta.Stage(draft.Id, batch); return true; }, access);
                 batch.Clear();
             }
             if (component is not null && (size != component.Size || Convert.ToHexStringLower(digest!.GetHashAndReset()) != component.Sha256))
@@ -544,12 +580,12 @@ internal sealed partial class StorageFileSystem
                 }
                 meta.RecordVersion(draft.Area, version, identity);
                 return version;
-            });
+            }, access);
         }
         catch
         {
             // Cleanup must not replace the original error (for example ENOSPC).
-            try { Change(meta => { meta.Abandon(draft.Id); return true; }); }
+            try { Change(meta => { meta.Abandon(draft.Id); return true; }, WriteAccess.Internal); }
             catch (Microsoft.Data.Sqlite.SqliteException) { }
             throw;
         }

@@ -21,8 +21,9 @@ static class WindowsMountChecks
             using var cert = Certificate.Load(Path.Combine(sandbox.FullName, "node.pfx"));
             using var metadata = new Store(Path.Combine(sandbox.FullName, "node.db"));
             var localFiles = PrepareLocalProjection(sandbox.FullName);
+            var frozen = false;
             using var core = new StorageControl(sandbox.FullName, Certificate.Id(cert), cert, installationDirectory: sandbox.FullName,
-                systemLocalFiles: localFiles);
+                systemLocalFiles: localFiles, auditReadOnly: () => frozen);
             var network = new StorageNetwork(metadata, cert);
             core.Start(default);
             var areas = core.UseFiles(files => files.Areas(), default);
@@ -56,6 +57,7 @@ static class WindowsMountChecks
             CheckHiddenNames(folder);
             CheckLinks(general.Path + "\\", sandbox.FullName, folder, second);
             CheckPriorities(folder);
+            CheckAuditMode(folder, freeze => core.ChangeAuditState(() => frozen = freeze));
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
@@ -78,6 +80,38 @@ static class WindowsMountChecks
             Console.WriteLine("PASS: native WinFsp writes, file and directory metadata, pool size, system protection and version inspection through file handles.");
         }
         finally { sandbox.Delete(recursive: true); }
+    }
+
+    static void CheckAuditMode(string folder, Action<bool> freeze)
+    {
+        var path = Path.Combine(folder, "audit.txt");
+        File.WriteAllText(path, "original");
+        using (var existing = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, bufferSize: 1))
+        {
+            freeze(true);
+            try
+            {
+                Denied(() => existing.WriteByte(0));
+                Denied(() => File.Create(Path.Combine(folder, "audit-denied.txt")).Dispose());
+                using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                if (reader.ReadToEnd() != "original")
+                    throw new Exception("WinFsp audit changed existing data or blocked reads.");
+            }
+            finally { freeze(false); }
+            existing.Position = 0;
+            existing.WriteByte((byte)'O');
+            existing.Flush();
+        }
+        if (File.ReadAllText(path) != "Original") throw new Exception("WinFsp remained read-only after audit.");
+        File.Delete(path);
+        Console.WriteLine("PASS: native WinFsp audit blocks existing handles and resumes writes on the same mount.");
+
+        static void Denied(Action write)
+        {
+            try { write(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+            throw new Exception("WinFsp accepted a write during audit.");
+        }
     }
 
     static StorageSystemLocalFiles PrepareLocalProjection(string root)

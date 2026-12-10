@@ -30,6 +30,8 @@ internal sealed partial class StorageBlockStore : IDisposable
     readonly StorageIndex index;
     readonly ReaderWriterLockSlim layout = new();
     readonly object accounting = new();
+    readonly ReaderWriterLockSlim? auditGate;
+    readonly Func<bool>? auditReadOnly;
     readonly object[] blocks = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
     readonly Dictionary<Guid, Volume> volumes = [];
     readonly SemaphoreSlim detaching = new(1);
@@ -79,13 +81,16 @@ internal sealed partial class StorageBlockStore : IDisposable
     }
 
     internal StorageBlockStore(string metadata, string mountRoot, string node,
-        long metadataReserve = DefaultMetadataReserve, CancellationToken cancellation = default)
+        long metadataReserve = DefaultMetadataReserve, CancellationToken cancellation = default, ReaderWriterLockSlim? auditGate = null,
+        Func<bool>? auditReadOnly = null)
     {
         if (metadataReserve < 0) throw new ArgumentOutOfRangeException(nameof(metadataReserve));
         this.metadata = Path.GetFullPath(metadata);
         this.mountRoot = Path.GetFullPath(mountRoot);
         this.node = node;
         this.metadataReserve = metadataReserve;
+        this.auditGate = auditGate;
+        this.auditReadOnly = auditReadOnly;
         var parent = Path.GetDirectoryName(this.metadata)!;
         StorageDisk.CheckPath(parent);
         Directory.CreateDirectory(this.metadata);

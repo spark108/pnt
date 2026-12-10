@@ -52,6 +52,7 @@ internal sealed class StorageMountedFile : IDisposable
         lock (gate)
         {
             token.ThrowIfCancellationRequested();
+            if (core.AuditReadOnly) throw new StorageAuditReadOnlyException();
             if (append) offset = size;
             if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
             if (constrained) count = (int)Math.Min(count, Math.Max(0, size - offset));
@@ -104,6 +105,7 @@ internal sealed class StorageMountedFile : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         lock (gate)
         {
+            if (core.AuditReadOnly) throw new StorageAuditReadOnlyException();
             if (length == size) return;
             originalEnd = Math.Min(originalEnd, length);
             segments.RemoveAll(segment => segment.Start >= length);

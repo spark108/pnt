@@ -108,6 +108,7 @@ static class StorageChecks
             return;
         }
         await CheckDefaultVolume(root);
+        await CheckAuditFreeze(root);
         await CheckPinnedEvacuation(root);
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         await CheckFileCoverage(root);
@@ -631,6 +632,76 @@ static class StorageChecks
         using var restarted = new StorageBlockStore(metadata, mount, "balance", 0);
         Require(restarted.BalanceMode() == "priority", "The local balance mode was lost on restart.");
         Console.WriteLine("PASS: local volume affinity, free-space balancing, deduplication and file reservations.");
+    }
+
+    static async Task CheckAuditFreeze(string root)
+    {
+        var data = Directory.CreateDirectory(Path.Combine(root, "audit-data")).FullName;
+        var installation = Directory.CreateDirectory(Path.Combine(root, "audit-installation")).FullName;
+        using var identity = Certificate.Load(Path.Combine(data, "node.pfx"));
+        using var db = new Store(Path.Combine(data, "pnt.db"));
+        var node = Certificate.Id(identity);
+        var frozen = false;
+        var systemAuthorized = false;
+        using var core = new StorageControl(data, node, identity, installationDirectory: installation,
+            auditReadOnly: () => frozen, auditSystemWrites: () => systemAuthorized);
+        var authority = StorageControl.ReadLocalAuthority(data);
+        var invalidAuthority = (authority[0] == 'A' ? "B" : "A") + authority[1..];
+        Require(core.HasLocalAuthority(authority) && !core.HasLocalAuthority(invalidAuthority) && !core.HasLocalAuthority(null),
+            "Local audit authority did not verify against the protected Storage credential.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var network = new StorageNetwork(db, identity);
+        var ftp = new FtpStorage(core, network);
+        const string path = "/audit.bin";
+        var published = await core.UseFilesAsync(files => files.Write("general", path, new MemoryStream([1, 2, 3]), null, token), token);
+        var opened = core.UseFiles(files => files.Open("general", path), token);
+        using var mounted = new StorageMountedFile(core, network, "general", opened, token);
+        mounted.Resize(1);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stream = new DelayedRead([], resume.Task);
+        var inFlight = core.UseFilesAsync(files => files.Write("general", path, stream, published.Id, token), token);
+        Require(!core.AuditReady(token), "Ready-mode Storage confirmed an audit freeze.");
+        core.ChangeAuditState(() => frozen = true);
+        Require(core.AuditReady(token), "Storage did not confirm its applied audit with a metadata read.");
+        resume.SetResult();
+
+        await Denied(() => inFlight);
+        await Denied(() => ftp.Transfer("general", path, new MemoryStream([4]), 0, upload: true, token));
+        await Denied(() => core.PublishSystem(StorageSystemWriter.Configuration, "/etc/pnt/audit/node.json", Stream.Null, token));
+        DeniedSync(() => mounted.Flush());
+        DeniedSync(() => ftp.Rename("general", path, "/audit-renamed.bin", token));
+        DeniedSync(() => core.UseFiles(files => files.SetPriority("general", path, StoragePriority.Low), token));
+        DeniedSync(() => core.UseFiles(files => files.Import(StorageMetadata.General, "untrusted", "untrusted", [], []), token));
+
+        using var readback = new MemoryStream();
+        await ftp.Transfer("general", path, readback, 0, upload: false, token);
+        Require(readback.ToArray().SequenceEqual(new byte[] { 1, 2, 3 }) &&
+            core.UseFiles(files => files.Open("general", path).Version.Id, token) == published.Id,
+            "Audit changed the published version or blocked reading.");
+
+        core.ChangeAuditState(() => systemAuthorized = true);
+        await core.PublishSystem(StorageSystemWriter.Configuration, "/etc/pnt/audit/node.json", new MemoryStream([1]), token);
+        await Denied(() => core.UseFilesAsync(files => files.Write("general", "/forbidden", Stream.Null, null, token), token));
+        core.ChangeAuditState(() => frozen = false);
+        await ftp.Transfer("general", path, new MemoryStream([4]), 0, upload: true, token);
+        Require(core.UseFiles(files => files.Open("general", path).Version.Size, token) == 1,
+            "Writes did not resume when audit ended.");
+        Console.WriteLine("PASS: audit freeze across open and in-flight writes, FTPS, journal imports, and authorized system publication.");
+
+        static async Task Denied(Func<Task> write)
+        {
+            try { await write(); }
+            catch (StorageAuditReadOnlyException) { return; }
+            throw new Exception("A write bypassed the Storage audit freeze.");
+        }
+
+        static void DeniedSync(Action write)
+        {
+            try { write(); }
+            catch (StorageAuditReadOnlyException) { return; }
+            throw new Exception("A write bypassed the Storage audit freeze.");
+        }
     }
 
     static async Task CheckMountedWrites(StorageControl core, StorageNetwork network, CancellationToken token)

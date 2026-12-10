@@ -14,7 +14,7 @@ internal sealed partial class StorageNetwork
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
             do
             {
-                if (!core.IsConfigured) continue;
+                if (!core.IsConfigured || core.AuditReadOnly) continue;
                 try
                 {
                     var nodes = core.UseFiles(files => files.SyncTargets().Select(peer => peer.Node).Distinct().ToArray(), token);
@@ -40,7 +40,7 @@ internal sealed partial class StorageNetwork
         {
             do
             {
-                if (!core.IsConfigured) continue;
+                if (!core.IsConfigured || core.AuditReadOnly) continue;
                 using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
                 budget.CancelAfter(TimeSpan.FromSeconds(12));
                 try

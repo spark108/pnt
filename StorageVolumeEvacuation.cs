@@ -11,22 +11,28 @@ internal sealed partial class StorageBlockStore
         await detaching.WaitAsync(token);
         try
         {
-            layout.EnterWriteLock();
+            auditGate?.EnterReadLock();
             try
             {
-                var source = Find(id);
-                if (source.Config.Mode == StorageVolumeMode.Offline) return source.Config;
-                if (!source.Config.DetachRequested)
+                if (auditReadOnly?.Invoke() == true) throw new StorageAuditReadOnlyException();
+                layout.EnterWriteLock();
+                try
                 {
-                    var draining = source.Config with { Mode = StorageVolumeMode.Draining, DetachRequested = true };
-                    index.Save(draining);
-                    source.Config = draining;
-                    source.DrainCursor = null;
-                    // Recover any finished block that reached disk before its index commit.
-                    TryRecover(source, verify: false, token);
+                    var source = Find(id);
+                    if (source.Config.Mode == StorageVolumeMode.Offline) return source.Config;
+                    if (!source.Config.DetachRequested)
+                    {
+                        var draining = source.Config with { Mode = StorageVolumeMode.Draining, DetachRequested = true };
+                        index.Save(draining);
+                        source.Config = draining;
+                        source.DrainCursor = null;
+                        // Recover any finished block that reached disk before its index commit.
+                        TryRecover(source, verify: false, token);
+                    }
                 }
+                finally { layout.ExitWriteLock(); }
             }
-            finally { layout.ExitWriteLock(); }
+            finally { auditGate?.ExitReadLock(); }
             return await EvacuateVolume(id, token, placeRemote);
         }
         finally { detaching.Release(); }
@@ -35,7 +41,13 @@ internal sealed partial class StorageBlockStore
     internal async Task ResumeVolumeDrains(CancellationToken token,
         Func<Guid, StorageBlockId, byte[], CancellationToken, Task>? placeRemote = null)
     {
-        RetryRecovery(token);
+        auditGate?.EnterReadLock();
+        try
+        {
+            if (auditReadOnly?.Invoke() == true) return;
+            RetryRecovery(token);
+        }
+        finally { auditGate?.ExitReadLock(); }
         await detaching.WaitAsync(token);
         try
         {
@@ -54,13 +66,19 @@ internal sealed partial class StorageBlockStore
                     (block, bytes, cancellation) => placeRemote(id, block, bytes, cancellation));
             }
 
-            layout.EnterWriteLock();
+            auditGate?.EnterReadLock();
             try
             {
-                foreach (var volume in volumes.Values.Where(item => item.Config.DetachRequested))
-                    FinishEvacuation(volume);
+                if (auditReadOnly?.Invoke() == true) return;
+                layout.EnterWriteLock();
+                try
+                {
+                    foreach (var volume in volumes.Values.Where(item => item.Config.DetachRequested))
+                        FinishEvacuation(volume);
+                }
+                finally { layout.ExitWriteLock(); }
             }
-            finally { layout.ExitWriteLock(); }
+            finally { auditGate?.ExitReadLock(); }
         }
         finally { detaching.Release(); }
     }
@@ -91,11 +109,24 @@ internal sealed partial class StorageBlockStore
                 token.ThrowIfCancellationRequested();
                 try
                 {
-                    var bytes = EvacuateLocally(location, token);
+                    byte[]? bytes;
+                    auditGate?.EnterReadLock();
+                    try
+                    {
+                        if (auditReadOnly?.Invoke() == true) break;
+                        bytes = EvacuateLocally(location, token);
+                    }
+                    finally { auditGate?.ExitReadLock(); }
                     if (bytes is null) continue;
                     if (placeRemote is null) throw new IOException("Нет подтверждённой копии блока на другом томе или узле.");
                     await placeRemote(location.Block, bytes, token);
-                    RemoveAfterTransfer(location);
+                    auditGate?.EnterReadLock();
+                    try
+                    {
+                        if (auditReadOnly?.Invoke() == true) break;
+                        RemoveAfterTransfer(location);
+                    }
+                    finally { auditGate?.ExitReadLock(); }
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
                 {
@@ -107,14 +138,20 @@ internal sealed partial class StorageBlockStore
         }
         finally
         {
-            layout.EnterWriteLock();
+            auditGate?.EnterReadLock();
             try
             {
-                var volume = Find(id);
-                volume.Detaching = false;
-                FinishEvacuation(volume);
+                var frozen = auditReadOnly?.Invoke() == true;
+                layout.EnterWriteLock();
+                try
+                {
+                    var volume = Find(id);
+                    volume.Detaching = false;
+                    if (!frozen) FinishEvacuation(volume);
+                }
+                finally { layout.ExitWriteLock(); }
             }
-            finally { layout.ExitWriteLock(); }
+            finally { auditGate?.ExitReadLock(); }
         }
         return Metadata(_ => Find(id).Config);
     }

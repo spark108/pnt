@@ -126,7 +126,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                 case "hello" when call.Hashes.Length == 0:
                     var areas = core.UseFiles(files => files.AreasFor(call.Sender).Take(256).ToArray(), token);
                     if (areas.Length == 0) throw new UnauthorizedAccessException("Узел не допущен к областям Storage.");
-                    var writable = core.UseFiles(files => files.SyncTargets().Where(peer => peer.Node == call.Sender)
+                    var writable = core.AuditReadOnly ? [] : core.UseFiles(files => files.SyncTargets().Where(peer => peer.Node == call.Sender)
                         .Select(peer => peer.Area).ToArray(), token);
                     var space = writable.Length == 0 ? null : core.LocalPoolSpace(token);
                     await Send("storage-hello", new StoragePeerInfo(Protocol, areas, space, writable, PriorityMetadata: true));
