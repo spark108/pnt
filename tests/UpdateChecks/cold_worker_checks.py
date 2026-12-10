@@ -23,7 +23,7 @@ def shell_path(path):
 
 
 class ColdWorkerChecks(unittest.TestCase):
-    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure=""):
+    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure="", inventory=False):
         with tempfile.TemporaryDirectory(prefix="pnt-cold-worker-") as directory:
             root = Path(directory)
             fixture = shell_path(root)
@@ -45,6 +45,7 @@ class ColdWorkerChecks(unittest.TestCase):
             for name in ("runtime_packages", "runtime_installed"):
                 script = function(script, name, "    :")
             script = function(script, "debian_target", "    echo linux-x64-debian13")
+            script = function(script, "launch_operation", '    action=$1; shift\n    /bin/sh "$SCRIPT_DIR/pnt.sh" _worker "$action" cold-test "$@"')
             script = function(script, "publish_source", """
     [ "$1" = "$REVISION" ] && [ -f "$SCRIPT_DIR/deploy/pnt.service" ] || return 1
     mkdir -p "$TEMP_DIR/build"
@@ -54,6 +55,7 @@ class ColdWorkerChecks(unittest.TestCase):
             (root / "source-tree/deploy/pnt.service").write_text("new unit")
             (root / "unit").write_text("old unit")
             (root / "configuration").write_text("signed configuration")
+            (root / "inventory").write_text("fixture inventory")
             (root / "active").write_text("active" if active else "inactive")
 
             def executable(relative, body):
@@ -62,13 +64,27 @@ class ColdWorkerChecks(unittest.TestCase):
                 path.chmod(0o755)
 
             executable("commands/git", r"""
-case "$3" in
+if [ "$1" = init ]; then
+    while [ "$#" -gt 1 ]; do shift; done
+    mkdir -p "$1"
+    exit 0
+fi
+if [ "$1" = --no-replace-objects ]; then shift; fi
+directory=$2
+shift 2
+while [ "$1" = -c ]; do shift 2; done
+case "$1" in
     status) ;;
     rev-parse)
-        if [ "$4" = --show-toplevel ]; then printf '%s\n' "$2"; else echo "$REVISION"; fi ;;
+        if [ "$2" = --show-toplevel ]; then printf '%s\n' "$directory"; else echo "$REVISION"; fi ;;
+    fetch)
+        [ "$5" = "$FIXTURE/source" ] && [ "$6" = "$REVISION:refs/heads/pnt-cold" ]
+        [ -d "$directory" ]
+        echo local-cold-fetch >> "$TRACE" ;;
     archive)
-        [ "${5#--output=}" != "$5" ] && [ "$6" = "$REVISION" ]
-        tar -cf "${5#--output=}" -C "$FIXTURE/source-tree" . ;;
+        [ "${3#--output=}" != "$3" ] && [ "$4" = "$REVISION" ]
+        case "$directory" in */cold-source.git) echo retained-archive >> "$TRACE" ;; esac
+        tar -cf "${3#--output=}" -C "$FIXTURE/source-tree" . ;;
     *) echo "unexpected git $*" >> "$TRACE"; exit 45 ;;
 esac
 """)
@@ -109,6 +125,10 @@ echo "unexpected old $*" >> "$TRACE"; exit 48
             executable("candidate", """
 if [ "$1" = --version ]; then echo "1.1.0+$REVISION"; exit 0; fi
 echo "candidate $*" >> "$TRACE"
+if [ "$1:$2:$3" = node:coordinator:migrate ]; then
+    [ "$4" = "$FIXTURE/inventory" ] || exit 96
+    exit 63
+fi
 [ "$1" = _coordinator-bootstrap ] || exit 49
 case "$2" in
     verify) [ "$3" = "$REVISION" ] && [ "$FAILURE" != verify ] ;;
@@ -119,6 +139,7 @@ case "$2" in
         echo "$BOOTSTRAP" ;;
     *)
         [ "$2" = "$REVISION" ]
+        [ "$3" = --source ] && [ -d "$4" ] && [ "${4##*/}" = cold-source.git ]
         [ "$FAILURE" != bootstrap ]
         echo "$BOOTSTRAP" ;;
 esac
@@ -144,15 +165,18 @@ esac
                 arguments.extend((f"{fixture}/package.tar.gz", digest))
             env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", PNT_INVOKER="root",
                        REVISION=REVISION, BOOTSTRAP=bootstrap, FAILURE=failure)
+            action = (["update", "--cold", "--cold-inventory", f"{fixture}/inventory"] if inventory else
+                      ["_worker", "update", "cold-test", *arguments])
             result = subprocess.run(
                 [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
-                 "sh", f"{fixture}/source/pnt.sh", "_worker", "update", "cold-test", *arguments],
+                 "sh", f"{fixture}/source/pnt.sh", *action],
                 env=env, timeout=30, capture_output=True, text=True,
             )
             log_path = root / "operations/cold-test.log"
             self.assertTrue(log_path.exists(), result.stdout + result.stderr)
             log = log_path.read_text(encoding="utf-8")
-            self.assertEqual(result.returncode, int((root / "operations/cold-test.result").read_text()), log)
+            worker_code = int((root / "operations/cold-test.result").read_text())
+            self.assertEqual(worker_code, 0 if inventory else result.returncode, log)
             events = (root / "trace").read_text().splitlines()
             self.assertFalse(any("unexpected" in event or "update announce" in event for event in events), events)
             installed = (root / "app/pnt").read_bytes()
@@ -182,16 +206,28 @@ esac
                 else:
                     self.assertIn("systemctl stop pnt.service", events)
             else:
-                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(result.returncode, 63 if inventory else 0, log)
                 self.assertEqual(installed, staged)
                 self.assertEqual((root / "unit").read_text(), "new unit")
                 startup = events.index("systemctl start pnt.service")
                 prepare = f"import {REVISION} {fixture}/configuration" if follower else REVISION
+                if follower:
+                    prepare_event = f"candidate _coordinator-bootstrap {prepare}"
+                else:
+                    prepare_event, = [event for event in events if
+                                      event.startswith(f"candidate _coordinator-bootstrap {prepare} --source ") and
+                                      event.endswith("/cold-source.git")]
+                    self.assertLess(events.index("local-cold-fetch"), events.index("retained-archive"))
+                    self.assertLess(events.index("retained-archive"), events.index(prepare_event))
                 if package:
                     self.assertNotIn("publish", events)
                     self.assertLess(events.index("verify-complete"), startup)
-                self.assertLess(events.index(f"candidate _coordinator-bootstrap {prepare}"), startup)
-                self.assertLess(startup, events.index(f"candidate _coordinator-bootstrap verify {REVISION}"))
+                self.assertLess(events.index(prepare_event), startup)
+                verified = events.index(f"candidate _coordinator-bootstrap verify {REVISION}")
+                self.assertLess(startup, verified)
+                if inventory:
+                    self.assertLess(verified, events.index(f"candidate node coordinator migrate {fixture}/inventory"))
+                    self.assertFalse(any("rollback" in event for event in events))
             if not failure or failure == "reload":
                 self.assertFalse(recovery)
 
@@ -200,6 +236,9 @@ esac
 
     def test_coordinator_prepared_before_start_and_verified_after(self):
         self.run_worker()
+
+    def test_inventory_submission_failure_preserves_activated_coordinator(self):
+        self.run_worker(inventory=True)
 
     def test_follower_imports_assignment_before_start(self):
         self.run_worker(follower=True, bootstrap="existing")

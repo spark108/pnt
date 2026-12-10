@@ -168,10 +168,12 @@ static class App
             var migration = new CoordinatorMigration(local, identity);
             migration.Start();
             var rollout = new CoordinatorRolloutRuntime(local, identity);
+            var coldMigration = new CoordinatorColdMigration(local, identity);
             using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
                 installationDirectory: InstallationDirectory, auditReadOnly: () => migration.ReadOnly || rollout.ReadOnly,
                 auditSystemWrites: () => migration.SystemWrites);
-            var service = new Service(local, identity) { Storage = storage, Migration = migration, Rollout = rollout };
+            var service = new Service(local, identity) { Storage = storage, Migration = migration, Rollout = rollout,
+                ColdMigration = coldMigration };
             if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(service, diagnostics);
             else await service.Run();
             return 0;
@@ -190,10 +192,25 @@ static class App
         {
             case ["node", "coordinator", "status", .. var statusOptions]:
                 var coordinator = CoordinatorState.Load(db)?.Configuration;
+                var coldPlan = CoordinatorColdMigration.Load(db);
                 if (coordinator is not null && CoordinatorRolloutRuntime.LocalMode(db) is { } mode)
                     coordinator = coordinator with { Mode = mode };
+                if (coordinator?.Mode == CoordinatorState.Audit && coldPlan?.Phase == "audit-administrator")
+                    coordinator = coordinator with { Mode = "audit-administrator" };
                 if (statusOptions.Contains("--json"))
-                    Console.WriteLine(JsonSerializer.Serialize(coordinator, Json));
+                {
+                    var status = JsonSerializer.SerializeToNode(coordinator, Json);
+                    if (status is not null && coldPlan is not null)
+                        status["coldMigration"] = JsonSerializer.SerializeToNode(new
+                        {
+                            coldPlan.Id, coldPlan.Phase, coldPlan.Release, coldPlan.Detail,
+                            members = coldPlan.Members.Select(member => new
+                            {
+                                member.Entry.Node, member.Entry.Target, member.Phase, member.CleanupPending
+                            })
+                        }, Json);
+                    Console.WriteLine(status?.ToJsonString(Json) ?? "null");
+                }
                 else if (coordinator is null)
                     Console.WriteLine("Переход на координаторов ещё не начат.");
                 else
@@ -204,6 +221,28 @@ static class App
                         {
                             member.Node, db.Resolve(member.Node)?.Name ?? "—", member.Priority.ToString(), member.Parent ?? "—"
                         }));
+                    if (coldPlan is not null)
+                    {
+                        Console.WriteLine($"Холодный переход {coldPlan.Id:N}. Этап {coldPlan.Phase}.");
+                        CliOutput.Table(["ID", "Платформа", "Состояние"], coldPlan.Members.Select(member =>
+                            new CliCell[] { member.Entry.Node, member.Entry.Target,
+                                member.CleanupPending ? $"{member.Phase} (ожидает очистки)" : member.Phase }));
+                        if (coldPlan.Detail is not null) Console.WriteLine(coldPlan.Detail);
+                    }
+                }
+                break;
+            case ["node", "coordinator", "migrate", var inventoryFile]:
+                LocalAccess.DemandAdministrator();
+                using (var input = File.OpenRead(inventoryFile))
+                {
+                    if (input.Length > 1024 * 1024) throw new IOException("Файл SSH-списка слишком большой.");
+                    var inventory = JsonSerializer.Deserialize<ColdInventoryEntry[]>(input, Json)
+                        ?? throw new ArgumentException("SSH-список участников пуст.");
+                    var reply = await CoordinatorMigration.Request(cert, new Message(CoordinatorColdMigration.Request,
+                        Secret: StorageControl.ReadLocalAuthority(Dir), StoreData: JsonSerializer.SerializeToElement(inventory, Json)),
+                        TimeSpan.FromSeconds(20));
+                    var plan = reply.StoreData?.Deserialize<Guid>(Json) ?? throw new IOException("Служба не вернула ID миграции.");
+                    Console.WriteLine($"Координатор принял холодный переход {plan:N}.");
                 }
                 break;
             case ["node", "coordinator", "export", var recipient, var assignment]:

@@ -26,6 +26,8 @@ Usage: sudo ./pnt.sh <command>
   update --cold [--coordinator-config FILE]
                           Update an already stopped node from the local Git checkout
                           and initialize or import its coordinator assignment
+  update --cold --cold-inventory FILE
+                          Initialize the first coordinator and submit its follower inventory
   update --cold --coordinator-config FILE --package FILE --revision SHA --sha256 DIGEST
                           Update an already stopped follower from a verified local kit
   update --check          Check GitHub without installing or stopping the service
@@ -357,7 +359,18 @@ prepare_cold_source() {
     step 'Зависимости Debian и QUIC установлены' install_dependencies
     if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
     snapshot=$TEMP_DIR/source.tar
-    as_invoker git -C "$SCRIPT_DIR" archive --format=tar --output="$snapshot" "$RELEASE_COMMIT"
+    archive_source=$SCRIPT_DIR
+    if [ -z "$COLD_CONFIG" ]; then
+        COLD_SOURCE_REPOSITORY=$TEMP_DIR/cold-source.git
+        as_invoker git init --quiet --bare --template= --object-format=sha1 "$COLD_SOURCE_REPOSITORY"
+        as_invoker git --no-replace-objects -C "$COLD_SOURCE_REPOSITORY" -c protocol.file.allow=always \
+            -c fetch.unpackLimit=1 -c fetch.fsckObjects=true fetch --depth=1 --no-tags -- \
+            "$SCRIPT_DIR" "$RELEASE_COMMIT:refs/heads/pnt-cold"
+        saved_revision=$(as_invoker git --no-replace-objects -C "$COLD_SOURCE_REPOSITORY" rev-parse --verify 'refs/heads/pnt-cold^{commit}')
+        [ "$saved_revision" = "$RELEASE_COMMIT" ] || die 'The staged Git snapshot does not match the cold update SHA.'
+        archive_source=$COLD_SOURCE_REPOSITORY
+    fi
+    as_invoker git --no-replace-objects -C "$archive_source" archive --format=tar --output="$snapshot" "$RELEASE_COMMIT"
     SCRIPT_DIR=$TEMP_DIR/source
     as_invoker mkdir -m 700 "$SCRIPT_DIR"
     as_invoker tar --no-same-owner --no-same-permissions -xf "$snapshot" -C "$SCRIPT_DIR"
@@ -384,7 +397,7 @@ prepare_cold_bootstrap() {
     if [ -n "$COLD_CONFIG" ]; then
         bootstrap_result=$("$BIN" _coordinator-bootstrap import "$RELEASE_COMMIT" "$COLD_CONFIG")
     else
-        bootstrap_result=$("$BIN" _coordinator-bootstrap "$RELEASE_COMMIT")
+        bootstrap_result=$("$BIN" _coordinator-bootstrap "$RELEASE_COMMIT" --source "$COLD_SOURCE_REPOSITORY")
     fi
     case "$bootstrap_result" in
         prepared|existing) COLD_BOOTSTRAP=$bootstrap_result ;;
@@ -748,6 +761,7 @@ worker() {
     KIT_DIR=''
     RELEASE_COMMIT=$COLD_REVISION
     COLD_BOOTSTRAP=unprepared
+    COLD_SOURCE_REPOSITORY=''
     COLD_START_ATTEMPTED=0
     COLD_PRESERVE=0
     COLD_RECOVERY=''
@@ -958,14 +972,19 @@ case "$command_name" in
                 exit $?
             fi
             config=''
+            inventory=''
             if [ "$#" -eq 3 ] && [ "$2" = --coordinator-config ]; then
                 config=$(realpath -e -- "$3")
                 [ -f "$config" ] || die 'Specify a coordinator configuration file.'
+            elif [ "$#" -eq 3 ] && [ "$2" = --cold-inventory ]; then
+                inventory=$(realpath -e -- "$3")
+                [ -f "$inventory" ] && [ -r "$inventory" ] || die 'Specify a readable cold migration inventory file.'
             else
-                [ "$#" -eq 1 ] || die 'Use update --cold [--coordinator-config FILE].'
+                [ "$#" -eq 1 ] || die 'Use update --cold [--coordinator-config FILE | --cold-inventory FILE].'
             fi
             revision=$(cold_checkout_revision)
             launch_operation update --cold "$revision" "$config"
+            if [ -n "$inventory" ]; then exec "$BIN" node coordinator migrate "$inventory"; fi
             exit $?
         fi
         if [ "$#" -eq 3 ] && [ "$1" = --local-only ] && [ "$2" = --package ]; then

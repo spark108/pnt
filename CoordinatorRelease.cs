@@ -12,6 +12,12 @@ internal static class CoordinatorRelease
 {
     const string Repository = "https://github.com/spark108/pnt.git";
     const string MasterReference = "https://api.github.com/repos/spark108/pnt/git/ref/heads/master";
+    const string ColdSourceRef = "refs/heads/pnt-cold";
+    static readonly string[] GitRepositoryEnvironment =
+    [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_INDEX_FILE", "GIT_SHALLOW_FILE", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"
+    ];
     static readonly TimeSpan BuildTimeout = TimeSpan.FromMinutes(20);
     static readonly string[] WindowsTargets = ["win-x64", "win-arm64"];
     static readonly string[] WindowsFiles = ["pnt.exe", "pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1", "revision"];
@@ -243,6 +249,115 @@ internal static class CoordinatorRelease
         }
     }
 
+    static string ColdSourceRoot(string dataDirectory) => Path.Combine(Path.GetFullPath(dataDirectory), "storage", "cold-sources");
+
+    internal static async Task RetainColdSource(string dataDirectory, string revision, string sourceRepository, CancellationToken token)
+    {
+        RequireRevision(revision);
+        var source = Path.GetFullPath(sourceRepository);
+        var incomingDirectory = Path.Combine(source, "objects", "pack");
+        StorageDisk.CheckPath(incomingDirectory);
+        var files = Directory.EnumerateFiles(incomingDirectory, "*.pack").Take(2).ToArray();
+        if (files.Length != 1 || Path.GetFileName(files[0]) is not { Length: 50 } name ||
+            !name.StartsWith("pack-", StringComparison.Ordinal) || !UpdateRollout.Revision(name[5..^5]) ||
+            (File.GetAttributes(files[0]) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Исходники холодного обновления должны содержать один Git pack согласованной ревизии.");
+
+        var data = Path.GetFullPath(dataDirectory);
+        StorageDisk.CheckPath(data);
+        var storage = Directory.CreateDirectory(Path.Combine(data, "storage")).FullName;
+        StorageDisk.ProtectDirectory(storage);
+        var root = Directory.CreateDirectory(ColdSourceRoot(data)).FullName;
+        StorageDisk.ProtectDirectory(root);
+        var retained = Path.Combine(root, revision);
+        if (Directory.Exists(retained))
+        {
+            await VerifyRetainedSource(retained, revision, token);
+            return;
+        }
+
+        var work = Directory.CreateDirectory(Path.Combine(root, ".import-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            StorageDisk.ProtectDirectory(work.FullName);
+            await Git(work.FullName, token, ["init", "--bare", "--quiet", "--template=", "--object-format=sha1"]);
+            // Only copy Git object data. The caller's config, refs, hooks and alternates
+            // never become part of the root-owned source used to build the next package.
+            var pack = Path.Combine(work.FullName, "objects", "pack", name);
+            await using (var input = File.OpenRead(files[0]))
+            await using (var output = new FileStream(pack, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await input.CopyToAsync(output, token);
+                output.Flush(flushToDisk: true);
+            }
+            using (var shallow = new FileStream(Path.Combine(work.FullName, "shallow"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                shallow.Write(Encoding.ASCII.GetBytes(revision + "\n"));
+                shallow.Flush(flushToDisk: true);
+            }
+            await Git(work.FullName, token, ["-c", "core.fsync=all", "index-pack", "--strict", pack]);
+            await Git(work.FullName, token, ["-c", "core.fsync=all", "update-ref", ColdSourceRef, revision]);
+            await VerifyRetainedSource(work.FullName, revision, token);
+            try { StorageDisk.Publish(work.FullName, retained); }
+            catch (IOException) when (Directory.Exists(retained))
+            {
+                await VerifyRetainedSource(retained, revision, token);
+            }
+            StorageDisk.SyncDirectory(root);
+        }
+        finally { if (Directory.Exists(work.FullName)) RemoveTemporary(work); }
+    }
+
+    static async Task VerifyRetainedSource(string repository, string revision, CancellationToken token)
+    {
+        StorageDisk.CheckPath(repository);
+        var actual = await Git(repository, token, ["rev-parse", "--verify", ColdSourceRef + "^{commit}"]);
+        if (actual != revision) throw new InvalidDataException("Git-исходники холодного обновления не соответствуют согласованной ревизии.");
+        await Git(repository, token, ["fsck", "--full", "--strict", "--no-reflogs"]);
+    }
+
+    internal static void RemoveColdSource(string dataDirectory, string revision)
+    {
+        RequireRevision(revision);
+        var root = ColdSourceRoot(dataDirectory);
+        var source = Path.Combine(root, revision);
+        if (!Directory.Exists(source)) return;
+        StorageDisk.CheckPath(source);
+        DeleteBuildDirectory(source);
+        StorageDisk.SyncDirectory(root);
+    }
+
+    internal static async Task<string?> TryCheckoutRetainedSource(string dataDirectory, string revision, string workDirectory,
+        CancellationToken token)
+    {
+        RequireRevision(revision);
+        var retained = Path.Combine(ColdSourceRoot(dataDirectory), revision);
+        if (!Directory.Exists(retained)) return null;
+        var source = Directory.CreateDirectory(Path.Combine(workDirectory, "retained-source-" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            await VerifyRetainedSource(retained, revision, token);
+            await Git(source.FullName, token, ["init", "--quiet", "--template=", "--object-format=sha1"]);
+            await Git(source.FullName, token, ["-c", "protocol.file.allow=always", "-c", "fetch.fsckObjects=true",
+                "fetch", "--depth", "1", "--no-tags", "--", retained, revision]);
+            await CheckoutFetchHead(source.FullName, revision, token);
+            return source.FullName;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            Console.Error.WriteLine("pnt: локальные исходники холодного обновления: " + error.Message);
+            RemoveTemporary(source);
+            return null;
+        }
+    }
+
+    static async Task CheckoutFetchHead(string directory, string revision, CancellationToken token)
+    {
+        var actual = await Git(directory, token, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+        if (actual != revision) throw new IOException("Полученная Git-ревизия PNT не совпала с планом.");
+        await Git(directory, token, ["-c", "advice.detachedHead=false", "checkout", "--detach", revision]);
+    }
+
     internal static async Task<(string Path, string Digest)?> BuildLocal(string revision, string target, string destination, CancellationToken token)
     {
         RequireTarget(revision, target);
@@ -253,12 +368,14 @@ internal static class CoordinatorRelease
         try
         {
             destination = Path.GetFullPath(destination);
-            var source = work.CreateSubdirectory("source").FullName;
-            await Run(Tool("git"), ["init", "--quiet"], source, budget.Token);
-            await Run(Tool("git"), ["fetch", "--depth", "1", "--no-tags", Repository, revision], source, budget.Token);
-            await Run(Tool("git"), ["-c", "advice.detachedHead=false", "checkout", "--detach", "FETCH_HEAD"], source, budget.Token);
-            var actual = await Run(Tool("git"), ["rev-parse", "--verify", "HEAD"], source, budget.Token);
-            if (actual != revision) throw new IOException("Полученная Git-ревизия PNT не совпала с планом.");
+            var source = await TryCheckoutRetainedSource(App.Dir, revision, work.FullName, budget.Token);
+            if (source is null)
+            {
+                source = work.CreateSubdirectory("source").FullName;
+                await Git(source, budget.Token, ["init", "--quiet", "--template=", "--object-format=sha1"]);
+                await Git(source, budget.Token, ["fetch", "--depth", "1", "--no-tags", Repository, revision], isolateConfig: false);
+                await CheckoutFetchHead(source, revision, budget.Token);
+            }
             var output = work.CreateSubdirectory("publish").FullName;
             var runtime = IsLinux(target) ? target[..target.LastIndexOf('-')] : target;
             List<string> arguments = ["publish", "pnt.csproj", "-c", "Release", "-r", runtime, "--self-contained", "true",
@@ -329,7 +446,11 @@ internal static class CoordinatorRelease
         return File.Exists(installed) ? installed : name + ".exe";
     }
 
-    static async Task<string> Run(string executable, IEnumerable<string> arguments, string directory, CancellationToken token)
+    static Task<string> Git(string directory, CancellationToken token, string[] arguments, bool isolateConfig = true) =>
+        Run(Tool("git"), ["--no-replace-objects", .. arguments], directory, token, isolateConfig);
+
+    static async Task<string> Run(string executable, IEnumerable<string> arguments, string directory, CancellationToken token,
+        bool isolateGitConfig = false)
     {
         token.ThrowIfCancellationRequested();
         using var process = new Process
@@ -340,7 +461,16 @@ internal static class CoordinatorRelease
                 RedirectStandardOutput = true, RedirectStandardError = true
             }
         };
-        process.StartInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        if (Path.GetFileNameWithoutExtension(executable).Equals("git", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var variable in GitRepositoryEnvironment) process.StartInfo.Environment.Remove(variable);
+            process.StartInfo.Environment["GIT_TERMINAL_PROMPT"] = "0";
+            if (isolateGitConfig)
+            {
+                process.StartInfo.Environment["GIT_CONFIG_NOSYSTEM"] = "1";
+                process.StartInfo.Environment["GIT_CONFIG_GLOBAL"] = OperatingSystem.IsWindows() ? "NUL" : "/dev/null";
+            }
+        }
         foreach (var argument in arguments) process.StartInfo.ArgumentList.Add(argument);
         if (!process.Start()) throw new IOException($"Не удалось запустить {Path.GetFileName(executable)}.");
         var output = process.StandardOutput.ReadToEndAsync(token);
@@ -369,6 +499,12 @@ internal static class CoordinatorRelease
 
     static bool IsLinux(string target) => target.StartsWith("linux-", StringComparison.Ordinal);
 
+    static void RequireRevision(string revision)
+    {
+        if (!UpdateRollout.Revision(revision) || revision != revision.ToLowerInvariant())
+            throw new ArgumentException("Укажите полную SHA-ревизию PNT.");
+    }
+
     static void RequireTarget(string revision, string target)
     {
         if (!UpdateRollout.Revision(revision) || revision != revision.ToLowerInvariant() || !IsTarget(target))
@@ -377,8 +513,26 @@ internal static class CoordinatorRelease
 
     static void RemoveTemporary(DirectoryInfo work)
     {
-        try { work.Delete(recursive: true); }
+        try { DeleteBuildDirectory(work.FullName); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         { Console.Error.WriteLine("pnt: очистка сборки: " + error.Message); }
+    }
+
+    static void DeleteBuildDirectory(string directory)
+    {
+        StorageDisk.CheckPath(directory);
+        if (OperatingSystem.IsWindows())
+        {
+            // Git marks pack indexes read-only on Windows. Do not follow any links while
+            // making the generated files deletable inside the already checked directory.
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (var file in Directory.EnumerateFiles(directory, "*", options))
+            {
+                var attributes = File.GetAttributes(file);
+                if ((attributes & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == FileAttributes.ReadOnly)
+                    File.SetAttributes(file, attributes & ~FileAttributes.ReadOnly);
+            }
+        }
+        Directory.Delete(directory, recursive: true);
     }
 }

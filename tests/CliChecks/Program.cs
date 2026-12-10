@@ -108,6 +108,8 @@ await Invoke("node","coordinator","export","member","assignment.json");
 Require(executed is ["node","coordinator","export","member","assignment.json"],"Coordinator export lost the target or filename.");
 await Invoke("node","coordinator","complete");
 Require(executed is ["node","coordinator","complete"],"Coordinator completion lost its dispatch.");
+await Invoke("node","coordinator","migrate","inventory.json");
+Require(executed is ["node","coordinator","migrate","inventory.json"],"Cold migration lost its inventory path.");
 var inviteHelp=await Invoke("node","invite","--help");Require(!inviteHelp.Output.Contains("accept")&&inviteHelp.Output.Contains("create"),"Member help offered joining by invite");
 foreach(var (input,expected) in new (string[],string[])[]{
  (["node","list"],["nodes"]),(["node","list","other"],["nodes","other"]),

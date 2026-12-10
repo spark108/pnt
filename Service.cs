@@ -16,6 +16,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     public int ControlPort {get;private set;}=controlPort;
     internal CoordinatorMigration? Migration { get; init; }
     internal CoordinatorRolloutRuntime? Rollout { get; init; }
+    internal CoordinatorColdMigration? ColdMigration { get; init; }
     StorageControl? storageControl;
     internal StorageControl? Storage
     {
@@ -83,6 +84,9 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var updateWork = Rollout is { } rollout && Migration is { } migration && Storage is { } updateStorage
             ? Task.Run(() => rollout.Run(migration, updateStorage, components, routing, stop.Token))
             : Task.CompletedTask;
+        var coldWork = ColdMigration is { } cold && Migration is { } coldAuthority && Storage is { } coldStorage
+            ? Task.Run(() => cold.Run(coldAuthority, coldStorage, components, routing, stop.Token))
+            : Task.CompletedTask;
         var storageWork = Storage is { } storage ?
             Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
@@ -107,6 +111,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             MultiplexPool.CloseLocal(id);
             await FinishMaintenance(maintenanceWork);
             await updateWork;
+            await coldWork;
             await tapWork;
             await proxyWork;
             await storageWork;
@@ -153,13 +158,30 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         if (request == null) return;
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
-            CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest)
+            CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == CoordinatorColdMigration.Request)
+            {
+                Message result;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true)
+                        throw new UnauthorizedAccessException("Холодный переход требует локальных прав администратора PNT.");
+                    if (ColdMigration is null || Migration is null ||
+                        request.StoreData?.Deserialize<ColdInventoryEntry[]>(App.Json) is not { } inventory)
+                        throw new ArgumentException("Укажите список административных SSH-адресов участников.");
+                    var plan = ColdMigration.Schedule(Migration, inventory);
+                    result = new Message(request.Type, StoreData: JsonSerializer.SerializeToElement(plan.Id, App.Json));
+                }
+                catch (Exception error) when (!stop.IsCancellationRequested)
+                { result = new Message(request.Type, Error: error.GetBaseException().Message); }
+                await Peer.Send(peer.Stream, result, stop.Token);
+            }
             else if (request.Type == CoordinatorMigration.VerifyRequest)
             {
                 var error = Migration?.RunningInAudit(request.Name, Storage) == true ? null :
@@ -228,8 +250,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         }
         if (request.Type is "enroll" or "join")
         {
-            if (Migration?.ReadOnly == true)
-                await Peer.Send(peer.Stream, new Message("error", Error: "Холодный переход PNT. Приём узлов временно приостановлен."));
+            if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
+                await Peer.Send(peer.Stream, new Message("error", Error: "Идёт переход или обновление PNT. Приём узлов временно приостановлен."));
             else if (request.Type == "enroll")
                 await Enrollment.Receive(db, cert, peer, request, stop.Token);
             else await Join(peer, request);
