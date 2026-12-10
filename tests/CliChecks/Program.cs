@@ -193,6 +193,9 @@ foreach (var (input, expected) in new (string[], string[])[]
     (["node", "list", "--tap"], ["nodes", "--tap"]),
     (["node", "list", "-t"], ["nodes", "--tap"]),
     (["node", "list", "-i"], ["nodes", "--interactive"]),
+    (["node", "list", "-v"], ["nodes", "--version"]),
+    (["node", "list", "--version"], ["nodes", "--version"]),
+    (["node", "list", "-v", "-t", "source", "-i"], ["nodes", "source", "--tap", "--interactive", "--version"]),
     (["node", "list", "-i", "source", "-t"], ["nodes", "source", "--tap", "--interactive"]),
     (["node", "list", "--tap", "--interactive", "source"], ["nodes", "source", "--tap", "--interactive"])
 })
@@ -203,7 +206,9 @@ foreach (var (input, expected) in new (string[], string[])[]
 root = memberRoot;
 var listHelp = await Invoke("node", "list", "--help");
 Require(listHelp.Output.Contains("-t") && listHelp.Output.Contains("--tap") &&
-    listHelp.Output.Contains("-i") && listHelp.Output.Contains("--interactive"), "Node list help is missing option aliases: " + listHelp.Output);
+    listHelp.Output.Contains("-i") && listHelp.Output.Contains("--interactive") &&
+    listHelp.Output.Contains("-v") && listHelp.Output.Contains("--version"), "Node list help is missing option aliases: " + listHelp.Output);
+Require((await Invoke("--version")).Code == 0 && executed is null, "Node list version option shadowed the root version command");
 var shellHelp = await Invoke("sh", "--help");
 Require(shellHelp.Output.Contains("-i") && shellHelp.Output.Contains("--interactive"), "Shell help is missing the interactive alias: " + shellHelp.Output);
 root = freshRoot;

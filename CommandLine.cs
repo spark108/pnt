@@ -63,6 +63,7 @@ static class CommandLine
             {
                 "--interactive" => ["-i"],
                 "--tap" => ["-t"],
+                "--version" when path == "node list" => ["-v"],
                 "--all" when path == "storage ls" => ["-a"],
                 "--almost-all" => ["-A"],
                 "--directory" => ["-d"],
@@ -84,6 +85,7 @@ static class CommandLine
                     "--recursive" => "Рекурсивно удалить записи каталога.",
                     "--deleted" => "Включить историю удалённого файла.",
                     "--tap" => "Показать MAC, адреса и RTT сети TAP.",
+                    "--version" when path == "node list" => "Показать версию PNT на каждом узле.",
                     "--all" when path == "storage ls" => "Включить скрытые имена и записи текущего и родительского каталогов.",
                     "--almost-all" => "Включить скрытые имена без записей текущего и родительского каталогов.",
                     "--directory" => "Показать сам каталог.",
@@ -161,7 +163,7 @@ static class CommandLine
         Leaf("node status", "Показать состояние узла и подключения.", flags:["--require-cluster"]);
         Leaf("node identity", "Показать уникальный ID текущего узла.", flags:["--fingerprint"], dispatch:"identity");
         Leaf("node name", "Изменить имя текущего узла.", [("name", "Новое имя.")], dispatch:"name", hidden:!clustered);
-        Leaf("node list", "Показать узлы, пинг и транспортные маршруты.", [("from?", "ID или имя узла, от лица которого показать пинг.")], flags:["--tap","--interactive"], dispatch:"nodes", hidden:!clustered);
+        Leaf("node list", "Показать узлы, пинг и транспортные маршруты.", [("from?", "ID или имя узла, от лица которого показать пинг.")], flags:["--tap","--interactive","--version"], dispatch:"nodes", hidden:!clustered);
         Leaf("node routes", "Показать основные и резервные маршруты.", [("node?", "ID, имя или IP конечного узла.")], dispatch:"routes", hidden:!clustered);
         Group("node relay", "Участие узла в транзите; выключенный транзит используется только как резерв.");groups["node relay"].Hidden=!clustered;
         Leaf("node relay enable", "Включить обычный транзит (по умолчанию у всех узлов).",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);

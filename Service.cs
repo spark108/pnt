@@ -487,9 +487,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         if (db.Self() is not { Removed: false } own) return;
         var installed = ComponentRelease.Installed;
+        var version = ComponentRelease.InstalledVersion;
         var applied = db.Get("update_applied");
-        if (own.Platform != App.Platform || own.SoftwareRevision != installed || own.AppliedRollout != applied)
+        if (own.Platform != App.Platform || own.SoftwareRevision != installed || own.SoftwareVersion != version || own.AppliedRollout != applied)
             db.Put(own with { Platform = App.Platform, SoftwareRevision = installed, AppliedRollout = applied,
+                SoftwareVersion = version,
                 Version = Math.Max(App.Now, own.Version + 1) });
     }
 

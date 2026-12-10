@@ -36,7 +36,7 @@ try{
  Assert(File.ReadAllText(path).Contains("new-log"),"Rotation did not keep logging");
  CheckStartupDiagnostics(directory);
  await CheckIndependentMeasurements(directory);
- Console.WriteLine("PASS: independent ping during blocked sync, local startup diagnostics, disk-full log recovery and runtime rotation");
+ Console.WriteLine("PASS: node version advertisement, independent ping during blocked sync, local startup diagnostics, disk-full log recovery and runtime rotation");
 }finally{Directory.Delete(directory,true);}
 }
 
@@ -84,6 +84,14 @@ static async Task CheckIndependentMeasurements(string directory)
  var source=new Node(aid,"NAT","10.0.0.5",Certificate.Fingerprint(a),App.Now,BehindNat:true);
  var target=new Node(bid,"public","unreachable",Certificate.Fingerprint(b),App.Now);db.Put(source);db.Put(target);
  var service=new Service(db,a,0);
+ var publishVersion=typeof(Service).GetMethod("PublishUpdateState",BindingFlags.Instance|BindingFlags.NonPublic)!;
+ publishVersion.Invoke(service,null);
+ var advertised=db.Self()!;
+ Assert(advertised.SoftwareVersion is { Length: > 0 } version && version==ComponentRelease.InstalledVersion &&
+  advertised.SoftwareRevision==ComponentRelease.Installed && advertised.Version>source.Version,
+  "Node must advertise its version and exact revision alongside a newer metadata revision");
+ publishVersion.Invoke(service,null);
+ Assert(db.Self()==advertised,"An unchanged software version must not rewrite the node record");
  typeof(Service).GetMethod("RegisterMultiplex",BindingFlags.Instance|BindingFlags.NonPublic)!.Invoke(service,null);
  var syncEntered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
  var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -12,15 +12,13 @@ static class ComponentRelease
         "win-x64", "win-arm64", .. ReleaseKit.LinuxTargets
     ];
 
-    internal static string? Installed
-    {
-        get
-        {
-            var value = typeof(ComponentRelease).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
-                .InformationalVersion.Split('+').Last();
-            return IsRevision(value) ? value!.ToLowerInvariant() : null;
-        }
-    }
+    static readonly string? BuildVersion = typeof(ComponentRelease).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+
+    internal static string? InstalledVersion => BuildVersion?.Split('+', 2)[0];
+
+    internal static string? Installed { get; } = BuildVersion?.Split('+').Last() is { } revision && IsRevision(revision)
+        ? revision.ToLowerInvariant() : null;
 
     static bool IsRevision(string? value) => value is { Length: 40 } && value.All(Uri.IsHexDigit);
 

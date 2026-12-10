@@ -71,6 +71,7 @@ pnt node reject <new-node-id>
 pnt node list
 pnt node list <source-node>
 pnt node list --tap
+pnt node list --tap -v
 pnt node list -t -i
 pnt node routes [node]
 pnt node relay enable [node]
@@ -90,6 +91,8 @@ pnt node <id> reboot -f
 ```
 
 Verify identities/certificates before approval. Bootstrap uses trust on first use: compare the pinned certificate from `node status` through a trusted channel. Pending requests expire after ten minutes. Invitations are available under `pnt node invite`.
+
+`pnt node list -v` adds the PNT version to either view, including in interactive mode. An em dash indicates that the node has yet to report its version.
 
 A NAT node needs outbound access to a known member, without inbound port mapping. There is no public rendezvous service or UDP hole punching. Confirmed direct paths take priority; alternatives consider NAT transit, latency and stability.
 

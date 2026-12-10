@@ -11,7 +11,7 @@ namespace Pnt;
 
 record Node(string Id, string Name, string Ip, string Cert, long Version, bool Removed = false,
     bool Updating = false, long UpdatingSince = 0, bool BehindNat = false, string Platform = "linux", NodeLocation? Location = null,bool RelayEnabled=true,
-    string? SoftwareRevision = null, string? AppliedRollout = null);
+    string? SoftwareRevision = null, string? AppliedRollout = null, string? SoftwareVersion = null);
 record JoinRequest(string Id, string Name, string Ip, string ObservedIp, string Cert, string Platform, long Created, string Status = "pending", bool BehindNat = false);
 record Rule(string Id, string In, int InPort, string? Via, string To, int ToPort, long Version, bool Removed = false,
     string InAddress = "0.0.0.0", string? InInterface = null, string? OutAddress = null, string? OutInterface = null);
@@ -229,10 +229,11 @@ static class App
             case ["cluster", "nodes"]: PrintNodes(db, null); break;
             case ["cluster", "nodes", var fromNode]: PrintNodes(db, fromNode); break;
             case ["nodes", .. var listOptions]:
-                var listSource = listOptions.FirstOrDefault(option => option is not ("--tap" or "--interactive"));
+                var listSource = listOptions.FirstOrDefault(option => option is not ("--tap" or "--interactive" or "--version"));
                 var listTap = listOptions.Contains("--tap");
-                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap);
-                else PrintNodes(db, listSource, listTap);
+                var listVersion = listOptions.Contains("--version");
+                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap, listVersion);
+                else PrintNodes(db, listSource, listTap, listVersion);
                 break;
             case ["routes"]: PrintRoutes(db, null); break;
             case ["routes", var destination]: PrintRoutes(db, destination); break;
@@ -335,13 +336,19 @@ static class App
 
     internal static readonly string[] NodeColumns = ["ID", "Имя", "IP", "RTT", "Реле"];
     internal static readonly string[] TapNodeColumns = ["ID", "Имя", "MAC", "IP", "RTT", "Реле"];
-    static void PrintNodes(Store db, string? fromNode, bool tap = false)
+    static string[] ListNodeColumns(bool tap, bool showVersion)
     {
-        var rows = NodeRows(db, fromNode, tap);
-        if (fromNode is not null) Console.WriteLine($"Пинг{(tap ? " TAP" : "")} от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
-        CliOutput.Table(tap ? TapNodeColumns : NodeColumns, rows);
+        var columns = tap ? TapNodeColumns : NodeColumns;
+        return showVersion ? [.. columns, "Версия"] : columns;
     }
-    static async Task WatchNodes(Store db, string? fromNode, bool tap)
+
+    static void PrintNodes(Store db, string? fromNode, bool tap = false, bool showVersion = false)
+    {
+        var rows = NodeRows(db, fromNode, tap, showVersion);
+        if (fromNode is not null) Console.WriteLine($"Пинг{(tap ? " TAP" : "")} от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
+        CliOutput.Table(ListNodeColumns(tap, showVersion), rows);
+    }
+    static async Task WatchNodes(Store db, string? fromNode, bool tap, bool showVersion)
     {
         using var stop=new CancellationTokenSource();
         ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
@@ -349,17 +356,17 @@ static class App
         try
         {
             if(!Console.IsOutputRedirected)Console.WriteLine("Обновление каждую секунду · Ctrl+C — выход"+(fromNode is null?"":" · пинг от "+CliOutput.Clean(fromNode)));
-            await CliOutput.LiveTable(tap ? TapNodeColumns : NodeColumns, () => NodeRows(db, fromNode, tap), stop.Token);
+            await CliOutput.LiveTable(ListNodeColumns(tap, showVersion), () => NodeRows(db, fromNode, tap, showVersion), stop.Token);
         }
         finally{Console.CancelKeyPress-=cancel;}
     }
-    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false)
+    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false, bool showVersion = false)
     {
         Active(db);
         var source = fromNode is null ? db.Self()! : db.Resolve(fromNode) ?? throw new Exception("Узел для измерения пинга не найден.");
         var nodes = db.Nodes();
         var tree = NodePlacement.Tree(nodes, db.NodePlacements());
-        if (tap) return TapNodeRows(db, source, tree);
+        if (tap) return TapNodeRows(db, source, tree, showVersion);
         var pings = db.Pings().Where(ping => ping.Source == source.Id).ToDictionary(ping => ping.Target);
         var rows = new List<CliCell[]>();
         foreach (var (node, displayId) in tree)
@@ -371,13 +378,13 @@ static class App
                     ping.Route is { Length: > 2 } route ? " через " + string.Join(" → ", route.Skip(1).SkipLast(1).Select(x => nodes.FirstOrDefault(n => n.Id == x)?.Name ?? x)) : " через другой узел")
                 : long.TryParse(db.Get("peer_sync_seen:"+node.Id),out var seen)&&Now-seen<30_000?"нет замера":"нет связи";
             var address = node.BehindNat ? new CliCell(node.Ip + " [NAT]", "grey") : new CliCell(node.Ip);
-            rows.Add([displayId, node.Name, address, new(status, status == "нет связи" ? "red" :
-                status is "update" or "нет замера" ? "yellow" : "green"), RelayCell(node)]);
+            rows.Add(NodeRow(node, showVersion, [displayId, node.Name, address, new(status, status == "нет связи" ? "red" :
+                status is "update" or "нет замера" ? "yellow" : "green"), RelayCell(node)]));
         }
         return rows;
     }
 
-    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<(Node Node, string DisplayId)> tree)
+    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<(Node Node, string DisplayId)> tree, bool showVersion)
     {
         var config = db.TapConfig();
         var pool = config?.Enabled == true ? db.TapPool() : null;
@@ -391,7 +398,7 @@ static class App
         {
             if (pool?.Octets.TryGetValue(node.Id, out var octet) != true)
             {
-                rows.Add([displayId, node.Name, "—", "—", "—", RelayCell(node)]);
+                rows.Add(NodeRow(node, showVersion, [displayId, node.Name, "—", "—", "—", RelayCell(node)]));
                 continue;
             }
             var ip = TapControl.Address(config!.Subnet, octet).ToString();
@@ -400,10 +407,13 @@ static class App
             var ping = sourceStatus?.Pings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
             var rtt = node.Id == source.Id && mac != "—" && now - status!.Updated is >= 0 and < 30_000 ? new CliCell("0 ms", "green")
                 : ping is not null ? new CliCell($"{ping.Ms} ms", "green") : new CliCell("нет замера", "yellow");
-            rows.Add([displayId, node.Name, mac, ip, rtt, RelayCell(node)]);
+            rows.Add(NodeRow(node, showVersion, [displayId, node.Name, mac, ip, rtt, RelayCell(node)]));
         }
         return rows;
     }
+
+    static CliCell[] NodeRow(Node node, bool showVersion, CliCell[] cells) =>
+        showVersion ? [.. cells, node.SoftwareVersion ?? "—"] : cells;
 
     static CliCell RelayCell(Node node) => node.RelayEnabled ? new("да", "green") : new("резерв", "yellow");
 

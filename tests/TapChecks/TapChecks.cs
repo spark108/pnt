@@ -34,7 +34,7 @@ static class TapChecks
             const string a = "0101010101010101", b = "0202020202020202", c = "0303030303030303";
             first.Set("cluster", "test");
             first.Set("self", a);
-            first.Put(new Node(a, "a", "10.1.1.1", new string('a',64), 1));
+            first.Put(new Node(a, "a", "10.1.1.1", new string('a',64), 1, SoftwareVersion: "1.0.0"));
             first.Put(new Node(b, "b", "10.1.1.2", new string('b',64), 1, BehindNat: true, RelayEnabled: false));
             Require(App.NodeColumns.SequenceEqual(["ID", "Имя", "IP", "RTT", "Реле"]) &&
                 App.TapNodeColumns.SequenceEqual(["ID", "Имя", "MAC", "IP", "RTT", "Реле"]),
@@ -72,12 +72,22 @@ static class TapChecks
                 "TAP view must show interface addresses, MAC, ICMP from the selected node and relay policy.");
             Require(App.NodeRows(first, null, tap: true).Single(row => row[0].Value == b)[4].Value == "нет замера",
                 "A different source must not reuse another node's ICMP measurements.");
+            foreach (var tap in new[] { false, true })
+            {
+                var versionRows = App.NodeRows(first, b, tap, showVersion: true);
+                Require(versionRows.All(row => row.Length == (tap ? 7 : 6)) &&
+                    versionRows.Single(row => row[0].Value == a)[^1].Value == "1.0.0" &&
+                    versionRows.Single(row => row[0].Value == b)[^1].Value == "—",
+                    "Versioned node lists must append the advertised version or a placeholder.");
+            }
             second.MergeTap(new Message("sync", Tap: old));
             Require(second.TapConfig()!.Subnet == "10.234.42.0/24", "A late replication message rolled back the subnet.");
             first.ChangeTapConfig(a, false, null);
             Require(first.TapConfig() is { Enabled: false, Subnet: "10.234.42.0/24" }, "Disabling lost the subnet.");
             Require(App.NodeRows(first, null, tap: true).All(row => row.Skip(2).Take(3).All(cell => cell.Value == "—")),
                 "Disabled TAP must hide interface addresses, MAC and RTT.");
+            Require(App.NodeRows(first, null, tap: true, showVersion: true).Single(row => row[0].Value == a)[^1].Value == "1.0.0",
+                "A node without a TAP address must still display its advertised version.");
             first.ChangeTapConfig(a, true, null);
             Require(first.TapConfig() is { Enabled: true, Subnet: "10.234.42.0/24" }, "Re-enabling lost the configured subnet.");
             first.Put(new Node(c, "c", "10.1.1.3", new string('c',64), 1));
