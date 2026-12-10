@@ -142,6 +142,7 @@ static class VpnClientAgent
             finally{stop.Cancel();try{await Task.WhenAll(tasks);}catch{}}
             return 0;
         }
+        catch(VpnAuditUpdateException e){Output(new{name=VpnAuditUpdateException.Kind,error=e.Message});return 1;}
         catch(Exception e){Output(new{error=e.Message});return 1;}
     }
     static async Task<Message> Request(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token=default,string? epoch=null,bool supportsSplit=false)
@@ -151,6 +152,7 @@ static class VpnClientAgent
     static async Task<Peer> Open(VpnProfile profile,X509Certificate2 identity,string action,string? target,CancellationToken token,string? exclude=null,string? epoch=null,bool supportsSplit=false)
     {
         Exception? failure=null;
+        VpnAuditUpdateException? maintenance = null;
         var candidates=profile.Entrypoints.Where(n=>!n.Removed&&n.Id!=exclude).OrderBy(n=>n.Id!=target).ToArray();
         var offset=action=="udp"&&candidates.Length>0?(int)((uint)Interlocked.Increment(ref relayCursor)%(uint)candidates.Length):0;
         foreach(var node in candidates.Skip(offset).Concat(candidates.Take(offset)))
@@ -164,6 +166,7 @@ static class VpnClientAgent
                 await Peer.Send(peer.Stream,new Message("vpn-client",profile.ClientId,Name:action,Target:target,DeviceEpoch:epoch,
                     Command:action=="udp"?"vpn-keepalive-v1":null, SplitPolicyVersion:supportsSplit?VpnSplit.ProtocolVersion:null)).WaitAsync(timeout.Token);
                 var reply=await Peer.Read(peer.Stream).WaitAsync(timeout.Token);
+                VpnAuditUpdateException.Check(reply);
                 if(reply?.Name=="vpn-device-denied")throw new UnauthorizedAccessException(reply.Error);
                 if(reply?.Type!="vpn-device-challenge"||reply.VpnPayload is null)throw new IOException(reply?.Error??"Обновите узел PNT: сервер не поддерживает привязку устройства.");
                 using(var device=VpnDeviceIdentity.Load())
@@ -173,13 +176,16 @@ static class VpnClientAgent
                     await Peer.Send(peer.Stream,new Message("vpn-device-proof",VpnPayload:JsonSerializer.Serialize(proof,App.Json))).WaitAsync(timeout.Token);
                 }
                 reply=await Peer.Read(peer.Stream).WaitAsync(timeout.Token);
+                VpnAuditUpdateException.Check(reply);
                 if(reply?.Name=="vpn-device-denied")throw new UnauthorizedAccessException(reply.Error);
                 if(reply?.Type!="vpn-result")throw new IOException(reply?.Error??"Нет ответа PNT.");
                 peer.RouteReady=reply;return peer;
             }
             catch(UnauthorizedAccessException){peer?.Dispose();throw;}
+            catch(VpnAuditUpdateException e)when(!token.IsCancellationRequested){peer?.Dispose();maintenance ??= e;}
             catch(Exception e)when(!token.IsCancellationRequested){peer?.Dispose();failure=e;}
         }
+        if (maintenance is not null) throw maintenance;
         throw new IOException("Входные узлы PNT недоступны: "+failure?.Message,failure);
     }
 }

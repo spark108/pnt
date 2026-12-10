@@ -15,6 +15,14 @@ record VpnServer(string Id,string Name,long Version,bool Removed=false,
 record VpnClient(string Id,string Name,string Cert,string[] Servers,long Version,bool Removed=false,string? ProtectedIdentity=null,string? DeviceAuthority=null);
 record VpnProfile(int Format,string Cluster,string ClientId,string Identity,Node[] Entrypoints,VpnServer[] Servers,string Issuer,string Signature);
 record VpnOperation(string Action,string? Client=null,string? Fingerprint=null,bool KeepAlive=false,string? DeviceKey=null,string? DeviceEpoch=null,bool SupportsSplit=false);
+sealed class VpnAuditUpdateException(string? message) : IOException(message ?? CoordinatorRolloutRuntime.UpdatingVpn)
+{
+    internal const string Kind = "audit-update";
+    internal static void Check(Message? reply)
+    {
+        if (reply?.Name == Kind) throw new VpnAuditUpdateException(reply.Error);
+    }
+}
 record VpnConfiguration(string Config,string Host,int Port,string LocalHost,int LocalPort,VpnSplitPolicy? SplitPolicy=null);
 record VpnStatistics(long Handshake,long Received,long Sent,bool Exists,bool? Connected=null,string? Mode=null,string? Address=null,string[]? Route=null);
 
@@ -254,6 +262,7 @@ static class VpnControl
         using var peer=await new RouteTransport(db,cert).Connect(target,cancellation:timeout.Token);
         var task=await RouteTransport.SendTask(peer,new Message("vpn-admin",Certificate.Id(cert),Target:target,VpnPayload:JsonSerializer.Serialize(operation,App.Json),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),VpnDevices:db.VpnDeviceSnapshot())).WaitAsync(timeout.Token);
         var reply=await RouteTransport.ReadResult(peer,task.RequestId,TimeSpan.FromSeconds(operation.Action is "start" or "stop" or "restart"?175:40),timeout.Token);
+        VpnAuditUpdateException.Check(reply);
         if(reply.Type!="vpn-result"){if(reply.Name=="vpn-device-denied")throw new UnauthorizedAccessException(reply.Error);throw new IOException(reply.Error??"VPN-сервис не ответил.");}
         return reply.VpnPayload??"{}";
     }
@@ -378,6 +387,7 @@ static class VpnControl
                 var task=await RouteTransport.SendTask(outgoing,new Message("vpn-admin",Certificate.Id(cert),Target:request.Target,VpnPayload:JsonSerializer.Serialize(op,App.Json),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),VpnDevices:db.VpnDeviceSnapshot(),
                     Command:tap is null ? null : "tap-vpn-v1"));
                 var response=await RouteTransport.ReadResult(outgoing,task.RequestId,TimeSpan.FromSeconds(40));
+                VpnAuditUpdateException.Check(response);
                 if(response.Name=="vpn-device-denied")throw new UnauthorizedAccessException(response.Error);
                 if(response.Type!="vpn-result")throw new IOException(response.Error??"Нет VPN-туннеля.");
                 var keepAlive=op.KeepAlive&&response.Name=="vpn-keepalive-v1";
@@ -391,7 +401,8 @@ static class VpnControl
                 throw new UnauthorizedAccessException("Выходной узел PNT не подтвердил политику раздельного туннелирования. Обновите выходной узел.");
             await Peer.Send(peer.Stream,new Message("vpn-result",VpnPayload:result,DeviceEpoch:deviceState.Epoch));
         }
-        catch(Exception e){await Peer.Send(peer.Stream,new Message("error",Name:e is UnauthorizedAccessException or CryptographicException?"vpn-device-denied":null,Error:e.Message));}
+        catch(Exception e){await Peer.Send(peer.Stream,new Message("error",Name:e is VpnAuditUpdateException ? VpnAuditUpdateException.Kind :
+            e is UnauthorizedAccessException or CryptographicException ? "vpn-device-denied" : null,Error:e.Message));}
     }
     public static async Task Reconcile(Store db,CancellationToken token)
     {
