@@ -178,6 +178,20 @@ static class UpdateChecks
 
         var bytes = File.ReadAllBytes(kit);
         var digest = Convert.ToHexString(SHA256.HashData(bytes));
+        using var signer = Certificate.Load(Path.Combine(directory, "coordinator-cache.pfx"));
+        using var store = new Store(Path.Combine(directory, "coordinator-cache.db"));
+        var installation = Directory.CreateDirectory(Path.Combine(directory, "coordinator-install")).FullName;
+        using var storage = new StorageControl(directory, Certificate.Id(signer), signer,
+            installationDirectory: installation);
+        using var cache = new ComponentCache(store, signer);
+        cache.BindStorage(storage);
+        await cache.Publish($"pnt-release-{revision}-{target}", kit, CancellationToken.None);
+        var prepared = await CoordinatorRelease.Prepare(cache, revision, target, CancellationToken.None);
+        var name = CoordinatorRelease.PackageName(revision, target);
+        var published = storage.UseFiles(files => files.Distribution(name, prepared.Digest), CancellationToken.None);
+        Assert(prepared.Digest == digest.ToLowerInvariant() &&
+            published?.Path.StartsWith(StorageFileSystem.DistributionRoot + "releases/", StringComparison.Ordinal) == true &&
+            File.ReadAllBytes(prepared.Path).SequenceEqual(bytes), "Coordinator did not publish the verified offline kit.");
         var download = Path.Combine(directory, "download.tar.gz");
         var sources = new KitSources(bytes, digest);
         using var http = new HttpClient(sources);
@@ -186,7 +200,7 @@ static class UpdateChecks
             "A corrupt mirror kit did not fall back to GitHub.");
         Assert(sources.Requests.All(uri => uri.AbsolutePath.Contains($"pnt-kit-{revision}/pnt-{target}.tar.gz")), "Wrong release asset name.");
         Assert(File.ReadAllBytes(download).SequenceEqual(bytes), "Downloaded archive differs from the verified one.");
-        Console.WriteLine("PASS: complete kit, platform and revision checks, link rejection, checksum and mirror fallback.");
+        Console.WriteLine("PASS: complete kit, platform and revision checks, coordinator cache publication, link rejection, checksum and mirror fallback.");
     }
 
     static void Reject(Action inspect, string message)
