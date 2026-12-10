@@ -193,6 +193,13 @@ internal sealed partial class CoordinatorRolloutRuntime
     async Task PrepareRelease(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
         ComponentCache components, RouteTransport routing, CancellationToken token)
     {
+        var revoked = CoordinatorRevocations.Load(db).Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
+        if (state.Members.Any(member => revoked.Contains((member.Node, member.Fingerprint))))
+        {
+            if (CoordinatorUpdateState.WithdrawUnprepared(db, self, state.Revision, operation.Id))
+                Report(operation.Id, "Заявка снята до подготовки узлов. В подписанном составе остались отозванные участники.");
+            return;
+        }
         var candidate = CoordinatorRolloutState.PinnedRelease(db, operation.Id) ?? await CoordinatorRelease.ResolveHead(token);
         var revision = CoordinatorRolloutState.PinRelease(db, self, operation.Revision, operation.Id, candidate);
         Report(operation.Id, $"Определение платформ участников для выпуска {revision}.");

@@ -64,6 +64,15 @@ sealed partial class Service
                 CoordinatorState.RecoverCoordinator(db, cert, signed);
                 Migration.Refresh();
             }
+            else if (request.Type == CoordinatorAdministration.RemoveRequest)
+            {
+                var member = db.Nodes().FirstOrDefault(value => value.Id == request.Target);
+                var revoked = member is null ? null : CoordinatorRevocations.Load(db).FirstOrDefault(value =>
+                    value.Decision.Node == member.Id && value.Decision.Fingerprint == member.Cert);
+                if (revoked is null) throw new ArgumentException("Укажите ID участника с применённым подписанным отзывом.");
+                CoordinatorState.RemoveRevokedMember(db, cert, current.Revision, revoked);
+                Migration.Refresh();
+            }
             else
             {
                 if (request.StoreData?.Deserialize<SignedCoordinatorRevocation>(App.Json) is not { Decision: { Node: not null } decision } signed ||

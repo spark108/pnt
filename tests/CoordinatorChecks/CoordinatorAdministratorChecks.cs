@@ -88,6 +88,7 @@ static partial class CoordinatorChecks
             "A first synchronization could not pin the key, apply the revocation and reject the untrusted tail independently");
         Console.WriteLine("PASS: one-time administrative key, legacy signature compatibility, signed propagation and revoked authority guard");
         CheckAdministratorRecovery(directory);
+        CheckRevokedMembershipRemoval(directory);
     }
 
     static void CheckAdministratorRecovery(string directory)
@@ -162,5 +163,79 @@ static partial class CoordinatorChecks
         Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(target, successor, recovery),
             "Replaying recovery could displace a later acting coordinator");
         Console.WriteLine("PASS: administrator recovery fences the revoked coordinator, requires local activation and retains signed recovery history");
+    }
+
+    static void CheckRevokedMembershipRemoval(string directory)
+    {
+        using var owner = Certificate.Load(Path.Combine(directory, "roster-removal-owner.pfx"));
+        using var parent = Certificate.Load(Path.Combine(directory, "roster-removal-parent.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "roster-removal-child.pfx"));
+        using var peer = Certificate.Load(Path.Combine(directory, "roster-removal-peer.pfx"));
+        using var outsider = Certificate.Load(Path.Combine(directory, "roster-removal-outsider.pfx"));
+        using var admin = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var ownerId = Certificate.Id(owner);
+        var parentId = Certificate.Id(parent);
+        var childId = Certificate.Id(child);
+        var peerId = Certificate.Id(peer);
+        X509Certificate2[] nodes = [owner, parent, child, peer];
+        Store Open(string suffix, X509Certificate2 identity) => Create(Path.Combine(directory, "roster-removal-" + suffix + ".db"), identity, nodes, parentId, childId);
+        using var coordinator = Open("owner", owner);
+        using var excluded = Open("parent", parent);
+        using var follower = Open("peer", peer);
+        using var uneven = Open("uneven", peer);
+        using var lagging = Open("child", child);
+        var audit = CoordinatorState.Bootstrap(coordinator, owner, Release);
+        CoordinatorState.Activate(coordinator);
+        var ready = CoordinatorState.Complete(coordinator, owner, audit.Configuration.Revision);
+        var pinned = CoordinatorState.PinAdministratorKey(coordinator, owner, ready.Configuration.Revision,
+            Convert.ToBase64String(admin.ExportSubjectPublicKeyInfo()));
+        foreach (var node in new[] { excluded, follower, uneven, lagging })
+        {
+            CoordinatorState.Import(node, audit, ownerId);
+            CoordinatorState.Activate(node);
+            Require(CoordinatorState.Accept(node, pinned), "Could not establish the membership baseline");
+        }
+        var current = pinned.Configuration;
+        var revocation = CoordinatorRevocation.Sign(new(current.Cluster, Guid.NewGuid(), parentId, Certificate.Fingerprint(parent)), admin);
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.RemoveRevokedMember(coordinator, owner, current.Revision, revocation),
+            "A membership change used a revocation which had not been applied");
+        Require(CoordinatorRevocations.Apply(coordinator, [revocation]).Length == 1, "Could not record the authorized revocation");
+        Reject<InvalidOperationException>(() => CoordinatorState.RemoveRevokedMember(coordinator, owner, current.Revision, revocation),
+            "A membership change orphaned a dependent node");
+        var relocated = CoordinatorState.PlaceParent(coordinator, owner, current.Revision, childId, ownerId);
+        var baseRevision = relocated.Configuration.Revision;
+        var removed = CoordinatorState.RemoveRevokedMember(coordinator, owner, baseRevision, revocation);
+        var removalRevision = removed.Configuration.Revision;
+        Require(removed.Configuration.Previous == baseRevision &&
+            removed.Configuration.Members.SequenceEqual(relocated.Configuration.Members.Where(member => member.Node != parentId)) &&
+            coordinator.Nodes().Any(node => node.Id == parentId && !node.Removed) && coordinator.Resolve(parentId) is null &&
+            CoordinatorState.RemoveRevokedMember(coordinator, owner, removalRevision, revocation).Configuration.Revision == removalRevision,
+            "Removal changed placement or priority, erased the raw identity, or could not be replayed safely");
+        Reject<InvalidOperationException>(() => CoordinatorState.RemoveRevokedMember(coordinator, owner, baseRevision, revocation),
+            "A stale expected revision rewrote the membership table");
+        Require(!CoordinatorState.Accept(follower, removed), "A recipient accepted membership removal before applying the administrator revocation");
+        foreach (var node in new[] { excluded, follower, uneven, lagging })
+            Require(CoordinatorRevocations.Apply(node, [revocation]).Length == 1, "A participant did not record the published revocation");
+        var otherDecision = CoordinatorRevocation.Sign(revocation.Decision with { Decision = Guid.NewGuid() }, admin);
+        var swapped = removed with { Authority = removed.Authority! with { Removal = otherDecision } };
+        var wrongRoster = removed.Configuration with
+        {
+            Members = relocated.Configuration.Members.Where(member => member.Node != peerId).ToArray()
+        };
+        var signedWrongRoster = CoordinatorMigration.Sign(JsonSerializer.SerializeToUtf8Bytes(new
+            { Purpose = "pnt-coordinator-member-removal-v1", Configuration = wrongRoster, Removal = revocation }, App.Json), owner);
+        var arbitrary = removed with { Configuration = wrongRoster, Signature = signedWrongRoster };
+        var outsiderId = Certificate.Id(outsider);
+        uneven.Put(new Node(outsiderId, "Unrelated raw node", "127.0.0.1", Certificate.Fingerprint(outsider), App.Now));
+        Require(!CoordinatorState.Accept(follower, swapped) && !CoordinatorState.Accept(follower, arbitrary) &&
+            !CoordinatorState.Accept(excluded, removed) && !CoordinatorState.Accept(uneven, removed) &&
+            CoordinatorState.Accept(follower, removed) && follower.NodePlacements().Single().Parent == ownerId,
+            "A forged removal, unknown raw member or removed self was accepted, or revised placement was lost");
+
+        var handed = CoordinatorState.Transfer(coordinator, owner, removalRevision, peerId);
+        Require(handed.Authority?.Steps.Any(step => step.Removal?.Decision == revocation.Decision) == true &&
+            CoordinatorState.Accept(follower, handed) && CoordinatorState.Accept(lagging, handed),
+            "Later authority history lost removal or could not catch up with a historical identity retained locally");
+        Console.WriteLine("PASS: signed roster removal preserves topology and historical identities and rejects mismatched or replayed revisions");
     }
 }

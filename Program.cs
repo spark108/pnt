@@ -326,6 +326,12 @@ static class App
                     StoreData: JsonSerializer.SerializeToElement(CoordinatorAdministration.ReadRecovery(recoveryPath), Json)), TimeSpan.FromSeconds(20));
                 Console.WriteLine("Полномочия координатора восстановлены. Синхронизация " + await Broadcast(db, cert) + ".");
                 break;
+            case ["node", "coordinator", "prune", var prunedNode]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdministration.RemoveRequest,
+                    Target: prunedNode.ToLowerInvariant(), Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Подписанный состав обновлён. Синхронизация " + await Broadcast(db, cert) + ".");
+                break;
             case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
                 LocalAccess.DemandAdministrator();
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.LocalPriorityRequest,

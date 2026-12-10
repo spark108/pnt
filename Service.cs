@@ -173,14 +173,15 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
             CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
-            CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest)
+            CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
-            else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest)
+            else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest or
+                CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest)
                 await Peer.Send(peer.Stream, AdministerCoordinator(request), stop.Token);
             else if (request.Type == CoordinatorTapRequest.Local)
             {
@@ -633,6 +634,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             signedRevocations = [.. signedRevocations, .. (proof.Steps ?? []).Where(step => step?.Recovery?.Decision?.Revocation is not null)
                 .Select(step => step.Recovery!.Decision.Revocation)];
             if (proof.Recovery?.Decision?.Revocation is { } revoked) signedRevocations = [.. signedRevocations, revoked];
+            signedRevocations = [.. signedRevocations, .. (proof.Steps ?? []).Where(step => step?.Removal is not null).Select(step => step.Removal!)];
+            if (proof.Removal is { } removed) signedRevocations = [.. signedRevocations, removed];
         }
         if (signedRevocations.Length > 0)
         {

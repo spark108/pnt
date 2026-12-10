@@ -92,7 +92,7 @@ internal static class CoordinatorRolloutState
             RequireRelease(db, id, revision, release);
             var current = Read(old);
             RequireAvailable(current, id);
-            var ordered = FreezeRoster(configuration, db.Nodes(), members);
+            var ordered = FreezeRoster(configuration, db.Nodes(), CoordinatorRevocations.Load(db), members);
             if (current?.Id == id)
             {
                 if (current.Revision != revision || current.Release != release || !SameRoster(current.Members, ordered))
@@ -264,7 +264,7 @@ internal static class CoordinatorRolloutState
     }
 
     static CoordinatorRolloutMember[] FreezeRoster(CoordinatorConfiguration configuration, List<Node> nodes,
-        CoordinatorRolloutMember[] members)
+        SignedCoordinatorRevocation[] revocations, CoordinatorRolloutMember[] members)
     {
         if (members.Length != configuration.Members.Length)
             throw new ArgumentException("План обновления должен включать всех участников PNT.");
@@ -280,7 +280,8 @@ internal static class CoordinatorRolloutState
                 !hashes.TryAdd(member.Target, sha256) && hashes[member.Target] != sha256)
                 throw new ArgumentException("В плане PNT повторяется узел или не совпадают контрольные суммы одной платформы.");
         }
-        var active = nodes.Where(node => !node.Removed).ToDictionary(node => node.Id, StringComparer.Ordinal);
+        var revoked = revocations.Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
+        var active = nodes.Where(node => !node.Removed && !revoked.Contains((node.Id, node.Cert))).ToDictionary(node => node.Id, StringComparer.Ordinal);
         if (active.Count != configuration.Members.Length || configuration.Members.Any(member =>
             !active.TryGetValue(member.Node, out var node) || node.Cert != member.Fingerprint ||
             !targets.TryGetValue(member.Node, out var target) || !MatchesPlatform(node.Platform, target.Target)))

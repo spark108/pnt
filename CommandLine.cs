@@ -207,6 +207,7 @@ static class CommandLine
         Leaf("node coordinator admin-key set", "Закрепить публичный ключ администратора.", [("file", "PEM-файл публичного ключа P-256.")]);
         Leaf("node coordinator admin-key status", "Показать отпечаток закреплённого ключа администратора.");
         Leaf("node coordinator revoke", "Применить подписанный административный отзыв узла.", [("file", "Файл отзыва.")]);
+        Leaf("node coordinator prune", "Исключить отозванный узел из подписанного состава.", [("node", "ID отозванного узла.")]);
         Leaf("node coordinator revoke-sign", "Подписать отзыв узла локально.", [("cluster", "ID кластера."), ("node", "ID узла."),
             ("fingerprint", "Отпечаток сертификата узла SHA-256."), ("key", "PEM-файл закрытого ключа P-256."),
             ("file", "Путь для нового JSON-файла.")]);

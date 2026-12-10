@@ -30,7 +30,7 @@ internal static class CoordinatorUpdateState
                 db.Self() is not { Removed: false } self || self.Id != local || !Authorized(self, configuration))
                 throw new UnauthorizedAccessException("Принять заявку на обновление может только действующий координатор PNT.");
             var member = db.Nodes().FirstOrDefault(node => node.Id == requester);
-            if (member is not { Removed: false } || !Authorized(member, configuration))
+            if (member is not { Removed: false } || !Authorized(member, configuration) || CoordinatorRevocations.Contains(db, member))
                 throw new UnauthorizedAccessException("Источник заявки отсутствует в подтверждённом составе PNT.");
 
             var previous = Read(old);
@@ -53,6 +53,9 @@ internal static class CoordinatorUpdateState
                     return null;
                 }
             }
+            var revoked = CoordinatorRevocations.Load(db).Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
+            if (configuration.Members.Any(node => revoked.Contains((node.Node, node.Fingerprint))))
+                throw new IOException("Перед обновлением исключите отозванные узлы из подписанного состава PNT.");
             var generation = Math.Max(previous?.Created ?? 0, CoordinatorRolloutRuntime.LastLocalGeneration(db));
             var created = Math.Max(App.Now, checked(generation + 1));
             result = new CoordinatorUpdateOperation(request, requester, revision, created, Requested);
@@ -60,6 +63,15 @@ internal static class CoordinatorUpdateState
         });
         return result!;
     }
+
+    internal static bool WithdrawUnprepared(Store db, string local, Guid revision, Guid operation) =>
+        db.ChangeCoordinatorUpdateMetadata(old =>
+        {
+            if (Read(old) is not { } request || request.Id != operation || request.Revision != revision ||
+                CoordinatorState.Load(db)?.Configuration is not { } authority || authority.Revision != revision || authority.Coordinator != local ||
+                CoordinatorRolloutState.Load(db)?.Id == operation) return null;
+            return "null";
+        });
 
     internal static bool HandoffImported(SignedCoordinatorConfiguration authority, CoordinatorUpdateOperation? request,
         CoordinatorRolloutPlan? plan)
@@ -75,7 +87,7 @@ internal static class CoordinatorUpdateState
         configuration.Members.Any(member => member.Node == node.Id && member.Fingerprint == node.Cert);
 
     static CoordinatorUpdateOperation? Read(string? value) =>
-        value is null ? null : JsonSerializer.Deserialize<CoordinatorUpdateOperation>(value, App.Json) ??
+        value is null or "null" ? null : JsonSerializer.Deserialize<CoordinatorUpdateOperation>(value, App.Json) ??
             throw new InvalidDataException("Сохранённая заявка на обновление PNT повреждена.");
 }
 

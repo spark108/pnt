@@ -106,13 +106,13 @@ internal static partial class CoordinatorState
         return db.ChangeCoordinatorMetadata(old =>
         {
             if (Read(old) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
-                HasRevokedAuthority(db, local.State.Configuration, history, incoming.Authority))
+                HasRevokedAuthority(db, local.State.Configuration, history, incoming.Authority) ||
+                HasUnappliedRemovals(db, local.State.Configuration, history, incoming.Authority))
                 return null;
             if (incoming.Authority is { Rollout: not null } or { Recovery: not null } && db.Get("self") == incoming.Configuration.Coordinator)
                 return null;
             var baseline = local.State.Configuration;
-            var audit = baseline.Mode == Audit;
-            if (!MatchesLocal(db, audit ? baseline : incoming.Configuration, audit)) return null;
+            if ((baseline.Mode == Audit && !MatchesLocal(db, baseline, true)) || !MatchesLocal(db, incoming.Configuration, false)) return null;
             return Serialize(local with { State = incoming });
         });
     }
@@ -183,7 +183,7 @@ internal static partial class CoordinatorState
     static (string Cluster, Node Self, Node[] Members) RequireLocalMember(Store db, CoordinatorConfiguration configuration)
     {
         var membership = LocalMembership(db);
-        if (!MatchesMembers(configuration, membership) ||
+        if (!MatchesMembers(db, configuration, membership) ||
             configuration.Mode == Audit && !MatchesPlacements(configuration, membership.Members, db.NodePlacements()))
             throw new InvalidOperationException("Состав, идентичности или размещение узлов не совпадают с подписанной таблицей PNT.");
         return membership;
@@ -194,19 +194,23 @@ internal static partial class CoordinatorState
         try
         {
             var membership = LocalMembership(db);
-            return MatchesMembers(configuration, membership) &&
+            return MatchesMembers(db, configuration, membership) &&
                 (!checkPlacements || MatchesPlacements(configuration, membership.Members, db.NodePlacements()));
         }
         catch (InvalidOperationException) { return false; }
     }
 
-    static bool MatchesMembers(CoordinatorConfiguration configuration, (string Cluster, Node Self, Node[] Members) membership)
+    static bool MatchesMembers(Store db, CoordinatorConfiguration configuration, (string Cluster, Node Self, Node[] Members) membership)
     {
-        if (configuration.Cluster != membership.Cluster || membership.Members.Length != configuration.Members.Length)
+        if (configuration.Cluster != membership.Cluster ||
+            !configuration.Members.Any(member => member.Node == membership.Self.Id && member.Fingerprint == membership.Self.Cert))
             return false;
         var localMembers = membership.Members.ToDictionary(node => node.Id, StringComparer.Ordinal);
-        return configuration.Members.All(member => localMembers.TryGetValue(member.Node, out var local) &&
-            local.Cert == member.Fingerprint);
+        if (!configuration.Members.All(member => localMembers.Remove(member.Node, out var local) && local.Cert == member.Fingerprint)) return false;
+        if (localMembers.Count == 0) return true;
+        if (configuration.Mode != Ready) return false;
+        var revoked = RevokedIdentities(db);
+        return localMembers.Values.All(member => revoked.Contains((member.Id, member.Cert)));
     }
 
     static bool MatchesPlacements(CoordinatorConfiguration configuration, Node[] members, NodePlacement[] placements)
@@ -249,8 +253,10 @@ internal static partial class CoordinatorState
     }
 
     static byte[] SignedBytes(CoordinatorConfiguration configuration, CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove,
-        CoordinatorRolloutAuthority? rollout, string? adminKeyPin)
+        CoordinatorRolloutAuthority? rollout, string? adminKeyPin, SignedCoordinatorRevocation? removal)
     {
+        if (removal is not null)
+            return JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-member-removal-v1", Configuration = configuration, Removal = removal }, App.Json);
         if (adminKeyPin is not null)
             return JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-admin-key-v1", Configuration = configuration, AdminKeyPin = adminKeyPin }, App.Json);
         if (rollout is not null)
@@ -263,12 +269,12 @@ internal static partial class CoordinatorState
 
     static SignedCoordinatorConfiguration Sign(CoordinatorConfiguration configuration, X509Certificate2 identity,
         CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null,
-        string? adminKeyPin = null)
+        string? adminKeyPin = null, SignedCoordinatorRevocation? removal = null)
     {
         if (!Valid(configuration)) throw new InvalidDataException("Недопустимая конфигурация координатора PNT.");
         using var sign = identity.GetECDsaPrivateKey() ??
             throw new UnauthorizedAccessException("Нет ключа подписи координатора PNT.");
-        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin), HashAlgorithmName.SHA256));
+        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin, removal), HashAlgorithmName.SHA256));
     }
 
     static bool Verify(SignedCoordinatorConfiguration? value) => Verify(value, out _);
@@ -287,7 +293,7 @@ internal static partial class CoordinatorState
 
     static bool VerifySignature(CoordinatorConfiguration configuration, CoordinatorMember authority, byte[]? certificate, byte[]? signature,
         CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null,
-        string? adminKeyPin = null)
+        string? adminKeyPin = null, SignedCoordinatorRevocation? removal = null)
     {
         if (certificate is not { Length: > 0 and <= 4096 } || signature is not { Length: > 0 and <= 256 }) return false;
         try
@@ -296,7 +302,7 @@ internal static partial class CoordinatorState
             if (Certificate.Id(cert) != authority.Node || Certificate.Fingerprint(cert) != authority.Fingerprint)
                 return false;
             using var sign = cert.GetECDsaPublicKey();
-            return sign?.VerifyData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin), signature, HashAlgorithmName.SHA256) == true;
+            return sign?.VerifyData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin, removal), signature, HashAlgorithmName.SHA256) == true;
         }
         catch (CryptographicException) { return false; }
     }

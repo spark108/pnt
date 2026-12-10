@@ -46,12 +46,25 @@ static partial class CoordinatorChecks
                 observing.Current.Configuration.Revision == recovered.Configuration.Revision &&
                 CoordinatorRevocations.Contains(watching, oldId, Certificate.Fingerprint(predecessor)) && watching.Resolve(oldId) is null &&
                 !observing.SystemWrites, "Sync did not apply the pin, embedded revocation and recovery in that order");
+            Reject<IOException>(() => CoordinatorUpdateState.Accept(after, successorId, recovered.Configuration.Revision, Guid.NewGuid(), successorId),
+                "Update requests must wait for removal of revoked participants from the signed roster");
+            var pruned = CoordinatorState.RemoveRevokedMember(after, successor, recovered.Configuration.Revision, revoke);
+            await ProbeThroughLoopback(service, successor, observer, new Message("sync", Id: successorId, Target: observerId, Coordinator: pruned));
+            Require(observing.Current?.Configuration.Members.All(member => member.Node != oldId) == true &&
+                watching.Nodes().Any(node => node.Id == oldId), "Sync lost the certified removal or deleted the historical identity");
+            var rollout = CoordinatorUpdateState.Accept(after, successorId, pruned.Configuration.Revision, Guid.NewGuid(), successorId);
+            var release = new string('d', 40);
+            CoordinatorRolloutState.PinRelease(after, successorId, pruned.Configuration.Revision, rollout.Id, release);
+            var plan = CoordinatorRolloutState.Begin(after, successorId, pruned.Configuration.Revision, rollout.Id, release,
+                pruned.Configuration.Members.Select(member => new CoordinatorRolloutMember(member.Node, "linux-x64-debian13", new string('a', 64))).ToArray());
+            Require(plan.Members.Length == 2 && plan.Members.All(member => member.Node != oldId),
+                "The archived identity interfered with the roster of a new rollout");
         }
         finally
         {
             service.Stop();
             MultiplexPool.CloseLocal(observerId);
         }
-        Console.WriteLine("PASS: recovery sync applies administrator trust and revocation before importing the successor");
+        Console.WriteLine("PASS: recovery sync applies administrator trust, revocation and signed removal before a new rollout");
     }
 }

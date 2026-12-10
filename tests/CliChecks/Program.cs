@@ -124,6 +124,8 @@ await Invoke("node","coordinator","revoke","decision.json");
 Require(executed is ["node","coordinator","revoke","decision.json"],"Administrator revocation lost its signed file.");
 await Invoke("node","coordinator","recover","successor.json");
 Require(executed is ["node","coordinator","recover","successor.json"],"Administrator recovery lost its signed file.");
+await Invoke("node","coordinator","prune","0123456789abcdef");
+Require(executed is ["node","coordinator","prune","0123456789abcdef"],"Pruning a revoked participant lost its ID.");
 await Invoke("node","coordinator","place","member","upper","lower");
 Require(executed is ["node","coordinator","place","member","upper","lower"],"Priority change lost its neighbors.");
 var inviteHelp=await Invoke("node","invite","--help");Require(!inviteHelp.Output.Contains("accept")&&inviteHelp.Output.Contains("create"),"Member help offered joining by invite");

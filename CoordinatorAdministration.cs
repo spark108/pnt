@@ -8,6 +8,7 @@ internal static class CoordinatorAdministration
     internal const string PinRequest = "local-coordinator-admin-key";
     internal const string RevokeRequest = "local-coordinator-revoke";
     internal const string RecoveryRequest = "local-coordinator-recover";
+    internal const string RemoveRequest = "local-coordinator-remove-revoked";
 
     internal static string ReadKey(string path)
     {
