@@ -127,7 +127,8 @@ internal sealed partial class StorageControl : IDisposable
             var localBlocks = store ??= new StorageBlockStore(Path.Combine(directory, "metadata"), mountRoot, node, cancellation: token);
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
-                () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles);
+                () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles,
+                () => clusterNetwork?.StoragePlacements() ?? []);
             active++;
             return (localBlocks, localFiles);
         }

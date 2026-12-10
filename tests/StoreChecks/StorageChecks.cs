@@ -409,7 +409,8 @@ static class StorageChecks
         var folder = Directory.CreateDirectory(Path.Combine(root, "file-coverage")).FullName;
         using var store = new StorageBlockStore(Path.Combine(folder, "metadata"), Path.Combine(folder, "mount"), self, 0);
         var volume = store.Add(Directory.CreateDirectory(Path.Combine(folder, "volume")).FullName, 32 * 1024 * 1024, 0, 0);
-        var files = new StorageFileSystem(store, self);
+        NodePlacement[] placements = [];
+        var files = new StorageFileSystem(store, self, placements: () => placements);
         var sample = new byte[2 * StorageChunker.Maximum + 1];
         var version = await files.Write("general", "/coverage", new MemoryStream(sample), null, default);
         var parts = files.InspectBlocks(version.File, version.Id, 0);
@@ -421,20 +422,37 @@ static class StorageChecks
 
         files.AllowPeer(firstPeer, "general", true, sync: true);
         files.AllowPeer(secondPeer, "general", true, sync: true);
-        store.Metadata(index =>
+        void RecordCopy(string hash, string node) => store.Metadata(index =>
         {
             var meta = new StorageMetadata(index);
-            foreach (var hash in parts.Select(part => part.Extent.Hash).Distinct())
-                foreach (var node in new[] { self, firstPeer, secondPeer })
-                {
-                    var call = new StoragePeerCall(1, self, node, "store-block", Guid.NewGuid(), 0,
-                        StorageMetadata.General, version.Id, [hash]);
-                    meta.NotePlacement(new StoragePlacementProof(new StoragePlacement(call, Guid.NewGuid()), [], []));
-                }
+            var call = new StoragePeerCall(1, self, node, "store-block", Guid.NewGuid(), 0,
+                StorageMetadata.General, version.Id, [hash]);
+            meta.NotePlacement(new StoragePlacementProof(new StoragePlacement(call, Guid.NewGuid()), [], []));
             return true;
         });
+        RecordCopy(parts[0].Extent.Hash, firstPeer);
+        Require(Coverage() == new StorageFileCoverage(version.Size, 0.5m) && Coverage().ToleratedNodeFailures == 0,
+            "Only one of two unique blocks has an additional copy, even though it spans two extents.");
+        placements = [new(firstPeer, self, 1)];
+        Require(Coverage().Resilience == 0, "A child copy gives no additional protection when its parent holds the same block.");
+        placements = [];
+        RecordCopy(parts[0].Extent.Hash, secondPeer);
+        Require(Coverage().Resilience == 0.5m, "Extra copies of a block cannot advance progress twice.");
+        RecordCopy(parts[^1].Extent.Hash, firstPeer);
+        Require(Coverage() == new StorageFileCoverage(version.Size, 1.5m) && Coverage().ToleratedNodeFailures == 1,
+            "Both blocks now survive one node outage and one of the two has a third copy.");
+        RecordCopy(parts[^1].Extent.Hash, secondPeer);
+        foreach (var part in parts) RecordCopy(part.Extent.Hash, self);
         Require(Coverage() == new StorageFileCoverage(version.Size, 2),
             "Only two distinct remote holders and the local node can protect these blocks.");
+        placements = [new(firstPeer, self, 1), new(secondPeer, firstPeer, 2)];
+        Require(Coverage() == new StorageFileCoverage(version.Size, 0),
+            "A parent, child and nested descendant form a single failure domain.");
+        const string separateParent = "0000000000000004";
+        placements = [new(firstPeer, separateParent, 1), new(secondPeer, separateParent, 2)];
+        Require(Coverage() == new StorageFileCoverage(version.Size, 1),
+            "Two siblings count as one remote failure domain even when their parent has no block copies.");
+        placements = [];
         files.AllowPeer(secondPeer, "general", true);
         Require(Coverage() == new StorageFileCoverage(version.Size, 1) &&
             files.InspectBlocks(version.File, version.Id, 0).All(part => part.RemoteNodes.SequenceEqual([firstPeer, secondPeer])),
@@ -449,16 +467,19 @@ static class StorageChecks
             transaction.Commit();
             return replica;
         });
-        Require(Coverage() == new StorageFileCoverage(version.Size, 0),
+        Require(Coverage() == new StorageFileCoverage(version.Size, 0.5m),
             "Cached bytes must count toward local coverage without increasing resilience.");
-        Require(store.Evict(cached, _ => true, default) && Coverage() == new StorageFileCoverage(1, 0),
+        Require(store.Evict(cached, _ => true, default) && Coverage() == new StorageFileCoverage(1, 0.5m),
             "Removing the cached block must remove both extents from local coverage.");
         files.AllowPeer(firstPeer, "general", false);
         Require(Coverage() == new StorageFileCoverage(1, null),
             "A single block with no eligible durable holder must yield unknown resilience.");
         await store.Detach(volume.Id, default, (_, _, _) => Task.CompletedTask);
         Require(Coverage() == new StorageFileCoverage(0, null), "Offline volumes must leave local coverage.");
-        Console.WriteLine("PASS: file coverage for repeated extents, eligible remote holders, cached blocks and offline volumes.");
+        var empty = await files.Write("general", "/empty-coverage", new MemoryStream(), null, default);
+        Require(files.InspectCoverage(empty.File, empty.Id) == new StorageFileCoverage(0, null),
+            "The coefficient is unavailable when the version has no blocks.");
+        Console.WriteLine("PASS: fractional coverage for unique blocks, dependency trees, eligible remote holders and cached or offline blocks.");
     }
 
     static async Task CheckAreaStatus(string root)

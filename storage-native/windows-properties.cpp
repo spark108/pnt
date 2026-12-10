@@ -281,7 +281,7 @@ void Render(Page& page, Reply reply)
     const auto message = !reply.error.empty() ? reply.error.c_str() : page.rows.empty() ? L"Записей нет."
         : page.tab == Blocks ? L"Копии — число других узлов по квитанциям размещения."
         : page.tab == Versions ? L"Восстановление создаёт новую текущую версию."
-        : hasDurability ? L"Отказоустойчивость — допустимое число отказов узлов." : L"";
+        : hasDurability ? L"Целая часть — допустимое число отказов групп.\r\nДробная — доля блоков с ещё одной копией.\r\nРодитель и его потомки считаются одной группой." : L"";
     SetWindowTextW(page.status, message);
     Controls(page);
 }
@@ -367,7 +367,8 @@ void Layout(HWND dialog, Page& page)
         MoveWindow(page.priorityDetails, formLeft, formTop + 2 * button + pad, formWidth, 2 * button, TRUE);
     if (page.recursive)
         MoveWindow(page.recursive, formLeft, formTop + 2 * button + pad, formWidth, 2 * button, TRUE);
-    MoveWindow(page.status, pad, bounds.bottom - button * 2 - pad, bounds.right - 2 * pad, button, TRUE);
+    const int statusHeight = page.tab == Information && !page.directory ? 2 * button : button;
+    MoveWindow(page.status, pad, bounds.bottom - button * 2 - pad, bounds.right - 2 * pad, statusHeight, TRUE);
     const int width = std::min(125, (static_cast<int>(bounds.right) - 4 * pad) / 3);
     MoveWindow(page.previous, pad, bounds.bottom - button - pad, width, button, TRUE);
     MoveWindow(page.next, 2 * pad + width, bounds.bottom - button - pad, width, button, TRUE);
@@ -450,6 +451,7 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
                 page->nextCursor = -1;
                 page->back.clear();
                 page->rows.clear();
+                Layout(dialog, *page);
                 Columns(*page);
                 Refresh(dialog, *page);
             } else if (note->idFrom == ListId && note->code == LVN_ITEMCHANGED) Controls(*page);

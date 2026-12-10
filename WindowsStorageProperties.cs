@@ -44,7 +44,7 @@ internal static class WindowsStorageProperties
                     Row("Файл", current.Entry.Name), Row("Область", area.Name), Row("ID файла", file.ToString("D")),
                     Row("Размер", head is null ? "—" : Number(head.Size) + " байт"),
                     Row("На этом узле", coverage is null ? "—" : Percent(coverage.LocalBytes, head!.Size)),
-                    Row("Отказоустойчивость", coverage?.ToleratedNodeFailures is { } failures ? Number(failures) : "—"),
+                    Row("Отказоустойчивость", coverage?.Resilience is { } resilience ? FormatResilience(resilience) : "—"),
                     Row("Создан", Date(current.Created)), Row("Изменён", head is null ? "—" : Date(head.Created)),
                     Row("Текущая версия", current.Heads.Length == 1 ? head!.Id.ToString("D") : current.Heads.Length > 1 ? "Конфликт версий" : "—"),
                     Row("Запись", AccessLabel(area))
@@ -137,7 +137,7 @@ internal static class WindowsStorageProperties
             {
                 var coverage = core.UseFiles(files => files.InspectCoverage(opened.Entry.Id, head.Id), token);
                 rows.Add(Row(coverage.ToleratedNodeFailures is { } failures
-                    ? $"Минимум копий блока по данным ядра: {Number(failures + 1)}."
+                    ? $"Минимум независимых копий блока по данным ядра: {Number(failures + 1)}."
                     : "Ядро пока не подтвердило копии всех блоков."));
             }
         }
@@ -150,6 +150,16 @@ internal static class WindowsStorageProperties
     static string Row(params string[] values) => string.Join('\t', values.Select(Clean)) + "\n";
     static string Clean(string value) => new(value.Take(1024).Select(character => char.IsControl(character) ? ' ' : character).ToArray());
     static string Number(long value) => value.ToString(CultureInfo.InvariantCulture);
+    static string FormatResilience(decimal value)
+    {
+        var whole = decimal.Truncate(value);
+        var digits = 2;
+        var displayed = decimal.Round(value, digits, MidpointRounding.ToZero);
+        while (displayed == whole && displayed != value)
+            displayed = decimal.Round(value, ++digits, MidpointRounding.ToZero);
+        return displayed.ToString($"F{digits}", DisplayCulture);
+    }
+
     static string Percent(long localBytes, long size)
     {
         if (size == 0 || localBytes == size) return "100 %";

@@ -276,7 +276,7 @@ static class WindowsMountChecks
         var info = Control(read, WindowsStorageProperties.QueryCode, "info");
         if (!info.Contains("Область\tgeneral", StringComparison.Ordinal)) throw new Exception("The ordinary user cannot inspect the mounted file.");
         if (!info.Contains("На этом узле\t100 %\n", StringComparison.Ordinal) ||
-            !info.Contains("Отказоустойчивость\t0\n", StringComparison.Ordinal))
+            !info.Contains("Отказоустойчивость\t0,00\n", StringComparison.Ordinal))
             throw new Exception("One local copy must give full local placement and no tolerance for node failures.");
         var blocks = Control(read, WindowsStorageProperties.QueryCode, "blocks\t0");
         if (blocks.Split('\n')[1].Split('\t') is not ["0", "12", { Length: 64 }, { Length: > 0 }, "—", "0"])

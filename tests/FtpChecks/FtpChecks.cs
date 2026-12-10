@@ -98,7 +98,7 @@ static class FtpChecks
             var remoteFile = otherStorage.UseFiles(files => files.Stat("general", "/remote-only.bin"), stop.Token);
             var placement = WindowsStorageProperties.Execute(otherStorage, caller, info.Areas[0], remoteFile, "info", false, stop.Token);
             Assert(placement.Contains("На этом узле\t0 %\n", StringComparison.Ordinal) &&
-                placement.Contains("Отказоустойчивость\t0\n", StringComparison.Ordinal),
+                placement.Contains("Отказоустойчивость\t0,00\n", StringComparison.Ordinal),
                 "A file stored only on one remote node has no local data or tolerance for node failures");
             var blockPage = WindowsStorageProperties.Execute(otherStorage, caller, info.Areas[0], remoteFile, "blocks\t0", false, stop.Token);
             Assert(blockPage.Split('\n', StringSplitOptions.RemoveEmptyEntries).Skip(1).ToArray() is { Length: > 0 } rows &&
@@ -119,6 +119,25 @@ static class FtpChecks
                 "Rollback did not publish a new version using remote blocks");
 
             await AddVolume(otherStorage,otherStoragePath,Directory.CreateDirectory(Path.Combine(directory,"other-volume")).FullName);
+            var restoredFile=otherStorage.UseFiles(files=>files.Stat("general","/remote-only.bin"),stop.Token);
+            var restoredBlocks=otherStorage.UseFiles(files=>files.InspectBlocks(restoredFile.Entry.Id,rollback.Id,0),stop.Token);
+            var firstBlock=restoredBlocks[0].Extent;
+            await otherStorage.UseFilesAsync(files=>files.AcceptPlacement(ids[2],area,
+                remotePayload.AsSpan((int)firstBlock.Offset,firstBlock.Length).ToArray(),stop.Token,caller),stop.Token);
+            otherStorage.Attach(caller);
+            var uniqueBlocks=restoredBlocks.Select(block=>block.Extent.Hash).Distinct().Count();
+            var fractionalPlacement=WindowsStorageProperties.Execute(otherStorage,caller,info.Areas[0],restoredFile,"info",false,stop.Token);
+            Assert(uniqueBlocks>1 && fractionalPlacement.Contains($"Отказоустойчивость\t0,{100/uniqueBlocks:D2}\n",StringComparison.Ordinal),
+                "One additional stable copy must show fractional resilience in the file properties response");
+            stores[0].ChangeNodePlacement(ids[2],ids[0]);
+            try
+            {
+                var sameHostPlacement=WindowsStorageProperties.Execute(otherStorage,caller,info.Areas[0],restoredFile,"info",false,stop.Token);
+                Assert(sameHostPlacement.Contains("Отказоустойчивость\t0,00\n",StringComparison.Ordinal),
+                    "A parent and child must count as one independent group in the file properties response");
+            }
+            finally { stores[0].ChangeNodePlacement(ids[2],null); }
+
             var hotBytes=new byte[]{78,9,33,44};
             var hot=await storage.UseFilesAsync(files=>files.Write("general","/hot.bin",new MemoryStream(hotBytes),null,stop.Token),stop.Token);
             await caller.Sync(otherStorage,ids[2],stop.Token);

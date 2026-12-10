@@ -12,15 +12,18 @@ internal sealed partial class StorageFileSystem
     readonly string node;
     readonly System.Security.Cryptography.X509Certificates.X509Certificate2? identity;
     readonly Func<string[]> generalMembers;
+    readonly Func<NodePlacement[]> nodePlacements;
     readonly StorageSystemView systemView;
 
     internal StorageFileSystem(StorageBlockStore blocks, string node,
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
-        Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null)
+        Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null,
+        Func<NodePlacement[]>? placements = null)
     {
         this.blocks = blocks;
         this.node = node;
         this.identity = identity;
+        nodePlacements = placements ?? (() => []);
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
         Change(meta =>

@@ -69,33 +69,45 @@ internal sealed partial class StorageMetadata
             ("$readWrite", (int)StorageVolumeMode.ReadWrite), ("$readOnly", (int)StorageVolumeMode.ReadOnly)).ToArray();
     }
 
-    internal StorageFileCoverage FileCoverage(Guid area, Guid version, string self, Guid[] readableVolumes)
+    internal StorageFileCoverage FileCoverage(Guid area, Guid version, string self, Guid[] readableVolumes,
+        IReadOnlyDictionary<string, string> domains)
     {
-        var peers = SyncTargets().Where(target => target.Area == area && target.Node != self).Select(target => target.Node);
+        var peers = SyncTargets().Where(target => target.Area == area && target.Node != self)
+            .Select(target => new { node = target.Node, domain = domains.GetValueOrDefault(target.Node, target.Node) });
+        var localDomain = domains.GetValueOrDefault(self, self);
         using var query = Query("""
             WITH readable AS (SELECT value FROM json_each($volumes)),
-            eligible AS (SELECT value FROM json_each($peers)),
+            eligible AS (SELECT value->>'node' AS node, value->>'domain' AS domain FROM json_each($peers)),
             extents AS (SELECT hash, sum(length) AS bytes FROM vfs_parts WHERE version=$version GROUP BY hash),
-            known AS (
-              SELECT extents.bytes,
+            local_copies AS (
+              SELECT extents.hash, extents.bytes,
                 EXISTS(SELECT 1 FROM local_blocks b WHERE b.domain=$area AND b.hash=extents.hash
                        AND b.volume IN readable) AS local,
                 EXISTS(SELECT 1 FROM local_blocks b JOIN local_volumes v ON v.id=b.volume
                        WHERE b.domain=$area AND b.hash=extents.hash AND b.volume IN readable
                          AND v.mode IN ($readWrite,$readOnly)
                          AND NOT EXISTS(SELECT 1 FROM local_replica_cache c
-                           WHERE c.volume=b.volume AND c.domain=b.domain AND c.hash=b.hash)) AS stable,
-                (SELECT coalesce(sum(p.node IN eligible),0) FROM vfs_remote_placements p
-                 WHERE p.area=$area AND p.hash=extents.hash) AS remote
+                           WHERE c.volume=b.volume AND c.domain=b.domain AND c.hash=b.hash)) AS stable
               FROM extents
+            ),
+            known AS (
+              SELECT bytes, local, stable + (
+                SELECT count(DISTINCT e.domain) FROM vfs_remote_placements p JOIN eligible e ON e.node=p.node
+                WHERE p.area=$area AND p.hash=local_copies.hash AND (local_copies.stable=0 OR e.domain<>$localDomain)
+              ) AS copies FROM local_copies
+            ),
+            coverage AS (
+              SELECT coalesce(sum(bytes*local),0) AS local_bytes, min(copies) AS minimum, count(*) AS blocks FROM known
             )
-            SELECT coalesce(sum(bytes*local),0), nullif(min(stable+remote),0)-1 FROM known
+            SELECT local_bytes, minimum, blocks, (SELECT count(*) FROM known WHERE copies>coverage.minimum)
+            FROM coverage
             """, ("$area", Id(area)), ("$version", Id(version)), ("$peers", JsonSerializer.Serialize(peers)),
-            ("$volumes", JsonSerializer.Serialize(readableVolumes.Select(Id))),
+            ("$volumes", JsonSerializer.Serialize(readableVolumes.Select(Id))), ("$localDomain", localDomain),
             ("$readWrite", (int)StorageVolumeMode.ReadWrite), ("$readOnly", (int)StorageVolumeMode.ReadOnly));
         using var row = query.ExecuteReader();
         row.Read();
-        return new(row.GetInt64(0), row.IsDBNull(1) ? null : row.GetInt32(1));
+        var minimum = row.IsDBNull(1) ? 0 : row.GetInt32(1);
+        return new(row.GetInt64(0), minimum == 0 ? null : minimum - 1 + row.GetInt64(3) / (decimal)row.GetInt64(2));
     }
 
     internal bool MayCache(StorageBlockId block)

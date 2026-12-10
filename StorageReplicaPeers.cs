@@ -4,6 +4,8 @@ internal sealed partial class StorageNetwork
 {
     internal bool CanReclaim(StorageSyncTarget[] peers) => peers.Length != 0 && PriorityMetadataReady(peers);
 
+    internal NodePlacement[] StoragePlacements() => members.NodePlacements();
+
     internal IEnumerable<StorageSyncTarget> PreferOtherHosts(IEnumerable<StorageSyncTarget> peers, string hash)
     {
         var parents = NodePlacement.Parents(members.Nodes(), members.NodePlacements());
