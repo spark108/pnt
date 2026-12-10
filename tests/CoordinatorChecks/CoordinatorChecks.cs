@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace Pnt;
 
-static class CoordinatorChecks
+static partial class CoordinatorChecks
 {
     static readonly string Cluster = new('A', 32);
     static readonly string Release = new('b', 40);
@@ -18,10 +18,38 @@ static class CoordinatorChecks
         try
         {
             await Check(temporary.FullName);
+            CheckColdInventory(temporary.FullName);
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }
+    }
+
+    static void CheckColdInventory(string directory)
+    {
+        using var authority = Certificate.Load(Path.Combine(directory, "cold-authority.pfx"));
+        using var follower = Certificate.Load(Path.Combine(directory, "cold-inventory-follower.pfx"));
+        var leader = Certificate.Id(authority);
+        var node = Certificate.Id(follower);
+        var release = ComponentRelease.Installed ?? throw new Exception("Missing test revision");
+        using var db = Create(Path.Combine(directory, "cold-inventory.db"), authority, [authority, follower], leader, node);
+        CoordinatorState.Bootstrap(db, authority, release);
+        var migration = new CoordinatorMigration(db, authority);
+        migration.Start();
+        var cold = new CoordinatorColdMigration(db, authority);
+        var entry = new ColdInventoryEntry(node, "root@node-lab", "linux-x64-debian13");
+        Reject<ArgumentException>(() => cold.Schedule(migration, []), "Cold migration accepted an incomplete roster");
+        Reject<ArgumentException>(() => cold.Schedule(migration, [entry with { Ssh = "-oProxyCommand=test" }]),
+            "An SSH option was accepted as an administrative destination");
+        Reject<IOException>(() => cold.Schedule(migration, [entry with { Target = "win-arm64" }]),
+            "Cold migration accepted an unrelated platform");
+        var plan = cold.Schedule(migration, [entry]);
+        var resumed = new CoordinatorColdMigration(db, authority).Schedule(migration, [entry]);
+        Require(plan.Id == resumed.Id && plan.Members.Single().Stage == resumed.Members.Single().Stage &&
+            CoordinatorColdMigration.Load(db)?.Phase == "staging", "The cold migration did not retain its original stage");
+        Reject<IOException>(() => cold.Schedule(migration, [entry with { Ssh = "root@other-lab" }]),
+            "An active cold migration silently changed its administrative destination");
+        Console.WriteLine("PASS: cold inventory and durable per-node staging identity");
     }
 
     static async Task Check(string directory)
@@ -426,7 +454,7 @@ static class CoordinatorChecks
         Console.WriteLine("PASS: rollout target pin, audit barrier, exclusive grant, safe retries and administrator recovery");
     }
 
-    static Store Create(string path, X509Certificate2 local, X509Certificate2[] peers, string parent, string child)
+    static Store Create(string path, X509Certificate2 local, X509Certificate2[] peers, string? parent = null, string? child = null)
     {
         var db = new Store(path);
         db.Set("cluster", Cluster);
@@ -436,7 +464,7 @@ static class CoordinatorChecks
             var id = Certificate.Id(identity);
             db.Put(new Node(id, id, "127.0.0.1", Certificate.Fingerprint(identity), App.Now));
         }
-        db.ChangeNodePlacement(child, parent);
+        if (child is not null) db.ChangeNodePlacement(child, parent);
         return db;
     }
 

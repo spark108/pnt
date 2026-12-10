@@ -62,9 +62,14 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
 
     internal static int Bootstrap(string directory, X509Certificate2 identity, string[] args)
     {
-        if (args is not ([_] or ["import", _, _] or ["verify" or "rollback", _]))
-            throw new ArgumentException("Некорректная операция холодного перехода PNT.");
-        var release = args.Length == 1 ? args[0] : args[1];
+        var release = args switch
+        {
+            [var value] => value,
+            [var value, "--source", _] => value,
+            ["import", var value, _] => value,
+            ["verify" or "rollback", var value] => value,
+            _ => throw new ArgumentException("Некорректная операция холодного перехода PNT.")
+        };
         if (!UpdateRollout.Revision(release) || ComponentRelease.Installed != release)
             throw new IOException("Бинарник PNT не соответствует точной SHA-ревизии перехода.");
         if (args is ["verify", _])
@@ -114,6 +119,8 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         {
             if (previous is not null && previous.Configuration.Coordinator != Certificate.Id(identity))
                 throw new IOException("На узле уже закреплён другой координатор. Используйте полученное назначение.");
+            if (args is [_, "--source", var source])
+                CoordinatorRelease.RetainColdSource(directory, release, source, CancellationToken.None).GetAwaiter().GetResult();
             CoordinatorState.Bootstrap(db, identity, release);
         }
         Console.WriteLine(previous is null ? "prepared" : "existing");
@@ -121,6 +128,11 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
     }
 
     internal static void Export(Store db, X509Certificate2 identity, string target, string file)
+    {
+        WriteHandoff(CreateHandoff(db, identity, target), file);
+    }
+
+    internal static CoordinatorHandoff CreateHandoff(Store db, X509Certificate2 identity, string target)
     {
         var state = CoordinatorState.Load(db);
         if (state is null || state.Configuration.Mode != CoordinatorState.Audit ||
@@ -130,7 +142,11 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         var node = db.Resolve(target) ?? throw new IOException("Узел назначения не найден.");
         if (!state.Configuration.Members.Any(member => member.Node == node.Id && member.Fingerprint == node.Cert))
             throw new IOException("Узел отсутствует в таблице холодного перехода.");
-        var handoff = new CoordinatorHandoff(node.Id, state, identity.RawData, Sign(HandoffData(node.Id, state), identity));
+        return new CoordinatorHandoff(node.Id, state, identity.RawData, Sign(HandoffData(node.Id, state), identity));
+    }
+
+    internal static void WriteHandoff(CoordinatorHandoff handoff, string file)
+    {
         var destination = Path.GetFullPath(file);
         var temporary = Path.Combine(Path.GetDirectoryName(destination)!, ".pnt-coordinator-" + Guid.NewGuid().ToString("N"));
         var options = new FileStreamOptions { Access = FileAccess.Write, Mode = FileMode.CreateNew };
@@ -142,6 +158,28 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
             File.Move(temporary, destination);
         }
         finally { File.Delete(temporary); }
+    }
+
+    internal static async Task<bool> ConfirmParticipant(CoordinatorConfiguration state, CoordinatorMember member,
+        RouteTransport routing, CancellationToken token)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(12));
+        try
+        {
+            var challenge = Guid.NewGuid().ToString("N");
+            using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
+            var request = await RouteTransport.SendTask(peer, new Message(ProbeRequest, Id: state.Coordinator,
+                Target: member.Node, Secret: challenge, Name: state.Revision.ToString("N")));
+            var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), budget.Token);
+            return VerifyProbe(reply, new CoordinatorReadiness(challenge, member.Node, state.Cluster, state.Revision, state.Release),
+                member.Fingerprint);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is IOException or System.Net.Sockets.SocketException or
+            AuthenticationException or OperationCanceledException or TimeoutException or JsonException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     internal static Task RequestFinish(X509Certificate2 identity, CancellationToken token = default) =>
@@ -218,6 +256,12 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
                 Volatile.Write(ref current, result);
                 return result;
             });
+            if (CoordinatorColdMigration.Load(db) is null)
+            {
+                try { CoordinatorRelease.RemoveColdSource(App.Dir, state.Release); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                { Console.Error.WriteLine("pnt: очистка исходников холодного перехода: " + error.Message); }
+            }
         }
         finally { finish.Release(); }
     }
@@ -292,7 +336,7 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         reply.StoreData?.Deserialize<SignedCoordinatorReadiness>(App.Json) is { } proof && proof.Readiness == expected &&
         Verify(ProbeData(expected), expected.Node, fingerprint, proof.Certificate, proof.Signature);
 
-    static byte[] HandoffData(string target, SignedCoordinatorConfiguration state) =>
+    internal static byte[] HandoffData(string target, SignedCoordinatorConfiguration state) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-handoff-v1", Target = target, State = state }, App.Json);
 
     static byte[] ProbeData(CoordinatorReadiness readiness) =>

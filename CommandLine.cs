@@ -199,6 +199,8 @@ static class CommandLine
         Leaf("node coordinator export", "Сохранить подписанное назначение для обновляемого узла.",
             [("node", "ID или имя узла."), ("file", "Путь для сохранения назначения.")]);
         Leaf("node coordinator complete", "Проверить участников и завершить холодный переход.");
+        Leaf("node coordinator migrate", "Запустить холодный переход остальных узлов по проверенным административным SSH-каналам.",
+            [("inventory", "JSON-список участников, адресов SSH и платформ.")]);
         Leaf("node maintenance start", "Объявить обслуживание.", dispatch:"cluster maintenance start");
         Leaf("node maintenance done", "Завершить обслуживание.", dispatch:"cluster maintenance done");
         Group("forward", "Проброс TCP-портов через сеть PNT.");
