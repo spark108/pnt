@@ -195,6 +195,9 @@ static class App
             case ["node", "coordinator", "status", .. var statusOptions]:
                 var coordinator = CoordinatorState.Load(db)?.Configuration;
                 var coldPlan = CoordinatorColdMigration.Load(db);
+                var committedHandoff = CoordinatorRolloutHandoffState.PendingActivation(db)?.Checkpoint.Checkpoint.Intent;
+                var updateHandoff = committedHandoff ?? CoordinatorRolloutHandoffState.Pending(db);
+                var handoffPhase = committedHandoff is null ? "waiting" : "committed";
                 if (coordinator is not null && CoordinatorRolloutRuntime.LocalMode(db) is { } mode)
                     coordinator = coordinator with { Mode = mode };
                 if (coordinator?.Mode == CoordinatorState.Audit && coldPlan?.Phase == "audit-administrator")
@@ -218,6 +221,12 @@ static class App
                                 member.Entry.Node, member.Entry.Target, member.Phase, member.CleanupPending
                             })
                         }, Json);
+                    if (status is not null && updateHandoff is not null)
+                        status["rolloutHandoff"] = JsonSerializer.SerializeToNode(new
+                        {
+                            updateHandoff.Operation, updateHandoff.From, updateHandoff.To,
+                            revision = updateHandoff.ProposedAuthority, phase = handoffPhase
+                        }, Json);
                     Console.WriteLine(status?.ToJsonString(Json) ?? "null");
                 }
                 else if (coordinator is null)
@@ -227,6 +236,8 @@ static class App
                     Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия холодного перехода: {coordinator.Release}.");
                     if (partition is not null)
                         Console.WriteLine($"Координатор связной части {partition.Candidate}, доступно узлов {partition.Reachable.Length}.");
+                    if (updateHandoff is not null)
+                        Console.WriteLine($"Передача плана {updateHandoff.Operation:N} узлу {updateHandoff.To}. Этап {handoffPhase}.");
                     CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
                         .OrderByDescending(member => member.Priority).Select(member => new CliCell[]
                         {
@@ -260,8 +271,18 @@ static class App
                 LocalAccess.DemandAdministrator();
                 var transferred = await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.TransferRequest,
                     Secret: StorageControl.ReadLocalAuthority(Dir), Target: successor), TimeSpan.FromSeconds(45));
-                Console.WriteLine(transferred.Name == "confirmed" ? $"Узел {transferred.Id} подтвердил полномочия координатора." :
-                    $"Передача полномочий узлу {transferred.Id} сохранена. Ожидается подтверждение через синхронизацию.");
+                Console.WriteLine(transferred.Name switch
+                {
+                    "confirmed" => $"Узел {transferred.Id} подтвердил полномочия координатора.",
+                    "queued" => $"Передача плана узлу {transferred.Id} поставлена в очередь. Новые разрешения дождутся передачи или её отмены.",
+                    _ => $"Передача полномочий узлу {transferred.Id} сохранена. Ожидается подтверждение через синхронизацию."
+                });
+                break;
+            case ["node", "coordinator", "cancel-transfer"]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.RolloutCancelRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Ожидающая передача отменена. Координатор продолжит обновление.");
                 break;
             case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
                 LocalAccess.DemandAdministrator();

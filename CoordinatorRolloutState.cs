@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
@@ -7,7 +8,13 @@ internal sealed record CoordinatorRolloutMember(string Node, string Target, stri
     string? Error = null);
 
 internal sealed record CoordinatorRolloutPlan(Guid Id, Guid Revision, string Release, long Version, string Phase,
-    CoordinatorRolloutMember[] Members);
+    CoordinatorRolloutMember[] Members,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AuthorityRevision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousCoordinator = null)
+{
+    [JsonIgnore]
+    internal Guid EffectiveAuthorityRevision => AuthorityRevision ?? Revision;
+}
 
 internal static class CoordinatorRolloutState
 {
@@ -31,6 +38,28 @@ internal static class CoordinatorRolloutState
     internal static string? PinnedRelease(Store db, Guid operation) =>
         ReadTarget(db.Get(ReleaseKey)) is { } target && target.Operation == operation ? target.Release : null;
 
+    internal static string SerializePinnedRelease(Guid operation, Guid revision, string release) =>
+        JsonSerializer.Serialize(new PinnedTarget(operation, revision, release), App.Json);
+
+    internal static bool BoundToAuthority(CoordinatorRolloutPlan plan, SignedCoordinatorConfiguration proof) =>
+        proof.Configuration is { Mode: CoordinatorState.Ready } authority && plan.EffectiveAuthorityRevision == authority.Revision &&
+        (plan.EffectiveAuthorityRevision == plan.Revision ||
+            proof.Authority?.Rollout is { } marker && marker.Operation == plan.Id && marker.OperationRevision == plan.Revision);
+
+    internal static bool CanHandoff(CoordinatorRolloutPlan plan) =>
+        plan.Phase == Installing && plan.Members.Length != 0 &&
+        plan.Members.All(member => member is { AuditReady: true, Staged: true } && member.Status is Pending or Updated or Skipped) &&
+        plan.Members.Any(member => member.Status == Pending);
+
+    internal static CoordinatorRolloutPlan RebindAuthority(CoordinatorRolloutPlan plan, Guid newAuthorityRevision, string previousCoordinator)
+    {
+        if (!CanHandoff(plan) || newAuthorityRevision == Guid.Empty || newAuthorityRevision == plan.EffectiveAuthorityRevision ||
+            newAuthorityRevision == plan.Revision || !plan.Members.Any(member => member.Node == previousCoordinator))
+            throw new InvalidOperationException("Действующий план PNT можно передать только между подтверждёнными перезапусками.");
+        return plan with { AuthorityRevision = newAuthorityRevision, PreviousCoordinator = previousCoordinator,
+            Version = checked(plan.Version + 1) };
+    }
+
     internal static string PinRelease(Store db, string local, Guid revision, Guid operation, string? candidate)
     {
         string? release = null;
@@ -47,7 +76,7 @@ internal static class CoordinatorRolloutState
             RequireAvailable(Load(db), operation);
             if (!UpdateRollout.Revision(candidate)) throw new ArgumentException("Укажите полный SHA выпуска PNT.");
             release = candidate!.ToLowerInvariant();
-            return JsonSerializer.Serialize(new PinnedTarget(operation, revision, release), App.Json);
+            return SerializePinnedRelease(operation, revision, release);
         });
         return release!;
     }
@@ -58,7 +87,7 @@ internal static class CoordinatorRolloutState
         CoordinatorRolloutPlan? result = null;
         db.ChangeCoordinatorRollout(old =>
         {
-            var configuration = Authority(db, local, revision);
+            var configuration = Authority(db, local, revision).Configuration;
             RequireRequest(db, id, revision);
             RequireRelease(db, id, revision, release);
             var current = Read(old);
@@ -80,12 +109,19 @@ internal static class CoordinatorRolloutState
     internal static bool Save(Store db, string local, CoordinatorRolloutPlan expected, CoordinatorRolloutPlan next)
     {
         if (Same(expected, next)) return false;
-        if (!ValidTransition(expected, next)) throw new InvalidOperationException("Некорректное изменение плана обновления PNT.");
         return db.ChangeCoordinatorRollout(old =>
         {
-            Authority(db, local, expected.Revision);
+            var authority = Authority(db, local, expected.EffectiveAuthorityRevision);
+            if (!BoundToAuthority(expected, authority))
+                throw new UnauthorizedAccessException("Действующие полномочия не относятся к этому плану обновления PNT.");
             RequireRequest(db, expected.Id, expected.Revision);
-            return Read(old) is { } current && Same(current, expected) ? JsonSerializer.Serialize(next, App.Json) : null;
+            if (Read(old) is not { } current || !Same(current, expected)) return null;
+            if (!ValidTransition(current, next, authority.Configuration.Coordinator))
+                throw new InvalidOperationException("Некорректное изменение плана обновления PNT.");
+            if (current.Phase == Installing && current.Members.All(member => member.Status != Running) &&
+                next.Members.Any(member => member.Status == Running) && CoordinatorRolloutHandoffState.Pauses(db, current.Id))
+                return null;
+            return JsonSerializer.Serialize(next, App.Json);
         });
     }
 
@@ -103,7 +139,8 @@ internal static class CoordinatorRolloutState
             ? Installing : Preparing);
     }
 
-    internal static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan) => GrantNext(plan, Guid.NewGuid());
+    internal static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan, string? coordinator = null) =>
+        GrantNext(plan, Guid.NewGuid(), coordinator);
 
     internal static CoordinatorRolloutPlan RecordSuccess(CoordinatorRolloutPlan plan, string node, Guid grant)
     {
@@ -138,11 +175,15 @@ internal static class CoordinatorRolloutState
             members => members.Any(member => member.Status == Skipped) ? AuditAdministrator : Completing);
     }
 
-    static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan, Guid grant)
+    static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan, Guid grant, string? coordinator)
     {
         if (plan.Phase != Installing || plan.Members.Any(member => member.Status == Running) ||
+            plan.AuthorityRevision is not null && coordinator is null ||
             grant == Guid.Empty || plan.Members.Any(member => member.Grant == grant)) return plan;
-        var index = Array.FindIndex(plan.Members, member => member.Status == Pending);
+        int Index(string? node) => Array.FindIndex(plan.Members, member => member.Status == Pending && member.Node == node);
+        var index = plan.PreviousCoordinator is { } previous && previous != coordinator ? Index(previous) : -1;
+        if (index < 0) index = Array.FindIndex(plan.Members, member => member.Status == Pending && member.Node != coordinator);
+        if (index < 0) index = Index(coordinator);
         return index < 0 ? plan : ChangeMember(plan, index, plan.Members[index] with { Status = Running, Grant = grant }, _ => Installing);
     }
 
@@ -163,7 +204,7 @@ internal static class CoordinatorRolloutState
         return plan with { Members = members, Phase = phase(members), Version = plan.Version + 1 };
     }
 
-    static bool ValidTransition(CoordinatorRolloutPlan before, CoordinatorRolloutPlan after)
+    static bool ValidTransition(CoordinatorRolloutPlan before, CoordinatorRolloutPlan after, string coordinator)
     {
         if (before.Id != after.Id || before.Revision != after.Revision || before.Release != after.Release ||
             before.Version + 1 != after.Version || !SameRoster(before.Members, after.Members)) return false;
@@ -177,7 +218,7 @@ internal static class CoordinatorRolloutState
             return Same(ResolveSkip(before, changed.Node), after);
         var prior = before.Members.First(member => member.Node == changed.Node);
         if (prior.Status == Pending && changed.Status == Running && changed.Grant is { } grant)
-            return Same(GrantNext(before, grant), after);
+            return Same(GrantNext(before, grant, coordinator), after);
         if (prior.Status != Running || prior.Grant is not { } active) return false;
         return changed.Status == Updated
             ? Same(RecordSuccess(before, changed.Node, active), after)
@@ -191,15 +232,16 @@ internal static class CoordinatorRolloutState
         left.Length == right.Length && left.Zip(right).All(pair => pair.First.Node == pair.Second.Node &&
             pair.First.Target == pair.Second.Target && pair.First.Sha256 == pair.Second.Sha256);
 
-    static CoordinatorConfiguration Authority(Store db, string local, Guid revision)
+    static SignedCoordinatorConfiguration Authority(Store db, string local, Guid revision)
     {
-        if (CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready } state ||
+        var proof = CoordinatorState.Load(db);
+        if (proof?.Configuration is not { Mode: CoordinatorState.Ready } state ||
             state.Revision != revision || state.Cluster != db.Get("cluster") || !CoordinatorState.WasActivated(db))
             throw new InvalidOperationException("Координатор PNT ещё не готов или ревизия его конфигурации изменилась.");
         if (state.Coordinator != local || db.Get("left") == "1" || db.Self() is not { Removed: false } self ||
             self.Id != local || !state.Members.Any(member => member.Node == local && member.Fingerprint == self.Cert))
             throw new UnauthorizedAccessException("План обновления изменяет только действующий координатор PNT.");
-        return state;
+        return proof;
     }
 
     static void RequireRequest(Store db, Guid id, Guid revision)

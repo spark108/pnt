@@ -34,7 +34,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
     internal Message ReceiveHandoff(Message request, CoordinatorMigration migration, StorageControl? storage)
     {
         if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
-            request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null } } proof ||
+            request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null, Rollout: null } } proof ||
             request.Target != self || next.Coordinator != self || next.Cluster != current.Cluster ||
             next.Previous != current.Revision || request.Id != current.Coordinator ||
             request.Name != next.Revision.ToString("N") ||
@@ -46,7 +46,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         return Probe(request, migration);
     }
 
-    internal async Task<(string Node, bool Confirmed)> Transfer(string target, CoordinatorMigration migration, RouteTransport routing,
+    internal async Task<(string Node, bool? Confirmed)> Transfer(string target, CoordinatorMigration migration, RouteTransport routing,
         CancellationToken token)
     {
         if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
@@ -58,6 +58,11 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
             throw new ArgumentException("Для передачи полномочий выберите другой родительский или независимый узел.");
         if (!await Confirm(current, member, routing, token))
             throw new IOException("Преемник не подтвердил доступность и текущую ревизию координатора.");
+        if (CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+        {
+            CoordinatorRolloutHandoffState.Request(db, identity, current.Revision, member.Node);
+            return (member.Node, null);
+        }
         var next = migration.Transfer(current.Revision, member.Node);
         var tap = CoordinatorTap.Published(db, current);
         var confirmed = await Confirm(next.Configuration, member, routing, token, next, tap) ||

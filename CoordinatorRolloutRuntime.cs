@@ -1,12 +1,18 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal sealed record CoordinatorRolloutCommand(Guid Nonce, string Cluster, Guid Revision, string Coordinator, string Node,
     Guid Operation, long Generation, string Verb, string? Release = null, string? Target = null, string? Digest = null,
-    Guid? Attempt = null, bool Administrator = false, bool Restricted = false, int AttemptNumber = 0);
+    Guid? Attempt = null, bool Administrator = false, bool Restricted = false, int AttemptNumber = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AuthorityRevision = null)
+{
+    [JsonIgnore]
+    internal Guid EffectiveAuthorityRevision => AuthorityRevision ?? Revision;
+}
 internal sealed record CoordinatorRolloutObservation(string Phase, string? Installed, string? Target = null, bool Audit = false,
     bool Prepared = false, string? Previous = null, string? Error = null, string? Digest = null);
 internal sealed record SignedCoordinatorRolloutCommand(CoordinatorRolloutCommand Command, byte[] Certificate, byte[] Signature);
@@ -34,6 +40,16 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     internal bool ReadOnly => Volatile.Read(ref local)?.Restricted == true;
     internal CancellationToken VpnToken { get { lock (vpnGate) return vpn.Token; } }
     internal static string? LocalMode(Store db) => ReadLocal(db)?.Mode;
+    internal static long LastLocalGeneration(Store db) => ReadLocal(db)?.Generation ?? 0;
+
+    internal static bool IsPreparedForHandoff(Store db, CoordinatorRolloutPlan plan, string node) =>
+        db.Self()?.Id == node && plan.Members.FirstOrDefault(member => member.Node == node) is { } member &&
+        IsPreparedForHandoff(db, plan.Id, plan.Revision, plan.Release, member.Target, member.Sha256);
+
+    internal static bool IsPreparedForHandoff(Store db, Guid operation, Guid revision, string release, string target, string digest) =>
+        ReadLocal(db) is { Mode: AuditUpdate, Restricted: true, Prepared: true } lease &&
+        lease.Operation == operation && lease.Revision == revision && lease.Release == release &&
+        lease.Target == target && lease.Digest == digest;
 
     static CancellationTokenSource NewVpnGate(bool blocked)
     {
@@ -51,15 +67,21 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     static byte[] ObservationData(CoordinatorRolloutCommand command, CoordinatorRolloutObservation observation) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-observation-v1", Command = command, Observation = observation }, App.Json);
 
+    internal static bool MatchesAuthority(SignedCoordinatorConfiguration proof, CoordinatorRolloutCommand command) =>
+        proof.Configuration is { Mode: CoordinatorState.Ready } state && command.Cluster == state.Cluster &&
+        command.Coordinator == state.Coordinator && command.EffectiveAuthorityRevision == state.Revision &&
+        command.Revision != Guid.Empty && command.Operation != Guid.Empty && command.Nonce != Guid.Empty && command.Generation > 0 &&
+        (command.EffectiveAuthorityRevision == command.Revision ||
+            proof.Authority?.Rollout is { } marker && marker.Operation == command.Operation && marker.OperationRevision == command.Revision);
+
     internal async Task<Message> Receive(Message request, SignedCoordinatorConfiguration? authority,
         StorageControl? storage, ComponentCache components, CancellationToken token)
     {
-        if (authority?.Configuration is not { Mode: CoordinatorState.Ready } current ||
+        var committed = CoordinatorState.Load(db);
+        if (committed is null || authority?.Configuration.Revision != committed.Configuration.Revision ||
             request.StoreData?.Deserialize<SignedCoordinatorRolloutCommand>(App.Json) is not { Command: { } command } proof ||
-            request.Target != self || request.Id != current.Coordinator ||
-            command.Node != self || command.Coordinator != current.Coordinator || command.Cluster != current.Cluster ||
-            command.Revision != current.Revision || command.Operation == Guid.Empty || command.Nonce == Guid.Empty || command.Generation <= 0 ||
-            current.Members.FirstOrDefault(member => member.Node == current.Coordinator) is not { } signer ||
+            request.Target != self || request.Id != command.Coordinator || command.Node != self || !MatchesAuthority(committed, command) ||
+            committed.Configuration.Members.FirstOrDefault(member => member.Node == command.Coordinator) is not { } signer ||
             db.Resolve(signer.Node) is not { Removed: false } peer || peer.Cert != signer.Fingerprint ||
             !CoordinatorMigration.Verify(CommandData(command), signer.Node, signer.Fingerprint, proof.Certificate, proof.Signature))
             return new Message(Result, Id: self, Error: "Команда обновления не подписана действующим координатором.", RequestId: request.RequestId);
@@ -73,6 +95,10 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     internal async Task<CoordinatorRolloutObservation> Send(CoordinatorRolloutCommand command, CoordinatorMember member,
         StorageControl? storage, ComponentCache components, RouteTransport routing, CancellationToken token)
     {
+        if (command.Coordinator != self || command.Node != member.Node || CoordinatorState.Load(db) is not { } authority ||
+            !MatchesAuthority(authority, command) || !authority.Configuration.Members.Any(current =>
+                current.Node == self && current.Fingerprint == Certificate.Fingerprint(identity)))
+            throw new UnauthorizedAccessException("Действующие полномочия координатора не позволяют выдать эту команду обновления.");
         if (member.Node == self) return await Execute(command, storage, components, token);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(25));
@@ -94,6 +120,8 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     {
         try
         {
+            if (CoordinatorState.Load(db) is not { } authority || !MatchesAuthority(authority, command))
+                throw new UnauthorizedAccessException("Полномочия координатора обновления сменились.");
             var installed = ComponentRelease.Installed;
             var target = CoordinatorRelease.Target();
             if (command.Verb == "platform") return new("available", installed, target);

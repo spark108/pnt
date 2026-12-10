@@ -25,6 +25,7 @@ static partial class CoordinatorChecks
             CheckColdInventory(temporary.FullName);
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
+            await CheckActiveRolloutHandoff(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }
     }
@@ -448,7 +449,7 @@ static partial class CoordinatorChecks
                                 ? new CoordinatorRolloutObservation("prepared", Release, Audit: true, Prepared: true)
                                 : new CoordinatorRolloutObservation("unconfirmed", null));
                         Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> install = Install, check = Check;
-                        return (Task)schedule.Invoke(scheduler, [current, install, check, CancellationToken.None])!;
+                        return (Task)schedule.Invoke(scheduler, [current, leaderId, install, check, CancellationToken.None])!;
                     }
                     Step(plan, reachable: false).GetAwaiter().GetResult();
                     Require(installs.Count == 0 && CoordinatorRolloutState.Load(db)!.Members.All(member => member.Grant is null),

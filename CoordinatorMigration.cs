@@ -30,6 +30,10 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
     volatile bool started;
 
     internal SignedCoordinatorConfiguration? Current => Volatile.Read(ref current);
+    internal void Refresh()
+    {
+        if (CoordinatorState.Load(db) is { } latest) Publish(latest);
+    }
     internal bool ReadOnly => Current?.Configuration.Mode == CoordinatorState.Audit;
     internal bool SystemWrites => Current?.Configuration.Coordinator == local && db.Self() is { Removed: false } &&
         db.Get("left") != "1";

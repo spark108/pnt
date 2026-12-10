@@ -63,6 +63,101 @@ static partial class CoordinatorChecks
             "An active plan could lose its coordinator");
         Console.WriteLine("PASS: signed coordinator transfer, prior authority fencing, chain catch-up and active update interlock");
         CheckSignedParents(directory);
+        CheckRolloutHandoffReplay(directory);
+    }
+
+    static void CheckRolloutHandoffReplay(string directory)
+    {
+        using var original = Certificate.Load(Path.Combine(directory, "handoff-replay-origin.pfx"));
+        using var successor = Certificate.Load(Path.Combine(directory, "handoff-replay-successor.pfx"));
+        using var neighbor = Certificate.Load(Path.Combine(directory, "handoff-replay-neighbor.pfx"));
+        var oldId = Certificate.Id(original);
+        var target = Certificate.Id(successor);
+        var witness = Certificate.Id(neighbor);
+        X509Certificate2[] members = [original, successor, neighbor];
+        using var source = Create(Path.Combine(directory, "handoff-replay-origin.db"), original, members);
+        using var receiver = Create(Path.Combine(directory, "handoff-replay-successor.db"), successor, members);
+        using var follower = Create(Path.Combine(directory, "handoff-replay-neighbor.db"), neighbor, members);
+        var audit = CoordinatorState.Bootstrap(source, original, Release);
+        CoordinatorState.Activate(source);
+        foreach (var node in new[] { receiver, follower })
+        {
+            CoordinatorState.Import(node, audit, oldId);
+            CoordinatorState.Activate(node);
+        }
+        var ready = CoordinatorState.Complete(source, original, audit.Configuration.Revision);
+        var revision = ready.Configuration.Revision;
+        Require(CoordinatorState.Accept(receiver, ready), "Successor failed to pin the original ready authority");
+        var request = CoordinatorUpdateState.Accept(source, oldId, revision, Guid.NewGuid(), oldId);
+        var release = new string('b', 40);
+        var hash = new string('c', 64);
+        CoordinatorRolloutState.PinRelease(source, oldId, revision, request.Id, release);
+        var plan = CoordinatorRolloutState.Begin(source, oldId, revision, request.Id, release,
+            [new(oldId, "linux-x64-debian13", hash), new(target, "linux-x64-debian13", hash), new(witness, "linux-x64-debian13", hash)]);
+        foreach (var member in plan.Members)
+        {
+            var prepared = CoordinatorRolloutState.MarkPrepared(plan, member.Node, true, true);
+            Require(CoordinatorRolloutState.Save(source, oldId, plan, prepared), "Could not establish the frozen preparation barrier");
+            plan = prepared;
+        }
+
+        var cancelled = CoordinatorRolloutHandoffState.Request(source, original, revision, target);
+        var stale = CoordinatorRolloutHandoffState.Checkpoint(source, original, cancelled)!;
+        CoordinatorRolloutHandoffState.SaveStage(receiver, successor, stale);
+        Require(CoordinatorRolloutHandoffState.Cancel(source, original, cancelled.ProposedAuthority), "Could not cancel an unpublished handoff");
+        var intent = CoordinatorRolloutHandoffState.Request(source, original, revision, target);
+        var stage = CoordinatorRolloutHandoffState.Checkpoint(source, original, intent)!;
+        var retry = CoordinatorRolloutHandoffState.Checkpoint(source, original, intent)!;
+        var digest = CoordinatorRolloutHandoffState.Digest(stage);
+        Require(digest == CoordinatorRolloutHandoffState.Digest(retry), "Two signatures produced a different digest for one checkpoint");
+        CoordinatorRolloutHandoffState.SaveStage(receiver, successor, stage);
+        CoordinatorRolloutHandoffState.SaveStage(receiver, successor, stale);
+        CoordinatorRolloutHandoffState.SaveStage(receiver, successor, retry);
+
+        SignedCoordinatorRolloutHandoffReceipt Receipt(SignedCoordinatorRolloutCheckpoint snapshot)
+        {
+            var receipt = new CoordinatorRolloutHandoffReceipt(snapshot.Checkpoint.Intent.ProposedAuthority, request.Id,
+                CoordinatorRolloutHandoffState.Digest(snapshot), target, CoordinatorRolloutHandoffState.Staged, Guid.NewGuid().ToString("N"));
+            return new(receipt, successor.RawData, CoordinatorMigration.Sign(CoordinatorRolloutHandoffState.ReceiptBytes(receipt), successor));
+        }
+
+        Reject<UnauthorizedAccessException>(() => CoordinatorRolloutHandoffState.Commit(source, original, stale, Receipt(stale)),
+            "A correctly signed stage of a cancelled handoff could revoke the coordinator");
+        var committed = CoordinatorRolloutHandoffState.Commit(source, original, retry, Receipt(stage));
+        Require(CoordinatorRolloutHandoffState.Commit(source, original, stage, Receipt(stage)).Authority.Configuration.Revision == intent.ProposedAuthority &&
+            CoordinatorUpdateState.Load(source) is null && CoordinatorRolloutState.Load(source) is null &&
+            CoordinatorRolloutState.PinnedRelease(source, request.Id) is null &&
+            CoordinatorState.Accept(follower, committed.Authority), "Commit failed to fence old state or signed history could not reach an ordinary member");
+        var notice = new CoordinatorRolloutCommitNotice(committed.Authority, digest);
+        Require(CoordinatorRolloutHandoffState.Activate(receiver, successor, notice).Configuration.Revision == intent.ProposedAuthority,
+            "The new checkpoint could not activate after a late replay of the cancelled one");
+        var active = CoordinatorRolloutState.Load(receiver)!;
+        while (active.Phase == CoordinatorRolloutState.Installing)
+        {
+            var granted = CoordinatorRolloutState.GrantNext(active, target);
+            Require(CoordinatorRolloutState.Save(receiver, target, active, granted), "New coordinator could not grant an installation");
+            var running = granted.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
+            active = CoordinatorRolloutState.RecordSuccess(granted, running.Node, running.Grant!.Value);
+            Require(CoordinatorRolloutState.Save(receiver, target, granted, active), "New coordinator could not confirm an installation");
+        }
+        Require(CoordinatorRolloutState.Save(receiver, target, active, CoordinatorRolloutState.Complete(active)), "Could not close the transferred rollout");
+
+        var returned = CoordinatorState.Transfer(receiver, successor, intent.ProposedAuthority, oldId);
+        Require(CoordinatorState.Accept(source, returned) && CoordinatorState.Accept(follower, returned) &&
+            returned.Authority?.Steps.Single().Rollout == committed.Authority.Authority?.Rollout,
+            "A subsequent ordinary transfer discarded the signed rollout marker or blocked the former coordinator");
+        var progressed = CoordinatorRolloutState.Load(receiver)!;
+        Require(CoordinatorRolloutHandoffState.Activate(receiver, successor, notice).Configuration.Revision == intent.ProposedAuthority &&
+            CoordinatorState.Load(receiver)?.Configuration.Revision == returned.Configuration.Revision &&
+            CoordinatorRolloutState.Load(receiver)?.Version == progressed.Version,
+            "A late activation could not be acknowledged or rewound a later authority and completed plan");
+        var tampered = notice with { Authority = committed.Authority with { Signature = new byte[committed.Authority.Signature.Length] } };
+        Reject<UnauthorizedAccessException>(() => CoordinatorRolloutHandoffState.Activate(receiver, successor, tampered),
+            "The historical acknowledgement accepted a modified signature");
+        Require(CoordinatorRolloutHandoffState.Acknowledge(source, intent.ProposedAuthority) &&
+            CoordinatorUpdateState.Accept(source, oldId, returned.Configuration.Revision, Guid.NewGuid(), oldId).Id != request.Id,
+            "The former coordinator retained the old request and could not accept a new one after transfer back");
+        Console.WriteLine("PASS: cancelled staging isolation, stable checkpoint digest and historical rollout activation acknowledgements");
     }
 
     static void CheckSignedParents(string directory)

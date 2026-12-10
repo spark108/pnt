@@ -22,8 +22,8 @@ internal static class CoordinatorUpdateState
         CoordinatorUpdateOperation? result = null;
         db.ChangeCoordinatorUpdateMetadata(old =>
         {
-            var configuration = CoordinatorState.Load(db)?.Configuration;
-            if (configuration is not { Mode: CoordinatorState.Ready } || !CoordinatorState.WasActivated(db) ||
+            var authority = CoordinatorState.Load(db);
+            if (authority?.Configuration is not { Mode: CoordinatorState.Ready } configuration || !CoordinatorState.WasActivated(db) ||
                 configuration.Revision != revision || configuration.Cluster != db.Get("cluster"))
                 throw new InvalidOperationException("Координатор PNT ещё не готов или ревизия его конфигурации изменилась.");
             if (configuration.Coordinator != local || db.Get("left") == "1" ||
@@ -34,9 +34,11 @@ internal static class CoordinatorUpdateState
                 throw new UnauthorizedAccessException("Источник заявки отсутствует в подтверждённом составе PNT.");
 
             var previous = Read(old);
+            var rollout = CoordinatorRolloutState.Load(db);
+            if (!HandoffImported(authority, previous, rollout))
+                throw new InvalidOperationException("Координатор PNT ещё не принял сохранённый план обновления.");
             if (previous is not null)
             {
-                var rollout = CoordinatorRolloutState.Load(db);
                 var current = rollout?.Id == previous.Id ? previous with { Phase = rollout.Phase } : previous;
                 if (previous.Id == request)
                 {
@@ -51,11 +53,22 @@ internal static class CoordinatorUpdateState
                     return null;
                 }
             }
-            var created = Math.Max(App.Now, previous?.Created + 1 ?? 0);
+            var generation = Math.Max(previous?.Created ?? 0, CoordinatorRolloutRuntime.LastLocalGeneration(db));
+            var created = Math.Max(App.Now, checked(generation + 1));
             result = new CoordinatorUpdateOperation(request, requester, revision, created, Requested);
             return JsonSerializer.Serialize(result, App.Json);
         });
         return result!;
+    }
+
+    internal static bool HandoffImported(SignedCoordinatorConfiguration authority, CoordinatorUpdateOperation? request,
+        CoordinatorRolloutPlan? plan)
+    {
+        if (authority.Authority?.Rollout is not { } marker) return true;
+        if (request?.Revision == authority.Configuration.Revision && request.Id != marker.Operation) return true;
+        return request?.Id == marker.Operation && request.Revision == marker.OperationRevision &&
+            plan?.Id == marker.Operation && plan.Revision == marker.OperationRevision &&
+            CoordinatorRolloutState.BoundToAuthority(plan, authority);
     }
 
     static bool Authorized(Node node, CoordinatorConfiguration configuration) =>

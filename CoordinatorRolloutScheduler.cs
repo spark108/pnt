@@ -19,14 +19,14 @@ internal sealed partial class CoordinatorRolloutRuntime
     internal async Task Resolve(string target, CoordinatorMigration migration, StorageControl storage,
         ComponentCache components, RouteTransport routing, CancellationToken token)
     {
-        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } state ||
+        if (migration.Current is not { Configuration: { Mode: CoordinatorState.Ready } state } authority ||
             state.Coordinator != self || !migration.SystemWrites)
             throw new UnauthorizedAccessException("Тикет подтверждает только действующий координатор.");
         var node = db.Resolve(target) ?? throw new IOException("Узел не найден.");
         var plan = CoordinatorRolloutState.Load(db);
         var operation = CoordinatorUpdateState.Load(db);
         if (plan is not { Phase: CoordinatorRolloutState.AuditAdministrator } || operation?.Id != plan.Id ||
-            plan.Revision != state.Revision ||
+            operation.Revision != plan.Revision || !CoordinatorRolloutState.BoundToAuthority(plan, authority) ||
             plan.Members.FirstOrDefault(member => member.Node == node.Id) is not { Status: CoordinatorRolloutState.Skipped } member)
             throw new IOException("Для узла нет открытого конфликта обновления.");
         var check = Command(operation, state, node.Id, "recovered", plan.Release, member.Target, member.Sha256);
@@ -49,10 +49,11 @@ internal sealed partial class CoordinatorRolloutRuntime
                 var delay = TimeSpan.FromSeconds(5);
                 try
                 {
-                    var state = migration.Current?.Configuration;
-                    if (state is { Mode: CoordinatorState.Ready } && state.Coordinator == self && migration.SystemWrites &&
-                        CoordinatorUpdateState.Load(db) is { } pending && pending.Revision == state.Revision &&
-                        pending.Phase is not (CoordinatorRolloutState.Ready or CoordinatorRolloutState.AuditAdministrator))
+                    if (migration.Current is { Configuration: { Mode: CoordinatorState.Ready } state } authority &&
+                        state.Coordinator == self && migration.SystemWrites &&
+                        CoordinatorUpdateState.Load(db) is { } pending &&
+                        pending.Phase is not (CoordinatorRolloutState.Ready or CoordinatorRolloutState.AuditAdministrator) &&
+                        CanRun(pending, authority, CoordinatorRolloutState.Load(db)))
                     {
                         operation = pending;
                         await Work(pending, state, storage, components, routing, token);
@@ -70,6 +71,11 @@ internal sealed partial class CoordinatorRolloutRuntime
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
+    internal static bool CanRun(CoordinatorUpdateOperation operation, SignedCoordinatorConfiguration authority,
+        CoordinatorRolloutPlan? plan) => plan?.Id == operation.Id
+        ? plan.Revision == operation.Revision && CoordinatorRolloutState.BoundToAuthority(plan, authority)
+        : operation.Revision == authority.Configuration.Revision;
+
     async Task Work(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
         ComponentCache components, RouteTransport routing, CancellationToken token)
     {
@@ -86,7 +92,7 @@ internal sealed partial class CoordinatorRolloutRuntime
         if (plan.Phase == CoordinatorRolloutState.Preparing)
             await PrepareNodes(plan, member => Ask(member, "prepare"), token);
         else if (plan.Phase == CoordinatorRolloutState.Installing)
-            await InstallNext(plan, member => Ask(member, "install"), member => Ask(member, "check"), token);
+            await InstallNext(plan, state.Coordinator, member => Ask(member, "install"), member => Ask(member, "check"), token);
         else if (plan.Phase == CoordinatorRolloutState.Completing)
             await Complete(plan, Ask, token);
     }
@@ -109,12 +115,13 @@ internal sealed partial class CoordinatorRolloutRuntime
             : "Ожидается подготовка узлов " + string.Join(", ", outstanding.Take(12)) + FirstError(results.Select(result => result.Reply)));
     }
 
-    async Task InstallNext(CoordinatorRolloutPlan plan, Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> install,
+    async Task InstallNext(CoordinatorRolloutPlan plan, string coordinator, Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> install,
         Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> check, CancellationToken token)
     {
         var running = plan.Members.SingleOrDefault(member => member.Status == CoordinatorRolloutState.Running);
         if (running is null)
         {
+            if (CoordinatorRolloutHandoffState.Pauses(db, plan.Id)) return;
             var members = plan.Members.Where(member => member.Status != CoordinatorRolloutState.Skipped).ToArray();
             var observations = await Batch(members, check, token);
             if (observations.Any(observation => observation is not { Phase: "prepared", Audit: true, Prepared: true }))
@@ -122,7 +129,7 @@ internal sealed partial class CoordinatorRolloutRuntime
                 Report(plan.Id, "Следующий перезапуск ждёт свежих подтверждений участников." + FirstError(observations));
                 return;
             }
-            var next = CoordinatorRolloutState.GrantNext(plan);
+            var next = CoordinatorRolloutState.GrantNext(plan, coordinator);
             if (!CoordinatorRolloutState.Save(db, self, plan, next)) return;
             plan = next;
             running = plan.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
@@ -165,8 +172,9 @@ internal sealed partial class CoordinatorRolloutRuntime
     static CoordinatorRolloutCommand Command(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, string node,
         string verb, string? release = null, string? target = null, string? digest = null, Guid? grant = null,
         bool administrator = false, bool restricted = false, int attemptNumber = 0) =>
-        new(Guid.NewGuid(), state.Cluster, state.Revision, state.Coordinator, node, operation.Id, operation.Created, verb,
-            release, target, digest, grant, administrator, restricted, attemptNumber);
+        new(Guid.NewGuid(), state.Cluster, operation.Revision, state.Coordinator, node, operation.Id, operation.Created, verb,
+            release, target, digest, grant, administrator, restricted, attemptNumber,
+            operation.Revision == state.Revision ? null : state.Revision);
 
     async Task<CoordinatorRolloutObservation> Observe(CoordinatorRolloutCommand command, CoordinatorConfiguration state,
         StorageControl storage, ComponentCache components, RouteTransport routing, CancellationToken token)
