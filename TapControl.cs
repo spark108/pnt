@@ -10,6 +10,9 @@ record TapPool(string Id, string Allocator, long Revision, Dictionary<string, in
 record TapLink(string Node, double Ms);
 record TapPing(string Node, long Ms, long Updated);
 record TapStatus(string Node, string? Epoch, string? Address, string? Mac, string State, string? Error, long Updated, TapLink[] Links, int Port = 0, TapPing[]? Pings = null);
+internal sealed record TapAddressInfo(string Node, string? Address, int? Octet, bool Applied);
+internal sealed record TapMapInfo(bool Coordinated, bool Authoritative, bool Enabled, string? Subnet, string? Configuration,
+    Guid? Authority, long? Generation, string? Epoch, TapAddressInfo[] Addresses, string[] Unassigned, CoordinatorTapAddressChange[] Changes);
 
 static class TapControl
 {
@@ -22,6 +25,15 @@ static class TapControl
     internal static bool ValidSubnet(string? subnet) => subnet?.Split('/') is [var ip, "24"] &&
         IPAddress.TryParse(ip, out var parsed) && parsed.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
         parsed.ToString() == ip && parsed.GetAddressBytes() is [> 0 and < 224 and not 127, _, _, 0];
+
+    internal static bool ValidConfig(TapConfig? config) =>
+        config is { Version: > 0 and < long.MaxValue } && Hex(config.Id, 32) && ValidSubnet(config.Subnet);
+
+    internal static bool ValidPool(TapPool? pool) =>
+        pool is { Revision: > 0 and < long.MaxValue, Octets.Count: > 0 and <= 254 } && Hex(pool.Id, 32) &&
+        Hex(pool.Allocator, 16) && pool.Octets.ContainsKey(pool.Allocator) &&
+        pool.Octets.All(pair => Hex(pair.Key, 16) && pair.Value is >= 1 and <= 254) &&
+        pool.Octets.Values.Distinct().Count() == pool.Octets.Count;
 
     internal static IPAddress Address(string subnet, int octet)
         => IPAddress.Parse(subnet[..(subnet.LastIndexOf('.') + 1)] + octet);
@@ -49,11 +61,39 @@ static class TapControl
         }
         if (!Active(db)) throw new IOException("Узел не состоит в активном кластере.");
         var self = Certificate.Id(cert);
+        if (args is ["map"] or ["map", "--json"])
+        {
+            Console.WriteLine(JsonSerializer.Serialize(MapInfo(db), App.Json));
+            return;
+        }
+        if (args is ["address", _] or ["address", _, "--json"])
+        {
+            var id = args[1].ToLowerInvariant();
+            if (!Hex(id, 16) || !db.Nodes().Any(node => !node.Removed && node.Id == id))
+                throw new ArgumentException("Укажите точный ID действующего узла PNT.");
+            var map = MapInfo(db);
+            var address = map.Addresses.FirstOrDefault(node => node.Node == id);
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                Node = id, Address = address?.Address, Octet = address?.Octet, Applied = address?.Applied == true,
+                map.Coordinated, map.Authoritative, map.Enabled, map.Subnet, map.Configuration,
+                map.Authority, map.Generation, map.Epoch, Unassigned = map.Unassigned.Contains(id, StringComparer.Ordinal)
+            }, App.Json));
+            return;
+        }
         if (args is ["enable"] or ["enable", "--subnet", _] or ["disable"])
         {
             var enabled = args[0] == "enable";
             if (args.Length == 3 && !ValidSubnet(args[2])) throw new ArgumentException("Укажите IPv4-подсеть /24, например 10.234.42.0/24.");
-            db.ChangeTapConfig(self, enabled, args.Length == 3 ? args[2] : null);
+            var subnet = args.Length == 3 ? args[2] : null;
+            var mode = CoordinatorState.Load(db)?.Configuration.Mode;
+            if (mode == CoordinatorState.Audit) throw new IOException("Изменение TAP приостановлено на время холодного перехода PNT.");
+            if (mode == CoordinatorState.Ready)
+            {
+                LocalAccess.DemandAdministrator();
+                await CoordinatorTapRequest.Request(cert, enabled, subnet);
+            }
+            else db.ChangeTapConfig(self, enabled, subnet);
             var result = await App.Broadcast(db, cert);
             var config = db.TapConfig()!;
             Console.WriteLine($"TAP: {(config.Enabled ? "включён" : "выключен")}. Подсеть: {config.Subnet}. Подтвердили синхронизацию: {result}.");
@@ -98,6 +138,26 @@ static class TapControl
         }
     }
 
+    internal static TapMapInfo MapInfo(Store db)
+    {
+        var coordinated = CoordinatorState.Load(db)?.Configuration.Mode == CoordinatorState.Ready;
+        var published = coordinated ? CoordinatorTap.Published(db)?.Map : null;
+        var desired = published?.Config ?? db.TapConfig();
+        var pool = coordinated ? published?.Pool : db.TapPool();
+        var epoch = Epoch(desired, pool);
+        var statuses = epoch is null ? new Dictionary<string, TapStatus>(StringComparer.Ordinal) : db.TapStatuses().ToDictionary(status => status.Node);
+        var addresses = db.Nodes().Where(node => !node.Removed).OrderBy(node => node.Id, StringComparer.Ordinal).Select(node =>
+        {
+            int? octet = pool?.Octets.TryGetValue(node.Id, out var assigned) == true ? assigned : null;
+            var address = epoch is not null && desired is not null && octet is { } number ? Address(desired.Subnet, number).ToString() : null;
+            var applied = address is not null && statuses.TryGetValue(node.Id, out var current) &&
+                current.Epoch == epoch && current.Address == address && App.Now - current.Updated is >= 0 and < 15_000;
+            return new TapAddressInfo(node.Id, address, octet, applied);
+        }).ToArray();
+        return new(coordinated, published is not null, desired?.Enabled == true, desired?.Subnet, desired?.Id,
+            published?.Authority, published?.Generation, epoch, addresses, published?.Unassigned ?? [], published?.Changes ?? []);
+    }
+
     internal static async Task RestartLocal(X509Certificate2 cert, int port = 442)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
@@ -125,6 +185,8 @@ sealed partial class Store
         var members = Nodes().ToArray();
         TapWrite((read, write) =>
         {
+            if (CoordinatorState.Load(this) is not null)
+                throw new UnauthorizedAccessException("Настройки TAP применяет только действующий координатор PNT.");
             var old = read.Get<TapConfig>(TapConfigKey);
             var selected = subnet ?? old?.Subnet ?? TapControl.DefaultSubnet;
             if (!TapControl.ValidSubnet(selected)) throw new ArgumentException("Некорректная TAP-подсеть.");
@@ -139,12 +201,13 @@ sealed partial class Store
     {
         if (remote is not null) { remote.Call(nameof(AllocateTapOctets), self); return; }
         var pool = TapPool();
-        if (pool?.Allocator != self) return;
+        if (pool?.Allocator != self || CoordinatorState.Load(this) is not null) return;
         var members = Nodes().ToArray();
         if (members.All(node => node.Removed || pool.Octets.ContainsKey(node.Id))) return;
         TapWrite((read, write) =>
         {
-            if (read.Get<TapPool>(TapPoolKey) is not { } old || old.Allocator != self) return;
+            if (read.Get<TapPool>(TapPoolKey) is not { } old || old.Allocator != self ||
+                CoordinatorState.Load(this) is not null) return;
             var next = TapControl.Allocate(old, members);
             if (next != old) write(TapPoolKey, next);
         });
@@ -159,15 +222,14 @@ sealed partial class Store
         if (config is null && pool is null && statuses.Length == 0) return;
         TapWrite((read, write) =>
         {
-            if (config is { Version: > 0 and < long.MaxValue } && TapControl.Hex(config.Id, 32) && TapControl.ValidSubnet(config.Subnet))
+            var legacy = CoordinatorState.Load(this) is null;
+            if (legacy && config is not null && TapControl.ValidConfig(config))
             {
                 var old = read.Get<TapConfig>(TapConfigKey);
                 if (old is null || old.Version < config.Version || old.Version == config.Version && string.CompareOrdinal(old.Id, config.Id) < 0)
                     write(TapConfigKey, config);
             }
-            if (pool is { Revision: > 0 and < long.MaxValue, Octets.Count: > 0 and <= 254 } && TapControl.Hex(pool.Id, 32) &&
-                TapControl.Hex(pool.Allocator, 16) && pool.Octets.ContainsKey(pool.Allocator) &&
-                pool.Octets.All(p => TapControl.Hex(p.Key, 16) && p.Value is >= 1 and <= 254) && pool.Octets.Values.Distinct().Count() == pool.Octets.Count)
+            if (legacy && pool is not null && TapControl.ValidPool(pool))
             {
                 var old = read.Get<TapPool>(TapPoolKey);
                 if (old is null || string.CompareOrdinal(pool.Id, old.Id) < 0 || pool.Id == old.Id && pool.Allocator == old.Allocator &&
@@ -193,7 +255,7 @@ sealed partial class Store
             pings.All(p => p is not null && TapControl.Hex(p.Node, 16) && p.Ms is >= 0 and <= 1300 && p.Updated > 0 && p.Updated <= value.Updated));
     }
 
-    static void SaveTapStatus(ITapRead read, Action<string, object> write, TapStatus value)
+    static void SaveTapStatus(ITapRead read, Action<string, object?> write, TapStatus value)
     {
         var key = "tap_status:" + value.Node;
         if (value.Updated > (read.Get<TapStatus>(key)?.Updated ?? 0)) write(key, value);
@@ -210,7 +272,7 @@ sealed partial class Store
     }
 
     internal interface ITapRead { T? Get<T>(string key) where T : class; }
-    void TapWrite(Action<ITapRead, Action<string, object>> change) => Write(c =>
+    void TapWrite(Action<ITapRead, Action<string, object?>> change) => Write(c =>
     {
         using var tx = c.BeginTransaction(deferred: false);
         change(new TapReader(tx), (key, value) =>

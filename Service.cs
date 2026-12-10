@@ -164,13 +164,29 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
-            CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest)
+            CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
+            CoordinatorTapRequest.Local)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == CoordinatorTapRequest.Local)
+            {
+                Message reply;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true)
+                        throw new UnauthorizedAccessException("Изменение TAP требует локальных прав администратора PNT.");
+                    if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
+                        throw new IOException("Изменение TAP приостановлено на время обновления PNT.");
+                    reply = await CoordinatorTapRequest.Forward(db, cert, request, routing, stop.Token);
+                }
+                catch (Exception error) when (!stop.IsCancellationRequested)
+                { reply = new Message(request.Type, Error: error.GetBaseException().Message); }
+                await Peer.Send(peer.Stream, reply, stop.Token);
+            }
             else if (request.Type is CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest)
             {
                 var changed = false;
@@ -367,6 +383,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         switch (request.Type)
         {
+            case CoordinatorTapRequest.Remote:
+                await Peer.Send(stream, Migration?.ReadOnly == true || Rollout?.ReadOnly == true
+                    ? new Message("error", Error: "Изменение TAP приостановлено на время обновления PNT.", RequestId: request.RequestId)
+                    : CoordinatorTapRequest.Receive(db, cert, request), stop.Token);
+                break;
             case CoordinatorTopology.HandoffRequest:
                 await Peer.Send(stream, Topology is { } receiver && Migration is { } receiverAuthority
                     ? receiver.ReceiveHandoff(request, receiverAuthority, Storage)
@@ -531,7 +552,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
                 ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
-                CoordinatorTopology.EditRequest or CoordinatorTopology.HandoffRequest))
+                CoordinatorTopology.EditRequest or CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }
@@ -570,7 +591,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             Web: db.Web(), Links: db.Links().ToArray(), VpnServers: db.VpnServers().ToArray(), VpnClients: db.VpnClients().ToArray(),
             Cesium: db.Cesium(), Traffic: db.Traffic().ToArray(), Ftp: db.Ftp(), VpnDevices: db.VpnDeviceSnapshot(),
             Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: db.ProxyGroupSnapshot(),
-            NodePlacements: db.NodePlacements(), Coordinator: state);
+            NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db));
         return state is null ? UpdateRollout.Advertise(sync, db.Update()) : sync;
     }
 
@@ -581,6 +602,10 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);
+        if (m.CoordinatorTapMap is { } published)
+            CoordinatorTap.Accept(db, published);
+        if (Migration?.Current?.Configuration.Mode == CoordinatorState.Ready && Migration.SystemWrites)
+            CoordinatorTap.Observe(db, cert, m.Id, m.Tap, m.TapAddresses);
         if (db.MergeProxyGroups(m.ProxyGroups))
         {
             proxy.RefreshGroups();
@@ -602,6 +627,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             try
             {
                 PublishUpdateState();
+                if (Migration?.Current?.Configuration.Mode == CoordinatorState.Ready && Migration.SystemWrites)
+                    CoordinatorTap.Observe(db, cert);
                 try{await ftp.Refresh();}catch(Exception e){Console.Error.WriteLine("pnt: FTPS: "+e.Message);}
                 await web.Refresh();
                 await RefreshListeners();

@@ -21,6 +21,7 @@ static partial class CoordinatorChecks
             CheckAuthority(temporary.FullName);
             CheckCoordinatorPriorities(temporary.FullName);
             CheckPartitionAuthority(temporary.FullName);
+            CheckCoordinatorTap(temporary.FullName);
             CheckColdInventory(temporary.FullName);
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
