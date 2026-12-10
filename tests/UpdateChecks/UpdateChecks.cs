@@ -45,8 +45,30 @@ static class UpdateChecks
         CheckWaves(commit);
         CheckPlacementWave(directory, commit);
         CheckConsecutiveWaves(directory, commit);
+        CheckCoordinatorWorkerReceipts();
         await CheckReleaseKits(directory, commit);
         Console.WriteLine("PASS: same-commit rollout, fresh event IDs, member reapplication, no automatic announcement loop, monotonic clocks and concurrent atomic announcements.");
+    }
+
+    static void CheckCoordinatorWorkerReceipts()
+    {
+        Assert(CoordinatorUpdateWorker.NextAttemptNumber(0, 1) && CoordinatorUpdateWorker.NextAttemptNumber(1, 2) &&
+            !CoordinatorUpdateWorker.NextAttemptNumber(2, 1) && !CoordinatorUpdateWorker.NextAttemptNumber(2, 2) &&
+            !CoordinatorUpdateWorker.NextAttemptNumber(2, 4),
+            "An older, reused or gapped worker grant was accepted.");
+        var attempt = Guid.NewGuid();
+        var from = new string('a', 40);
+        var to = new string('b', 40);
+        CoordinatorUpdateWorkerStatus Result(string? running, int code) =>
+            CoordinatorUpdateWorker.ConfirmResult(attempt, to, from, running, code);
+        Assert(Result(to, 0) is { Phase: CoordinatorUpdateWorker.Succeeded } applied && applied.Attempt == attempt,
+            "A successful worker did not identify its exact attempt and live revision.");
+        Assert(Result(from, 1).Phase == CoordinatorUpdateWorker.Failed &&
+            Result(from, 0).Phase == CoordinatorUpdateWorker.Unknown &&
+            Result(to, 1).Phase == CoordinatorUpdateWorker.Unknown &&
+            Result(null, 1).Phase == CoordinatorUpdateWorker.Unknown,
+            "An inconsistent worker receipt was accepted as success or rollback.");
+        Console.WriteLine("PASS: coordinator worker grant order, exact live SHA and confirmed rollback.");
     }
 
     static void CheckWaves(string commit)

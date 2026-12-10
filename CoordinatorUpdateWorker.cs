@@ -1,0 +1,477 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Formats.Tar;
+using System.Globalization;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Pnt;
+
+internal sealed record CoordinatorUpdatePackageSpec(Guid Operation, Guid Revision, string Release, string Target, string Sha256);
+internal sealed record CoordinatorUpdateWorkerStatus(Guid Attempt, string Phase, string? Error = null);
+
+// Receives already authenticated coordinator commands. No command arguments specify an arbitrary executable or path.
+internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCache cache)
+{
+    internal const string NotStarted = "not-started", Running = "running", Succeeded = "succeeded",
+        Failed = "failed", Unknown = "unknown";
+    const string Mode = "PNT_COORDINATED_UPDATE";
+    const string PreparedReceipt = "prepared.json";
+    static readonly string[] LinuxScripts = ["pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh"];
+    static readonly string[] WindowsScripts = ["pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1"];
+    static readonly SemaphoreSlim Gate = new(1, 1);
+    readonly string root = Path.Combine(Path.GetFullPath(dataDirectory), "storage", "coordinator-update");
+
+    sealed record Preparation(CoordinatorUpdatePackageSpec Package, string InstalledBefore);
+    sealed record AttemptRecord(Guid Attempt, int Number, string InstalledBefore);
+    sealed record CommandResult(int ExitCode, string Output, string Error);
+
+    internal async Task Prepare(CoordinatorUpdatePackageSpec spec, CancellationToken token)
+    {
+        LocalAccess.DemandAdministrator();
+        Validate(spec);
+        await Gate.WaitAsync(token);
+        try
+        {
+            var directory = PlanDirectory(spec);
+            var checkpoint = Path.Combine(directory, PreparedReceipt);
+            var prepared = Read<Preparation>(checkpoint);
+            if (prepared is not null && prepared.Package != spec) throw WrongPlan();
+            var archive = ArchivePath(directory);
+            if (prepared is not null && (File.Exists(archive) || Attempts(directory).Any())) return;
+
+            await VerifyPrerequisites(directory, token);
+            var installed = InstalledForRollback();
+            if (prepared is not null && prepared.InstalledBefore != installed)
+                throw new IOException("Установленная версия PNT изменилась после подготовки.");
+            var source = await cache.GetPinned(spec.Sha256, ComponentCache.MaxSize,
+                _ => throw new FileNotFoundException("Комплект с контрольной суммой из плана отсутствует в PNT Storage."), token);
+
+            var temporary = Path.Combine(directory, "package-" + Guid.NewGuid().ToString("N") + ".part");
+            try
+            {
+                await CopyPackage(source, temporary, token);
+                if (await CoordinatorRelease.Verify(temporary, spec.Release, spec.Target, token) != spec.Sha256)
+                    throw new InvalidDataException("Контрольная сумма комплекта PNT не совпадает с планом.");
+                if (OperatingSystem.IsWindows()) ExtractWindowsScripts(temporary, directory);
+                else ExtractLinuxScripts(temporary, directory);
+                File.Move(temporary, archive, overwrite: true);
+                StorageDisk.SyncDirectory(directory);
+                if (prepared is null) WriteNew(checkpoint, new Preparation(spec, installed));
+            }
+            finally { File.Delete(temporary); }
+        }
+        finally { Gate.Release(); }
+    }
+
+    internal async Task<CoordinatorUpdateWorkerStatus> Start(CoordinatorUpdatePackageSpec spec, Guid attempt, int attemptNumber, CancellationToken token)
+    {
+        LocalAccess.DemandAdministrator();
+        Validate(spec, attempt, attemptNumber);
+        await Gate.WaitAsync(token);
+        try
+        {
+            var directory = PlanDirectory(spec);
+            var preparation = Read<Preparation>(Path.Combine(directory, PreparedReceipt));
+            if (preparation?.Package != spec) throw WrongPlan();
+            var ticket = AttemptPath(directory, attempt);
+            if (File.Exists(ticket)) return await InspectCore(directory, spec, attempt, attemptNumber, token);
+            var last = LastAttempt(directory);
+            if (!NextAttemptNumber(last?.Number ?? 0, attemptNumber))
+                throw new InvalidDataException("Порядковый номер попытки не соответствует ожидаемому.");
+            if (last is { } previous)
+            {
+                var state = await InspectCore(directory, spec, previous.Attempt, previous.Number, token);
+                if (state.Phase != Failed) throw new IOException("Предыдущая попытка обновления PNT ещё не завершена подтверждённым откатом.");
+            }
+            var archive = ArchivePath(directory);
+            if (!await MatchesDigest(archive, spec.Sha256, token))
+                throw new InvalidDataException("Локальный комплект обновления отсутствует или повреждён.");
+            await VerifyPrerequisites(directory, token);
+            var installed = InstalledForRollback();
+            if (installed != preparation.InstalledBefore) throw new IOException("Запущенная версия PNT изменилась после подготовки.");
+            var record = new AttemptRecord(attempt, attemptNumber, installed);
+            // The ticket is committed before submission. An uncertain submission can never be replayed
+            // as a fresh installation, even after the coordinator or the local service restarts.
+            WriteNew(ticket, record);
+            try
+            {
+                var launched = OperatingSystem.IsWindows()
+                    ? await StartWindows(directory, spec, attempt, token)
+                    : await StartLinux(directory, spec.Operation, attempt, token);
+                if (launched.ExitCode == 0) return new(attempt, Running);
+                return new(attempt, Unknown, CommandError(launched));
+            }
+            catch (Win32Exception error)
+            {
+                WriteNew(FailedBeforeLaunch(directory, attempt), error.Message);
+                return new(attempt, Failed, error.Message);
+            }
+        }
+        finally { Gate.Release(); }
+    }
+
+    internal async Task<CoordinatorUpdateWorkerStatus> Inspect(CoordinatorUpdatePackageSpec spec, Guid attempt, int attemptNumber, CancellationToken token)
+    {
+        LocalAccess.DemandAdministrator();
+        Validate(spec, attempt, attemptNumber);
+        await Gate.WaitAsync(token);
+        try
+        {
+            var directory = Path.Combine(root, spec.Operation.ToString("N"));
+            if (!Directory.Exists(directory)) return new(attempt, NotStarted);
+            StorageDisk.CheckPath(directory);
+            var prepared = Read<Preparation>(Path.Combine(directory, PreparedReceipt));
+            if (prepared is null) return new(attempt, NotStarted);
+            if (prepared.Package != spec) throw WrongPlan();
+            return await InspectCore(directory, spec, attempt, attemptNumber, token);
+        }
+        finally { Gate.Release(); }
+    }
+
+    async Task<CoordinatorUpdateWorkerStatus> InspectCore(string directory, CoordinatorUpdatePackageSpec spec, Guid attempt,
+        int attemptNumber, CancellationToken token)
+    {
+        var record = Read<AttemptRecord>(AttemptPath(directory, attempt));
+        if (record is null) return new(attempt, NotStarted);
+        if (record.Attempt != attempt || record.Number != attemptNumber || !UpdateRollout.Revision(record.InstalledBefore))
+            throw new InvalidDataException("Повреждена квитанция локального обновления PNT.");
+        if (Read<string>(FailedBeforeLaunch(directory, attempt)) is { } failure)
+            return new(attempt, Failed, failure);
+
+        var workerName = TaskName(spec.Operation, attempt);
+        var activity = OperatingSystem.IsWindows() ? await WindowsActivity(workerName, token) : await LinuxActivity(workerName, token);
+        if (activity == Running) return new(attempt, Running);
+        if (activity != "stopped") return new(attempt, Unknown, "Исполнитель не подтвердил завершение работы.");
+        var result = new FileInfo(ResultPath(directory, attempt));
+        if (!result.Exists) return new(attempt, Unknown, "Исполнитель завершился без квитанции установки.");
+        if (result.Length is <= 0 or > 16 || result.LinkTarget is not null || (result.Attributes & FileAttributes.ReparsePoint) != 0)
+            return new(attempt, Unknown, "Повреждена квитанция установки.");
+        var output = await File.ReadAllTextAsync(result.FullName, token);
+        if (!int.TryParse(output.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var code))
+            return new(attempt, Unknown, "Повреждена квитанция установки.");
+        var status = ConfirmResult(attempt, spec.Release, record.InstalledBefore, ComponentRelease.Installed, code);
+        if (status.Phase == Succeeded)
+        {
+            // Keep the durable plan and attempt records so a repeated command remains harmless.
+            CleanupPackage(directory);
+        }
+        if (OperatingSystem.IsWindows() && status.Phase is Succeeded or Failed) await ForgetWindowsTask(workerName, token);
+        return status;
+    }
+
+    internal static CoordinatorUpdateWorkerStatus ConfirmResult(Guid attempt, string expected, string previous, string? installed, int code) =>
+        code == 0 && installed == expected ? new(attempt, Succeeded) :
+        code != 0 && installed == previous ? new(attempt, Failed, $"Установщик завершился с кодом {code}. Служба работает на прежнем SHA.") :
+        new(attempt, Unknown, "Запущенная версия PNT не подтверждает установку или откат.");
+
+    internal static bool NextAttemptNumber(int previous, int next) => previous >= 0 && (long)previous + 1 == next;
+
+    string PlanDirectory(CoordinatorUpdatePackageSpec spec)
+    {
+        var storage = Path.GetDirectoryName(root)!;
+        StorageDisk.CheckPath(storage);
+        if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+        StorageDisk.ProtectDirectory(root);
+        var directory = Path.Combine(root, spec.Operation.ToString("N"));
+        if (!Directory.Exists(directory)) Directory.CreateDirectory(directory);
+        StorageDisk.ProtectDirectory(directory);
+        return directory;
+    }
+
+    static void Validate(CoordinatorUpdatePackageSpec spec, Guid? attempt = null, int? attemptNumber = null)
+    {
+        if (spec.Operation == Guid.Empty || spec.Revision == Guid.Empty || attempt == Guid.Empty || attemptNumber is <= 0 ||
+            !LowerHex(spec.Release, 40) || !LowerHex(spec.Sha256, 64))
+            throw new ArgumentException("Некорректное назначение локального обновления PNT.");
+        if (spec.Target != CoordinatorRelease.Target()) throw new InvalidDataException("Комплект обновления не соответствует платформе этого узла.");
+    }
+
+    static bool LowerHex(string? value, int length) => value is not null && value.Length == length && value.All(char.IsAsciiHexDigitLower);
+    static InvalidDataException WrongPlan() => new("Узел не подготовил комплект для указанной ревизии плана.");
+
+    static string InstalledForRollback()
+    {
+        var installed = ComponentRelease.Installed;
+        var binary = OperatingSystem.IsWindows() ? Path.Combine(App.InstallationDirectory, "app", "pnt.exe") :
+            Path.Combine(App.InstallationDirectory, "pnt");
+        if (!UpdateRollout.Revision(installed) || !File.Exists(binary) ||
+            OperatingSystem.IsWindows() && FileVersionInfo.GetVersionInfo(binary).ProductVersion?.EndsWith("+" + installed, StringComparison.Ordinal) != true ||
+            OperatingSystem.IsLinux() && File.ResolveLinkTarget("/proc/self/exe", returnFinalTarget: true)?.FullName != binary)
+            throw new IOException("Не удалось подтвердить доступность установленной сборки PNT для отката.");
+        return installed!;
+    }
+
+    static string ArchivePath(string directory) => Path.Combine(directory, OperatingSystem.IsWindows() ? "release.zip" : "release.tar.gz");
+    static string AttemptPath(string directory, Guid attempt) => Path.Combine(directory, $"attempt-{attempt:N}.json");
+    static string FailedBeforeLaunch(string directory, Guid attempt) => Path.Combine(directory, $"failed-{attempt:N}.json");
+    static string TaskName(Guid operation, Guid attempt) => $"pnt-coordinator-update-{operation:N}-{attempt:N}";
+    static string ResultPath(string directory, Guid attempt) => Path.Combine(directory, $"result-{attempt:N}.txt");
+
+    static IEnumerable<Guid> Attempts(string directory) => Directory.EnumerateFiles(directory, "attempt-*.json")
+        .Select(path => Path.GetFileNameWithoutExtension(path)[8..]).Select(value =>
+            Guid.TryParseExact(value, "N", out var parsed) && parsed != Guid.Empty ? parsed :
+                throw new InvalidDataException("Недопустимый идентификатор записи обновления PNT."));
+
+    static AttemptRecord? LastAttempt(string directory)
+    {
+        var records = Attempts(directory).Select(id =>
+            Read<AttemptRecord>(AttemptPath(directory, id)) is { } record && record.Attempt == id &&
+            UpdateRollout.Revision(record.InstalledBefore) ? record :
+                throw new InvalidDataException("Повреждена история попыток локального обновления PNT."))
+            .OrderBy(record => record.Number).ToArray();
+        for (var index = 0; index < records.Length; index++)
+            if (!NextAttemptNumber(index, records[index].Number))
+                throw new InvalidDataException("Нарушен порядок записей локального обновления PNT.");
+        return records.LastOrDefault();
+    }
+
+    static T? Read<T>(string path) where T : class
+    {
+        if (!File.Exists(path)) return null;
+        StorageDisk.CheckPath(Path.GetDirectoryName(path)!);
+        var metadata = new FileInfo(path);
+        if (metadata.LinkTarget is not null || (metadata.Attributes & FileAttributes.ReparsePoint) != 0 || metadata.Length is <= 0 or > 8192)
+            throw new InvalidDataException("Недопустимая локальная запись обновления PNT.");
+        using var stream = metadata.OpenRead();
+        return JsonSerializer.Deserialize<T>(stream, App.Json) ?? throw new InvalidDataException("Пустая локальная запись обновления PNT.");
+    }
+
+    static void WriteNew<T>(string path, T state)
+    {
+        var directory = Path.GetDirectoryName(path)!;
+        var temporary = Path.Combine(directory, "state-" + Guid.NewGuid().ToString("N") + ".part");
+        try
+        {
+            using (var file = File.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(file, state, App.Json);
+                file.Flush(flushToDisk: true);
+            }
+            StorageDisk.Publish(temporary, path);
+            StorageDisk.SyncDirectory(directory);
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    static async Task<bool> MatchesDigest(string path, string expected, CancellationToken token)
+    {
+        var file = new FileInfo(path);
+        if (!file.Exists || file.Length is <= 0 or > ComponentCache.MaxSize || file.LinkTarget is not null ||
+            (file.Attributes & FileAttributes.ReparsePoint) != 0) return false;
+        await using var stream = file.OpenRead();
+        return Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token)) == expected;
+    }
+
+    static async Task CopyPackage(string source, string destination, CancellationToken token)
+    {
+        var file = new FileInfo(source);
+        if (!file.Exists || file.LinkTarget is not null || file.Length is <= 0 or > ComponentCache.MaxSize)
+            throw new InvalidDataException("Недопустимый файл из кэша обновления PNT.");
+        RequireSpace(Path.GetDirectoryName(destination)!, file.Length);
+        await using (var input = file.OpenRead())
+        await using (var output = File.Open(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            await input.CopyToAsync(output, token);
+            output.Flush(flushToDisk: true);
+        }
+    }
+
+    static void RequireSpace(string directory, long size)
+    {
+        using var disk = StorageDisk.Open(directory);
+        if (disk.Space().Free < size) throw new IOException("Недостаточно места для автономной установки PNT.");
+    }
+
+    static void ExtractLinuxScripts(string package, string directory)
+    {
+        var deploy = Directory.CreateDirectory(Path.Combine(directory, "deploy")).FullName;
+        StorageDisk.ProtectDirectory(deploy);
+        using var archive = File.OpenRead(package);
+        using var gzip = new GZipStream(archive, CompressionMode.Decompress);
+        using var tar = new TarReader(gzip);
+        long expanded = 0, binary = 0;
+        while (tar.GetNextEntry() is { } entry)
+        {
+            expanded += entry.Length;
+            if (entry.Name == "pnt") binary = entry.Length;
+            if (LinuxScripts.Contains(entry.Name, StringComparer.Ordinal))
+                SaveScript(entry.DataStream!, Path.Combine(directory, entry.Name), entry.Length);
+        }
+        RequireSpace(Path.GetTempPath(), expanded + binary);
+        RequireSpace(App.InstallationDirectory, 2 * binary);
+    }
+
+    static void ExtractWindowsScripts(string package, string directory)
+    {
+        using var zip = ZipFile.OpenRead(package);
+        RequireSpace(App.InstallationDirectory, zip.Entries.Sum(entry => entry.Length) + zip.GetEntry("pnt.exe")!.Length);
+        var deploy = Directory.CreateDirectory(Path.Combine(directory, "deploy")).FullName;
+        StorageDisk.ProtectDirectory(deploy);
+        foreach (var script in WindowsScripts)
+        {
+            var entry = zip.GetEntry(script)!;
+            using var stream = entry.Open();
+            SaveScript(stream, Path.Combine(directory, script), entry.Length);
+        }
+    }
+
+    static void SaveScript(Stream source, string path, long size)
+    {
+        if (size is <= 0 or > 1024 * 1024) throw new InvalidDataException("Недопустимый размер скрипта установки PNT.");
+        using var output = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        source.CopyTo(output);
+        if (output.Length != size) throw new InvalidDataException("Скрипт установки PNT повреждён.");
+        output.Flush(flushToDisk: true);
+    }
+
+    static async Task VerifyPrerequisites(string directory, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (OperatingSystem.IsWindows())
+        {
+            await WindowsRuntime.Prepare(directory, offline: true);
+            if (!File.Exists(PowerShellPath())) throw new FileNotFoundException("Не найден Windows PowerShell для установки PNT.");
+        }
+        else if (!File.Exists("/usr/bin/systemd-run") || !File.Exists("/usr/bin/systemctl") || !File.Exists("/bin/sh"))
+            throw new FileNotFoundException("На узле нет локального исполнителя systemd для обновления PNT.");
+    }
+
+    static Task<CommandResult> StartLinux(string directory, Guid operation, Guid attempt, CancellationToken token)
+    {
+        const string worker = """
+            umask 077
+            status=0
+            /bin/sh "$1" _worker update "$2" --package "$3" --local-only || status=$?
+            printf '%s\n' "$status" > "$4.part" &&
+                sync -f "$4.part" &&
+                mv -f -- "$4.part" "$4" &&
+                sync -f "${4%/*}" || exit 125
+            exit "$status"
+            """;
+        return Run("/usr/bin/systemd-run", ["--unit=" + TaskName(operation, attempt), "--collect", "--property=Type=exec",
+            "--setenv=" + Mode + "=1", "--", "/bin/sh", "-c", worker, "pnt-update",
+            Path.Combine(directory, LinuxScripts[0]), attempt.ToString("N"), ArchivePath(directory), ResultPath(directory, attempt)], token);
+    }
+
+    static async Task<string> LinuxActivity(string workerName, CancellationToken token)
+    {
+        var state = await Run("/usr/bin/systemctl", ["show", "--property=ActiveState", "--value", "--", workerName], token);
+        return state.ExitCode != 0 ? Unknown : state.Output.Trim() switch
+        {
+            "active" or "activating" or "deactivating" or "reloading" => Running,
+            "inactive" or "failed" => "stopped",
+            _ => Unknown
+        };
+    }
+
+    static Task<CommandResult> StartWindows(string directory, CoordinatorUpdatePackageSpec spec, Guid attempt, CancellationToken token)
+    {
+        var worker = $$"""
+            $ErrorActionPreference='Stop'
+            $env:{{Mode}}='1'
+            try {
+                $ErrorActionPreference='Continue'
+                & {{Literal(PowerShellPath())}} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File {{Literal(Path.Combine(directory, WindowsScripts[1]))}} -Action update -Worker -Operation {{attempt:N}} -LocalOnly -ComponentPackage {{Literal(ArchivePath(directory))}} -ComponentSha256 {{spec.Sha256}}
+                $status=$LASTEXITCODE
+            } finally { $ErrorActionPreference='Stop' }
+            $destination={{Literal(ResultPath(directory, attempt))}}
+            $stream=[IO.File]::Open($destination+'.part',[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try {
+                $bytes=[Text.Encoding]::ASCII.GetBytes([string]$status)
+                $stream.Write($bytes,0,$bytes.Length)
+                $stream.Flush($true)
+            } finally { $stream.Dispose() }
+            [IO.File]::Move($destination+'.part',$destination)
+            exit $status
+            """;
+        var action = "-NoProfile -NonInteractive -EncodedCommand " + Encode(worker);
+        var name = Literal(TaskName(spec.Operation, attempt));
+        return PowerShell($"""
+            $ErrorActionPreference='Stop'
+            $action=New-ScheduledTaskAction -Execute {Literal(PowerShellPath())} -Argument {Literal(action)}
+            $principal=New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+            $settings=New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName {name} -Action $action -Principal $principal -Settings $settings | Out-Null
+            Start-ScheduledTask -TaskName {name}
+            """, token);
+    }
+
+    static async Task<string> WindowsActivity(string workerName, CancellationToken token)
+    {
+        var state = await PowerShell($$"""
+            $task=Get-ScheduledTask -TaskName {{Literal(workerName)}} -ErrorAction SilentlyContinue
+            if ($null -ne $task) { $task.State.ToString() } else { 'Missing' }
+            """, token);
+        return state.ExitCode != 0 ? Unknown : state.Output.Trim() switch
+        {
+            "Queued" or "Running" => Running,
+            "Ready" or "Disabled" or "Missing" => "stopped",
+            _ => Unknown
+        };
+    }
+
+    static async Task ForgetWindowsTask(string workerName, CancellationToken token)
+    {
+        try
+        {
+            await PowerShell($"Unregister-ScheduledTask -TaskName {Literal(workerName)} -Confirm:$false -ErrorAction SilentlyContinue", token);
+        }
+        catch (Exception error) when (error is IOException or Win32Exception ||
+            error is OperationCanceledException && !token.IsCancellationRequested)
+        { Console.Error.WriteLine("pnt: update: " + error.Message); }
+    }
+
+    static Task<CommandResult> PowerShell(string script, CancellationToken token) =>
+        Run(PowerShellPath(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Encode(script)], token);
+
+    static string PowerShellPath() => Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+    static string Encode(string command) => Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+    static string Literal(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    static async Task<CommandResult> Run(string executable, IEnumerable<string> arguments, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        var info = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+        using var process = Process.Start(info) ?? throw new IOException("Не удалось вызвать локальный исполнитель обновления PNT.");
+        var output = process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var error = process.StandardError.ReadToEndAsync(deadline.Token);
+        try
+        {
+            await process.WaitForExitAsync(deadline.Token);
+            return new(process.ExitCode, await output, await error);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            catch (Win32Exception) { }
+            throw;
+        }
+    }
+
+    static string CommandError(CommandResult result)
+    {
+        var error = result.Error.Trim();
+        return error.Length == 0 ? $"Исполнитель вернул код {result.ExitCode}." : error[..Math.Min(error.Length, 512)];
+    }
+
+    static void CleanupPackage(string directory)
+    {
+        try
+        {
+            File.Delete(ArchivePath(directory));
+            foreach (var name in OperatingSystem.IsWindows() ? WindowsScripts : LinuxScripts)
+                File.Delete(Path.Combine(directory, name));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { Console.Error.WriteLine("pnt: update: " + error.Message); }
+    }
+}
