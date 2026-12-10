@@ -21,6 +21,8 @@ Usage: sudo ./pnt.sh <command>
   install -r root@ip --package FILE
                           Transfer a local release kit to the remote server
   update                  Update this server and announce it to the cluster
+  update --local-only --package FILE
+                          Update just this server from a verified local kit
   update --check          Check GitHub without installing or stopping the service
   start                   Start pnt.service
   stop                    Stop pnt.service
@@ -331,7 +333,15 @@ update_local() {
     fi
     prepare_kernel_devices
     BACKUP_BIN=$(mktemp "$INSTALL_DIR/.pnt-old.XXXXXX")
-    cp -p "$BIN" "$BACKUP_BIN"
+    running=$(systemctl show -p MainPID --value pnt.service)
+    case "$running" in ''|0|*[!0-9]*) running='' ;; esac
+    if [ -f "$BIN" ]; then
+        cp -p "$BIN" "$BACKUP_BIN"
+    elif [ -n "$running" ] && [ "$(readlink "/proc/$running/exe" || true)" = "$BIN (deleted)" ]; then
+        install -m 755 "/proc/$running/exe" "$BACKUP_BIN"
+    else
+        die 'The previous PNT binary could not be backed up.'
+    fi
     cp -p "$UNIT" "$TEMP_DIR/pnt.service.old"
     OLD_ACTIVE=0
     if systemctl is-active --quiet pnt.service; then OLD_ACTIVE=1; fi
@@ -357,6 +367,11 @@ update_local() {
     install -m 644 "$BUILD_UNIT" "$UNIT"
     if [ -z "$KIT_DIR" ]; then save_source_dir; fi
     step 'Группа pnt и права доступа настроены' configure_access
+    if [ "$LOCAL_ONLY" -eq 1 ]; then
+        override=$(mktemp /etc/pnt/.local-update.XXXXXX)
+        printf '%s\n%s\n' "$RELEASE_COMMIT" "$(date +%s%3N)" > "$override"
+        mv -f "$override" /etc/pnt/local-update
+    fi
     begin_stage 'Запуск обновлённой службы'
     systemctl daemon-reload
     systemctl start pnt.service
@@ -372,7 +387,7 @@ update_local() {
     fi
     if [ -n "$EVENT_ID" ]; then
         step 'Обновление узла подтверждено' "$BIN" node update applied "$EVENT_ID"
-    elif "$BIN" node status --require-cluster >/dev/null 2>&1; then
+    elif [ "$LOCAL_ONLY" -eq 0 ] && "$BIN" node status --require-cluster >/dev/null 2>&1; then
         if [ -z "$RELEASE_COMMIT" ]; then RELEASE_COMMIT=$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD); fi
         step 'Обновление объявлено кластеру' "$BIN" node update announce "$RELEASE_COMMIT"
     fi
@@ -510,6 +525,7 @@ finish_worker() {
         fi
         if [ "$ACTION" = update ] && [ "$UPDATE_OK" -eq 0 ]; then
             if [ "$SWAPPED" -eq 1 ]; then
+                systemctl stop pnt.service
                 mv -f "$BACKUP_BIN" "$BIN"
                 BACKUP_BIN=''
                 install -m 644 "$TEMP_DIR/pnt.service.old" "$UNIT"
@@ -537,11 +553,13 @@ worker() {
     ACTION=$1
     OP_ID=$2
     EVENT_ID=${3:-}
+    LOCAL_ONLY=0
     PACKAGE_FILE=''
     if [ "$ACTION" = install ]; then PACKAGE_FILE=$EVENT_ID; EVENT_ID=''; fi
     CURRENT_WORKER=${4:-}
     if [ "$ACTION" = update ] && [ "$EVENT_ID" = --package ]; then
         PACKAGE_FILE=$4; EVENT_ID=''; CURRENT_WORKER=''
+        if [ "${5:-}" = --local-only ]; then LOCAL_ONLY=1; fi
     fi
     SSH_SOCKET=''
     REMOTE_HOST=''
@@ -586,6 +604,16 @@ worker() {
     flock -n 9 || die 'Another PNT installation or update is already running.'
     TEMP_DIR=$(mktemp -d)
     if [ "$ACTION" = update ] && [ -n "$PACKAGE_FILE" ]; then
+        if [ "$LOCAL_ONLY" -eq 1 ]; then
+            verifier=$BIN
+            if [ ! -x "$verifier" ]; then
+                verifier_pid=$(systemctl show -p MainPID --value pnt.service)
+                case "$verifier_pid" in ''|0|*[!0-9]*) die 'A running PNT verifier is required.' ;; esac
+                verifier=/proc/$verifier_pid/exe
+                [ "$(readlink "$verifier" || true)" = "$BIN (deleted)" ] || die 'Unexpected running PNT binary.'
+            fi
+            step 'Проверен комплект для локального обновления' "$verifier" _release-kit verify "$PACKAGE_FILE" "$(debian_target)"
+        fi
         step 'Комплект обновления распакован' stage_kit "$PACKAGE_FILE"
         update_local
         return
@@ -749,13 +777,19 @@ case "$command_name" in
         esac ;;
     update)
         if [ "$#" -eq 1 ] && [ "$1" = --check ]; then exec "$BIN" update --check; fi
+        if [ "$#" -eq 3 ] && [ "$1" = --local-only ] && [ "$2" = --package ]; then
+            package=$(realpath -e -- "$3")
+            [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
+            launch_operation update --package "$package" --local-only
+            exit $?
+        fi
         if [ "$#" -eq 2 ] && [ "$1" = --package ]; then
             package=$(realpath -e -- "$2")
             [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
             launch_operation update --package "$package"
             exit $?
         fi
-        [ "$#" -eq 0 ] || die 'Use update or update --check.'
+        [ "$#" -eq 0 ] || die 'Use update, update --check or update --local-only --package FILE.'
         launch_operation update ;;
     _worker) worker "$@" ;;
     _kit-dependencies) [ "$#" -eq 1 ] || die 'Specify a release build directory.'; download_kit_dependencies "$1" ;;

@@ -4,6 +4,7 @@
     [string]$Operation,
     [string]$EventId,
     [string]$ComponentPackage,
+    [string]$ComponentSha256,
     [switch]$SourcesReady,
     [IO.FileStream]$UpdateLock,
     [switch]$LocalOnly
@@ -106,6 +107,9 @@ try {
         switch($Action){start{Start-Service PNT}stop{Stop-Service PNT}restart{Restart-Service PNT}};exit 0
     }
     if($LocalOnly -and ($Action -ne 'update' -or $EventId)){throw 'LocalOnly is for a manual update without a cluster event.'}
+    if($LocalOnly -and $ComponentPackage -and $ComponentSha256 -notmatch '^[0-9a-fA-F]{64}$'){
+        throw 'A local update package requires its SHA-256 digest.'
+    }
     $operations=Join-Path $root 'operations';New-Item -ItemType Directory -Force $operations | Out-Null
     if(-not $Worker){
         $Operation=[guid]::NewGuid().ToString('N')
@@ -113,9 +117,10 @@ try {
         if($LocalOnly){$arguments+=' -LocalOnly'}
         if($EventId){if($EventId -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid update event'};$arguments+=" -EventId $EventId"}
         if($ComponentPackage){
-            if($Action -ne 'install'){throw 'A local component package is an install option.'}
+            if($Action -ne 'install' -and !$LocalOnly){throw 'A local package requires install or a local-only update.'}
             $packagePath=(Resolve-Path -LiteralPath $ComponentPackage).Path
             $arguments+=" -ComponentPackage `"$packagePath`""
+            if($LocalOnly){$arguments+=" -ComponentSha256 $ComponentSha256"}
         }
         $child=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $operations "$Operation.log") -RedirectStandardError (Join-Path $operations "$Operation.err")
         Write-Output "Background operation: $Action"
@@ -142,7 +147,12 @@ try {
         $rid=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'win-arm64'}else{'win-x64'}
         $build=Join-Path $temp 'publish'
         $kit=$null;$releaseRevision=$null;$cachedArchive=$null
-        if($Action -eq 'install' -and $ComponentPackage){$cachedArchive=(Resolve-Path -LiteralPath $ComponentPackage).Path}
+        if($ComponentPackage -and ($Action -eq 'install' -or $LocalOnly)){
+            $cachedArchive=(Resolve-Path -LiteralPath $ComponentPackage).Path
+            if($LocalOnly -and (Get-FileHash -LiteralPath $cachedArchive -Algorithm SHA256).Hash -ne $ComponentSha256){
+                throw 'The local update package SHA-256 does not match.'
+            }
+        }
         if($Action -eq 'update' -and -not $SourcesReady -and -not $LocalOnly){
             Begin-Stage 'Looking up the release in PNT' 0
             $archive=Join-Path $temp 'release.zip'
@@ -262,6 +272,11 @@ try {
         if(-not (Get-Service PNT -ErrorAction SilentlyContinue)){New-Service -Name PNT -DisplayName 'PNT cluster node' -BinaryPathName ('"'+$exe+'" serve') -StartupType Automatic | Out-Null;$createdService=$true}
         Set-Service PNT -StartupType Automatic
         Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
+        if($LocalOnly){
+            $override=Join-Path $config "local-update-$Operation.tmp"
+            [IO.File]::WriteAllLines($override,@($releaseRevision,[string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
+            Move-Item -LiteralPath $override -Destination (Join-Path $config 'local-update') -Force
+        }
         Begin-Stage 'Starting Windows service' 95
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
         try {
