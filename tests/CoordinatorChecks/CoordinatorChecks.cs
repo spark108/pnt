@@ -18,6 +18,9 @@ static partial class CoordinatorChecks
         try
         {
             await Check(temporary.FullName);
+            CheckAuthority(temporary.FullName);
+            CheckCoordinatorPriorities(temporary.FullName);
+            CheckPartitionAuthority(temporary.FullName);
             CheckColdInventory(temporary.FullName);
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
@@ -277,6 +280,75 @@ static partial class CoordinatorChecks
             MultiplexPool.CloseLocal(leaderId);
         }
         Console.WriteLine("PASS: signed update request and idempotent coordinator acknowledgement over PNT");
+        await CheckAuthorityHandoff(directory);
+    }
+
+    static async Task CheckAuthorityHandoff(string directory)
+    {
+        using var predecessor = Certificate.Load(Path.Combine(directory, "handoff-predecessor.pfx"));
+        using var successor = Certificate.Load(Path.Combine(directory, "handoff-successor.pfx"));
+        var before = Certificate.Id(predecessor);
+        var after = Certificate.Id(successor);
+        using var owner = Create(Path.Combine(directory, "handoff-predecessor.db"), predecessor, [predecessor, successor]);
+        using var receiver = Create(Path.Combine(directory, "handoff-successor.db"), successor, [predecessor, successor]);
+        var audit = CoordinatorState.Bootstrap(owner, predecessor, Release);
+        CoordinatorState.Activate(owner);
+        CoordinatorState.Import(receiver, audit, before);
+        CoordinatorState.Activate(receiver);
+        var ready = CoordinatorState.Complete(owner, predecessor, audit.Configuration.Revision);
+        Require(CoordinatorState.Accept(receiver, ready), "Successor did not accept the starting authority");
+        var former = new CoordinatorMigration(owner, predecessor);
+        var migration = new CoordinatorMigration(receiver, successor);
+        former.Start();
+        migration.Start();
+        var ownerService = new Service(owner, predecessor, 0) { Migration = former, Topology = new(owner, predecessor) };
+        var service = new Service(receiver, successor, 0) { Migration = migration, Topology = new(receiver, successor) };
+        try
+        {
+            var placement = new CoordinatorTopologyIntent(ready.Configuration.Cluster, ready.Configuration.Revision, after,
+                Guid.NewGuid(), new(null, new(after, before, null)));
+            var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-topology-edit-v1", Intent = placement }, App.Json);
+            var intent = new SignedCoordinatorTopologyIntent(placement, successor.RawData, CoordinatorMigration.Sign(requestBytes, successor));
+            Message EditRequest(SignedCoordinatorTopologyIntent value) => new(CoordinatorTopology.EditRequest, Id: after, Target: before,
+                StoreData: JsonSerializer.SerializeToElement(value, App.Json));
+            var invalid = await ProbeThroughLoopback(ownerService, successor, predecessor,
+                EditRequest(intent with { Intent = placement with { Nonce = Guid.NewGuid() } }));
+            Require(invalid.Error is not null && former.Current?.Configuration.Revision == ready.Configuration.Revision,
+                "Coordinator acted on a changed signed placement request");
+            var parentReply = await ProbeThroughLoopback(ownerService, successor, predecessor, EditRequest(intent));
+            Require(parentReply.Error is null && parentReply.Coordinator?.Authority?.ParentMove == new CoordinatorParentMove(after, before),
+                "Coordinator did not sign a placement requested by another member");
+            var detached = former.PlaceParent(parentReply.Coordinator!.Configuration.Revision, after, null);
+            migration.Accept(detached, null);
+            Require(migration.Current?.Configuration.Revision == detached.Configuration.Revision,
+                "Successor did not catch up through both signed placement changes");
+
+            var transfer = former.Transfer(detached.Configuration.Revision, after);
+            Require(!former.SystemWrites && !migration.SystemWrites, "Transfer enabled two writers before remote activation");
+            var challenge = Guid.NewGuid().ToString("N");
+            var request = new Message(CoordinatorTopology.HandoffRequest, Id: before, Target: after,
+                Secret: challenge, Name: transfer.Configuration.Revision.ToString("N"), Coordinator: transfer);
+            var forged = await ProbeThroughLoopback(service, predecessor, successor, request with
+            {
+                Coordinator = transfer with { Signature = new byte[transfer.Signature.Length] }
+            });
+            Require(forged.Error is not null && !migration.SystemWrites, "Successor accepted a forged handoff");
+            var accepted = await ProbeThroughLoopback(service, predecessor, successor, request);
+            var presence = new CoordinatorPresence(ready.Configuration.Cluster, transfer.Configuration.Revision, after, after, challenge);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-presence-v1", Presence = presence }, App.Json);
+            Require(accepted.Error is null && accepted.StoreData?.Deserialize<SignedCoordinatorPresence>(App.Json) is { } proof &&
+                proof.Presence == presence && CoordinatorMigration.Verify(bytes, after, Certificate.Fingerprint(successor),
+                    proof.Certificate, proof.Signature) && !former.SystemWrites && migration.SystemWrites,
+                "Successor did not return a signed network confirmation for the exact handoff");
+        }
+        finally
+        {
+            ownerService.Stop();
+            MultiplexPool.CloseLocal(before);
+            service.Stop();
+            MultiplexPool.CloseLocal(after);
+        }
+        Console.WriteLine("PASS: authority handoff commits once and is acknowledged by the successor over TLS");
     }
 
     static async Task<Message> ProbeThroughLoopback(Service service, X509Certificate2 client, X509Certificate2 server, Message request)

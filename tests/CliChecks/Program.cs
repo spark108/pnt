@@ -110,6 +110,10 @@ await Invoke("node","coordinator","complete");
 Require(executed is ["node","coordinator","complete"],"Coordinator completion lost its dispatch.");
 await Invoke("node","coordinator","migrate","inventory.json");
 Require(executed is ["node","coordinator","migrate","inventory.json"],"Cold migration lost its inventory path.");
+await Invoke("node","coordinator","transfer","peer");
+Require(executed is ["node","coordinator","transfer","peer"],"Authority transfer lost its successor.");
+await Invoke("node","coordinator","place","member","upper","lower");
+Require(executed is ["node","coordinator","place","member","upper","lower"],"Priority change lost its neighbors.");
 var inviteHelp=await Invoke("node","invite","--help");Require(!inviteHelp.Output.Contains("accept")&&inviteHelp.Output.Contains("create"),"Member help offered joining by invite");
 foreach(var (input,expected) in new (string[],string[])[]{
  (["node","list"],["nodes"]),(["node","list","other"],["nodes","other"]),

@@ -71,14 +71,22 @@ internal sealed record NodePlacement(string Child, string? Parent, long Version)
 
 sealed partial class Store
 {
-    internal NodePlacement[] NodePlacements() => remote is null ? All<NodePlacement>("node_placements").ToArray() :
-        remote.Call<NodePlacement[]>(nameof(NodePlacements));
+    internal NodePlacement[] NodePlacements()
+    {
+        if (remote is not null) return remote.Call<NodePlacement[]>(nameof(NodePlacements));
+        return CoordinatorState.Load(this)?.Configuration is { Mode: CoordinatorState.Ready } authority
+            ? authority.Members.Where(member => member.Parent is not null)
+                .Select(member => new NodePlacement(member.Node, member.Parent, authority.Sequence)).ToArray()
+            : All<NodePlacement>("node_placements").ToArray();
+    }
 
     internal bool ChangeNodePlacement(string child, string? parent, string? expectedParent = null)
     {
         if (remote is not null) return remote.Call<bool>(nameof(ChangeNodePlacement), child, parent, expectedParent);
         return Write(connection =>
         {
+            if (CoordinatorState.Load(this) is not null)
+                throw new UnauthorizedAccessException("Размещение узлов изменяет только действующий координатор PNT.");
             using var batch = new SyncBatch(connection);
             var members = batch.Read<Node>("nodes");
             if (!members.Any(node => !node.Removed && node.Id == child) ||

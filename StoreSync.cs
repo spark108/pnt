@@ -49,9 +49,11 @@ sealed partial class Store
             var ids = active.Select(n => n.Id).ToHashSet();
             bool Known(string id) => ids.Contains(id) || active.Any(n => n.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || n.Ip == id);
             var now = App.Now;
-            foreach (var placement in message.NodePlacements ?? [])
-                if (placement is not null && placement.Valid(now + 60_000) && nodes.ContainsKey(placement.Child) &&
-                    (placement.Parent is null || nodes.ContainsKey(placement.Parent))) batch.PutPlacement(placement);
+            if (message.NodePlacements is { Length: > 0 } placements &&
+                batch.Scalar($"SELECT v FROM meta WHERE k='{CoordinatorState.Key}'") is null or "null")
+                foreach (var placement in placements)
+                    if (placement is not null && placement.Valid(now + 60_000) && nodes.ContainsKey(placement.Child) &&
+                        (placement.Parent is null || nodes.ContainsKey(placement.Parent))) batch.PutPlacement(placement);
             var links = batch.Times("direct_links");
             void Link(PingReport report)
             {

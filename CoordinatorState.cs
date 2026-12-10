@@ -1,15 +1,17 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal sealed record CoordinatorMember(string Node, string Fingerprint, int Priority, string? Parent);
 internal sealed record CoordinatorConfiguration(int Protocol, string Cluster, string Coordinator, string Release,
     Guid Revision, Guid? Previous, long Sequence, string Mode, CoordinatorMember[] Members);
-internal sealed record SignedCoordinatorConfiguration(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature);
+internal sealed record SignedCoordinatorConfiguration(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorAuthorityProof? Authority = null);
 
-internal static class CoordinatorState
+internal static partial class CoordinatorState
 {
     internal const string Audit = "audit";
     internal const string Ready = "ready";
@@ -99,12 +101,14 @@ internal static class CoordinatorState
     // Gossip can advance an explicitly pinned authority. It cannot appoint the first coordinator.
     internal static bool Accept(Store db, SignedCoordinatorConfiguration incoming)
     {
-        if (!Verify(incoming) || incoming.Configuration.Mode != Ready) return false;
+        if (!Verify(incoming, out var history) || incoming.Configuration.Mode != Ready) return false;
         return db.ChangeCoordinatorMetadata(old =>
         {
-            if (Read(old) is not { Activated: true } local ||
-                !IsCompletion(local.State.Configuration, incoming.Configuration) ||
-                !MatchesLocal(db, incoming.Configuration)) return null;
+            if (Read(old) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history))
+                return null;
+            var baseline = local.State.Configuration;
+            var audit = baseline.Mode == Audit;
+            if (!MatchesLocal(db, audit ? baseline : incoming.Configuration, audit)) return null;
             return Serialize(local with { State = incoming });
         });
     }
@@ -121,7 +125,7 @@ internal static class CoordinatorState
             var (_, self, _) = RequireLocalMember(db, current);
             if (signer != current.Coordinator || signer != self.Id || self.Cert != Certificate.Fingerprint(identity))
                 throw new UnauthorizedAccessException("Завершить холодное обновление может только действующий координатор PNT.");
-            if (current is { Mode: Ready } && current.Previous == expectedRevision)
+            if (current is { Mode: Ready, Sequence: 2 } && current.Previous == expectedRevision)
             {
                 result = local.State;
                 return null;
@@ -175,26 +179,36 @@ internal static class CoordinatorState
     static (string Cluster, Node Self, Node[] Members) RequireLocalMember(Store db, CoordinatorConfiguration configuration)
     {
         var membership = LocalMembership(db);
-        if (!Matches(configuration, membership, db.NodePlacements()))
+        if (!MatchesMembers(configuration, membership) ||
+            configuration.Mode == Audit && !MatchesPlacements(configuration, membership.Members, db.NodePlacements()))
             throw new InvalidOperationException("Состав, идентичности или размещение узлов не совпадают с подписанной таблицей PNT.");
         return membership;
     }
 
-    static bool MatchesLocal(Store db, CoordinatorConfiguration configuration)
+    static bool MatchesLocal(Store db, CoordinatorConfiguration configuration, bool checkPlacements)
     {
-        try { return Matches(configuration, LocalMembership(db), db.NodePlacements()); }
+        try
+        {
+            var membership = LocalMembership(db);
+            return MatchesMembers(configuration, membership) &&
+                (!checkPlacements || MatchesPlacements(configuration, membership.Members, db.NodePlacements()));
+        }
         catch (InvalidOperationException) { return false; }
     }
 
-    static bool Matches(CoordinatorConfiguration configuration, (string Cluster, Node Self, Node[] Members) membership,
-        NodePlacement[] placements)
+    static bool MatchesMembers(CoordinatorConfiguration configuration, (string Cluster, Node Self, Node[] Members) membership)
     {
         if (configuration.Cluster != membership.Cluster || membership.Members.Length != configuration.Members.Length)
             return false;
-        var parents = NodePlacement.Parents(membership.Members, placements);
         var localMembers = membership.Members.ToDictionary(node => node.Id, StringComparer.Ordinal);
         return configuration.Members.All(member => localMembers.TryGetValue(member.Node, out var local) &&
-            local.Cert == member.Fingerprint && member.Parent == parents.GetValueOrDefault(member.Node));
+            local.Cert == member.Fingerprint);
+    }
+
+    static bool MatchesPlacements(CoordinatorConfiguration configuration, Node[] members, NodePlacement[] placements)
+    {
+        var parents = NodePlacement.Parents(members, placements);
+        return configuration.Members.All(member => member.Parent == parents.GetValueOrDefault(member.Node));
     }
 
     static bool IsCompletion(CoordinatorConfiguration current, CoordinatorConfiguration incoming) =>
@@ -214,42 +228,63 @@ internal static class CoordinatorState
         if (value.Protocol != Protocol || !Hex(value.Cluster, 32) || value.Revision == Guid.Empty ||
             !UpdateRollout.Revision(value.Release) || value.Release.Any(char.IsAsciiLetterUpper) ||
             value.Members is not { Length: > 0 and <= InitialPriority } ||
-            value is not ({ Mode: Audit, Sequence: 1, Previous: null } or { Mode: Ready, Sequence: 2, Previous: not null }) ||
+            value is not ({ Mode: Audit, Sequence: 1, Previous: null } or { Mode: Ready, Sequence: >= 2, Previous: not null }) ||
             value.Previous == Guid.Empty || value.Previous == value.Revision) return false;
         var byId = new Dictionary<string, CoordinatorMember>(StringComparer.Ordinal);
         var priorities = new HashSet<int>();
         foreach (var member in value.Members)
             if (member is null || !ValidNode(member.Node) || !Hex(member.Fingerprint, 64) ||
-                member.Priority is <= 0 or > InitialPriority || !priorities.Add(member.Priority) ||
+                member.Priority <= 0 || value.Sequence <= 2 && member.Priority > InitialPriority || !priorities.Add(member.Priority) ||
                 !byId.TryAdd(member.Node, member)) return false;
-        if (!ValidNode(value.Coordinator) ||
-            !byId.TryGetValue(value.Coordinator, out var coordinator) || coordinator is not { Priority: InitialPriority, Parent: null })
+        if (!ValidNode(value.Coordinator) || !byId.TryGetValue(value.Coordinator, out var coordinator) || coordinator.Parent is not null ||
+            value.Sequence <= 2 && coordinator.Priority != InitialPriority)
             return false;
         return value.Members.All(member => member.Parent is null ||
             byId.TryGetValue(member.Parent, out var parent) && parent.Priority > member.Priority);
     }
 
-    static byte[] SignedBytes(CoordinatorConfiguration configuration) => JsonSerializer.SerializeToUtf8Bytes(configuration, App.Json);
-    static SignedCoordinatorConfiguration Sign(CoordinatorConfiguration configuration, X509Certificate2 identity)
+    static byte[] SignedBytes(CoordinatorConfiguration configuration, CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove)
+    {
+        if (parentMove is not null)
+            return JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-placement-v1", Configuration = configuration, ParentMove = parentMove }, App.Json);
+        return move is null ? JsonSerializer.SerializeToUtf8Bytes(configuration, App.Json) :
+            JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rank-v1", Configuration = configuration, Move = move }, App.Json);
+    }
+
+    static SignedCoordinatorConfiguration Sign(CoordinatorConfiguration configuration, X509Certificate2 identity,
+        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null)
     {
         if (!Valid(configuration)) throw new InvalidDataException("Недопустимая конфигурация координатора PNT.");
         using var sign = identity.GetECDsaPrivateKey() ??
             throw new UnauthorizedAccessException("Нет ключа подписи координатора PNT.");
-        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration), HashAlgorithmName.SHA256));
+        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration, move, parentMove), HashAlgorithmName.SHA256));
     }
 
-    static bool Verify(SignedCoordinatorConfiguration? value)
+    static bool Verify(SignedCoordinatorConfiguration? value) => Verify(value, out _);
+
+    static bool Verify(SignedCoordinatorConfiguration? value, out CoordinatorConfiguration[] history)
     {
-        if (value is not { Configuration: { } configuration, Certificate.Length: > 0 and <= 4096,
-                Signature.Length: > 0 and <= 256 } || !Valid(configuration)) return false;
+        history = [];
+        if (value is not { Configuration: { } configuration } || !Valid(configuration)) return false;
+        if (configuration.Sequence > 2) return VerifyAuthority(value, out history);
+        var coordinator = configuration.Members.First(member => member.Node == configuration.Coordinator);
+        if (value.Authority is not null || !VerifySignature(configuration, coordinator, value.Certificate, value.Signature))
+            return false;
+        history = [configuration];
+        return true;
+    }
+
+    static bool VerifySignature(CoordinatorConfiguration configuration, CoordinatorMember authority, byte[]? certificate, byte[]? signature,
+        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null)
+    {
+        if (certificate is not { Length: > 0 and <= 4096 } || signature is not { Length: > 0 and <= 256 }) return false;
         try
         {
-            using var cert = X509CertificateLoader.LoadCertificate(value.Certificate);
-            var coordinator = configuration.Members.First(member => member.Node == configuration.Coordinator);
-            if (Certificate.Id(cert) != coordinator.Node || Certificate.Fingerprint(cert) != coordinator.Fingerprint)
+            using var cert = X509CertificateLoader.LoadCertificate(certificate);
+            if (Certificate.Id(cert) != authority.Node || Certificate.Fingerprint(cert) != authority.Fingerprint)
                 return false;
             using var sign = cert.GetECDsaPublicKey();
-            return sign?.VerifyData(SignedBytes(configuration), value.Signature, HashAlgorithmName.SHA256) == true;
+            return sign?.VerifyData(SignedBytes(configuration, move, parentMove), signature, HashAlgorithmName.SHA256) == true;
         }
         catch (CryptographicException) { return false; }
     }

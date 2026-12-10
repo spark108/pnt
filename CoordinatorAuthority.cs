@@ -1,0 +1,164 @@
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json.Serialization;
+
+namespace Pnt;
+
+internal sealed record CoordinatorAuthorityAnchor(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature);
+internal sealed record CoordinatorPriorityMove(string Node, string After, string Before);
+internal sealed record CoordinatorAuthorityStep(string Coordinator, Guid Revision, byte[] Certificate, byte[] Signature,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPriorityMove? Move = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorParentMove? ParentMove = null);
+internal sealed record CoordinatorAuthorityProof(CoordinatorAuthorityAnchor Root, CoordinatorAuthorityStep[] Steps,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPriorityMove? Move = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorParentMove? ParentMove = null);
+
+internal static partial class CoordinatorState
+{
+    const int MaximumAuthoritySteps = 256;
+
+    internal static SignedCoordinatorConfiguration Transfer(Store db, X509Certificate2 identity, Guid expectedRevision, string target)
+    {
+        SignedCoordinatorConfiguration? result = null;
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            var local = RequireChange(db, identity, expectedRevision, old);
+            var current = local.State.Configuration;
+            if (target == current.Coordinator || !current.Members.Any(member => member.Node == target && member.Parent is null))
+                throw new ArgumentException("Выберите другого независимого участника или родительский узел PNT.");
+            var next = NextAuthority(current, target, Guid.NewGuid());
+            result = Sign(next, identity) with { Authority = AdvanceProof(local.State, null) };
+            return Serialize(local with { State = result });
+        });
+        return result!;
+    }
+
+    internal static SignedCoordinatorConfiguration Place(Store db, X509Certificate2 identity, Guid expectedRevision,
+        string node, string after, string before)
+    {
+        var move = new CoordinatorPriorityMove(node, after, before);
+        SignedCoordinatorConfiguration? result = null;
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            var local = RequireChange(db, identity, expectedRevision, old);
+            var current = local.State.Configuration;
+            if (PlaceMembers(current, move) is not { } placement)
+                throw new ArgumentException("Выберите узел и две соседние позиции в таблице приоритетов PNT.");
+            if (!placement.Changed)
+            {
+                result = local.State;
+                return null;
+            }
+            var next = NextAuthority(current, current.Coordinator, Guid.NewGuid()) with { Members = placement.Members };
+            if (!Valid(next)) throw new ArgumentException("Родитель должен иметь приоритет выше дочерних узлов PNT.");
+            result = Sign(next, identity, move) with { Authority = AdvanceProof(local.State, move) };
+            return Serialize(local with { State = result });
+        });
+        return result!;
+    }
+
+    static LocalState RequireChange(Store db, X509Certificate2 identity, Guid revision, string? serialized)
+    {
+        if (Read(serialized) is not { Activated: true } local || local.State.Configuration is not { Mode: Ready } current)
+            throw new InvalidOperationException("Изменение полномочий доступно только после холодного перехода PNT.");
+        if (current.Revision != revision) throw new InvalidOperationException("Ревизия полномочий координатора PNT изменилась.");
+        var signer = Certificate.Id(identity);
+        var (_, own, _) = RequireLocalMember(db, current);
+        if (signer != current.Coordinator || own.Id != signer || own.Cert != Certificate.Fingerprint(identity))
+            throw new UnauthorizedAccessException("Изменять полномочия может только действующий координатор PNT.");
+        if (CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+            throw new InvalidOperationException("Сначала завершите действующее обновление PNT.");
+        if (current.Sequence >= 2 + MaximumAuthoritySteps)
+            throw new InvalidOperationException("Достигнут предел цепочки изменений координатора PNT.");
+        return local;
+    }
+
+    static CoordinatorAuthorityProof AdvanceProof(SignedCoordinatorConfiguration state, CoordinatorPriorityMove? move,
+        CoordinatorParentMove? parentMove = null)
+    {
+        var current = state.Configuration;
+        return state.Authority is { } existing
+            ? existing with { Move = move, ParentMove = parentMove, Steps = [.. existing.Steps,
+                new(current.Coordinator, current.Revision, state.Certificate, state.Signature, existing.Move, existing.ParentMove)] }
+            : new(new(current, state.Certificate, state.Signature), [], move, parentMove);
+    }
+
+    static CoordinatorConfiguration NextAuthority(CoordinatorConfiguration previous, string coordinator, Guid revision) =>
+        previous with { Coordinator = coordinator, Revision = revision, Previous = previous.Revision, Sequence = previous.Sequence + 1 };
+
+    static CoordinatorConfiguration? BuildAuthorityStep(CoordinatorConfiguration previous, string coordinator, Guid revision,
+        CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove)
+    {
+        if (!ValidNode(coordinator) || !previous.Members.Any(member => member.Node == coordinator && member.Parent is null)) return null;
+        if (move is null && parentMove is null)
+            return coordinator == previous.Coordinator ? null : NextAuthority(previous, coordinator, revision);
+        if (coordinator != previous.Coordinator || move is not null && parentMove is not null) return null;
+        var placement = parentMove is not null ? ReparentMembers(previous, parentMove) : PlaceMembers(previous, move!);
+        if (placement is not { Changed: true } updated) return null;
+        var next = NextAuthority(previous, coordinator, revision) with { Members = updated.Members };
+        return Valid(next) ? next : null;
+    }
+
+    static (CoordinatorMember[] Members, bool Changed)? PlaceMembers(CoordinatorConfiguration current, CoordinatorPriorityMove move)
+    {
+        if (!ValidNode(move.Node) || !ValidNode(move.After) || !ValidNode(move.Before)) return null;
+        var ordered = current.Members.OrderByDescending(member => member.Priority).ToList();
+        var existing = ordered.FindIndex(member => member.Node == move.Node);
+        if (existing < 0) return null;
+        var member = ordered[existing];
+        ordered.RemoveAt(existing);
+        var after = ordered.FindIndex(item => item.Node == move.After);
+        if (after < 0 || after + 1 >= ordered.Count || ordered[after + 1].Node != move.Before) return null;
+        if (existing == after + 1) return (current.Members, false);
+
+        var upper = ordered[after].Priority;
+        var lower = ordered[after + 1].Priority;
+        var priority = lower + (upper - lower) / 2;
+        if (upper - lower == 1)
+        {
+            var start = after;
+            while (start > 0 && ordered[start - 1].Priority == ordered[start].Priority + 1) start--;
+            if (ordered[start].Priority == int.MaxValue) return null;
+            for (var position = start; position <= after; position++)
+                ordered[position] = ordered[position] with { Priority = ordered[position].Priority + 1 };
+            priority = upper;
+        }
+        ordered.Insert(after + 1, member with { Priority = priority });
+        return ([.. ordered], true);
+    }
+
+    static bool VerifyAuthority(SignedCoordinatorConfiguration value, out CoordinatorConfiguration[] history)
+    {
+        history = [];
+        var head = value.Configuration;
+        if (value.Authority is not { Root: { Configuration: { Mode: Ready, Sequence: 2 } baseline } root, Steps: { } steps } ||
+            head.Sequence > 2 + MaximumAuthoritySteps || steps.Length != head.Sequence - 3 || !Valid(baseline)) return false;
+
+        var members = baseline.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
+        if (!VerifySignature(baseline, members[baseline.Coordinator], root.Certificate, root.Signature)) return false;
+        var revisions = new HashSet<Guid> { baseline.Revision, baseline.Previous!.Value };
+        var signed = new List<CoordinatorConfiguration>(steps.Length + 2) { baseline };
+        var previous = baseline;
+        foreach (var step in steps)
+        {
+            if (step is null || step.Revision == Guid.Empty || !revisions.Add(step.Revision) ||
+                BuildAuthorityStep(previous, step.Coordinator, step.Revision, step.Move, step.ParentMove) is not { } next ||
+                !VerifySignature(next, members[previous.Coordinator], step.Certificate, step.Signature, step.Move, step.ParentMove)) return false;
+            signed.Add(next);
+            previous = next;
+        }
+        if (!revisions.Add(head.Revision) ||
+            BuildAuthorityStep(previous, head.Coordinator, head.Revision, value.Authority.Move, value.Authority.ParentMove) is not { } candidate ||
+            !SameConfiguration(candidate, head) ||
+            !VerifySignature(head, members[previous.Coordinator], value.Certificate, value.Signature, value.Authority.Move, value.Authority.ParentMove)) return false;
+        signed.Add(head);
+        history = [.. signed];
+        return true;
+    }
+
+    static bool ExtendsPinnedAuthority(CoordinatorConfiguration current, CoordinatorConfiguration[] history)
+    {
+        if (history.Length == 0 || history[^1].Sequence <= current.Sequence) return false;
+        if (current.Mode == Audit) return IsCompletion(current, history[0]);
+        return history.Take(history.Length - 1).Any(step => SameConfiguration(current, step));
+    }
+}

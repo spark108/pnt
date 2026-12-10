@@ -169,11 +169,12 @@ static class App
             migration.Start();
             var rollout = new CoordinatorRolloutRuntime(local, identity);
             var coldMigration = new CoordinatorColdMigration(local, identity);
+            var topology = new CoordinatorTopology(local, identity);
             using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
                 installationDirectory: InstallationDirectory, auditReadOnly: () => migration.ReadOnly || rollout.ReadOnly,
                 auditSystemWrites: () => migration.SystemWrites);
             var service = new Service(local, identity) { Storage = storage, Migration = migration, Rollout = rollout,
-                ColdMigration = coldMigration };
+                ColdMigration = coldMigration, Topology = topology };
             if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(service, diagnostics);
             else await service.Run();
             return 0;
@@ -197,9 +198,16 @@ static class App
                     coordinator = coordinator with { Mode = mode };
                 if (coordinator?.Mode == CoordinatorState.Audit && coldPlan?.Phase == "audit-administrator")
                     coordinator = coordinator with { Mode = "audit-administrator" };
+                var partition = CoordinatorPartitionState.Load(db)?.Observation;
                 if (statusOptions.Contains("--json"))
                 {
                     var status = JsonSerializer.SerializeToNode(coordinator, Json);
+                    if (status is not null && partition is not null)
+                        status["partition"] = JsonSerializer.SerializeToNode(new
+                        {
+                            id = partition.Id, revision = partition.Revision, coordinator = partition.Candidate,
+                            reachable = partition.Reachable, started = partition.Started
+                        }, Json);
                     if (status is not null && coldPlan is not null)
                         status["coldMigration"] = JsonSerializer.SerializeToNode(new
                         {
@@ -216,6 +224,8 @@ static class App
                 else
                 {
                     Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия холодного перехода: {coordinator.Release}.");
+                    if (partition is not null)
+                        Console.WriteLine($"Координатор связной части {partition.Candidate}, доступно узлов {partition.Reachable.Length}.");
                     CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
                         .OrderByDescending(member => member.Priority).Select(member => new CliCell[]
                         {
@@ -244,6 +254,21 @@ static class App
                     var plan = reply.StoreData?.Deserialize<Guid>(Json) ?? throw new IOException("Служба не вернула ID миграции.");
                     Console.WriteLine($"Координатор принял холодный переход {plan:N}.");
                 }
+                break;
+            case ["node", "coordinator", "transfer", var successor]:
+                LocalAccess.DemandAdministrator();
+                var transferred = await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.TransferRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir), Target: successor), TimeSpan.FromSeconds(45));
+                Console.WriteLine(transferred.Name == "confirmed" ? $"Узел {transferred.Id} подтвердил полномочия координатора." :
+                    $"Передача полномочий узлу {transferred.Id} сохранена. Ожидается подтверждение через синхронизацию.");
+                break;
+            case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.LocalPriorityRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir),
+                    StoreData: JsonSerializer.SerializeToElement(new[] { moveNode, afterNode, beforeNode }, Json)),
+                    TimeSpan.FromSeconds(35));
+                Console.WriteLine("Координатор подтвердил порядок приоритетов.");
                 break;
             case ["node", "coordinator", "export", var recipient, var assignment]:
                 LocalAccess.DemandAdministrator();
