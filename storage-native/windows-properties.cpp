@@ -5,8 +5,10 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -16,8 +18,9 @@
 
 namespace {
 const CLSID HandlerClsid = {0x1d965cb0,0x6934,0x42eb,{0x95,0xc7,0x9c,0xdf,0xce,0x2c,0xe2,0x68}};
-constexpr DWORD QueryCode = 0x8a976000, RestoreCode = 0x8a97a004;
+constexpr DWORD QueryCode = 0x8a976000, RestoreCode = 0x8a97a004, PriorityCode = 0x8a97a008;
 constexpr int TabId = 100, ListId = 101, PreviousId = 102, NextId = 103, RestoreId = 104;
+constexpr int PriorityId = 105, RecursiveId = 106;
 constexpr UINT_PTR PollId = 1;
 HINSTANCE instance;
 std::atomic<long> users{0};
@@ -27,14 +30,15 @@ struct Counted {
     ~Counted() { --users; }
 };
 
-bool IsPntFile(const std::wstring& path)
+std::optional<bool> PntDirectory(const std::wstring& path)
 {
-    if (path.size() <= 3 || path[1] != L':' || path[2] != L'\\') return false;
+    if (path.size() <= 3 || path[1] != L':' || path[2] != L'\\') return std::nullopt;
     wchar_t format[32]{};
     if (!GetVolumeInformationW(path.substr(0, 3).c_str(), nullptr, 0, nullptr, nullptr, nullptr, format, ARRAYSIZE(format)) ||
-        CompareStringOrdinal(format, -1, L"PNT Storage", -1, TRUE) != CSTR_EQUAL) return false;
+        CompareStringOrdinal(format, -1, L"PNT Storage", -1, TRUE) != CSTR_EQUAL) return std::nullopt;
     const auto attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 using Rows = std::vector<std::vector<std::wstring>>;
@@ -67,9 +71,9 @@ std::wstring ErrorText(DWORD error)
 Reply Call(const std::wstring& path, DWORD code, const std::wstring& request)
 {
     Reply reply;
-    const DWORD access = code == RestoreCode ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ;
+    const DWORD access = code == QueryCode ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE;
     HANDLE file = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         reply.error = ErrorText(GetLastError());
         return reply;
@@ -82,7 +86,7 @@ Reply Call(const std::wstring& path, DWORD code, const std::wstring& request)
     CloseHandle(file);
     if (!success) {
         reply.error = error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED
-            ? L"Обновите службу PNT, чтобы получить свойства файла." : ErrorText(error);
+            ? L"Обновите службу PNT, чтобы получить свойства объекта." : ErrorText(error);
         return reply;
     }
     const auto lines = Split(std::wstring(buffer, bytes / sizeof(wchar_t)), L'\n');
@@ -123,31 +127,57 @@ DWORD WINAPI Work(void* parameter)
     FreeLibraryAndExitThread(module, 0);
 }
 
+enum View { Information, Blocks, Versions, Replication };
+constexpr const wchar_t* priorities[] = {L"High", L"Medium", L"Low", L"System", L"—"};
+constexpr const wchar_t* priorityCommands[] = {L"high", L"medium", L"low"};
+constexpr int UnavailablePriority = static_cast<int>(ARRAYSIZE(priorities)) - 1;
+
 struct Page : Counted {
-    explicit Page(std::wstring path) : path(std::move(path)) {}
+    Page(std::wstring path, bool directory) : path(std::move(path)), directory(directory) {}
     ULONG refs = 1;
     std::wstring path;
-    HWND tabs{}, list{}, status{}, previous{}, next{}, restore{};
-    int tab = 0;
+    bool directory;
+    HWND tabs{}, list{}, status{}, previous{}, next{}, restore{}, priorityLabel{}, priority{}, priorityDetails{}, recursive{};
+    View tab = Information;
     long long cursor = 0, nextCursor = -1;
     std::vector<long long> back;
     Rows rows;
     std::shared_ptr<ResultSlot> job;
-    bool restoring = false;
+    DWORD operation = QueryCode;
     bool canRestore = false;
+    bool canSetPriority = false, recursivePriority = false, closeAfterSave = false;
+    int savedPriority = UnavailablePriority, selectedPriority = UnavailablePriority;
     void Release() { if (--refs == 0) delete this; }
 };
 
-enum View { File, Blocks, Versions };
+bool PriorityChanged(const Page& page)
+{
+    return page.canSetPriority && page.selectedPriority >= 0 && page.selectedPriority < static_cast<int>(ARRAYSIZE(priorityCommands)) &&
+        (page.selectedPriority != page.savedPriority || page.recursivePriority);
+}
+
+void MarkPriorityChange(HWND dialog, const Page& page)
+{
+    if (PriorityChanged(page)) PropSheet_Changed(GetParent(dialog), dialog);
+    else PropSheet_UnChanged(GetParent(dialog), dialog);
+}
 
 void Controls(Page& page)
 {
     const BOOL ready = !page.job;
-    const BOOL paged = page.tab != File;
+    const bool replication = page.tab == Replication;
+    const bool paged = page.tab == Blocks || page.tab == Versions;
+    ShowWindow(page.list, replication ? SW_HIDE : SW_SHOW);
+    ShowWindow(page.priorityLabel, replication ? SW_SHOW : SW_HIDE);
+    ShowWindow(page.priority, replication ? SW_SHOW : SW_HIDE);
+    if (page.priorityDetails) ShowWindow(page.priorityDetails, replication ? SW_SHOW : SW_HIDE);
+    if (page.recursive) ShowWindow(page.recursive, replication ? SW_SHOW : SW_HIDE);
     ShowWindow(page.previous, paged ? SW_SHOW : SW_HIDE);
     ShowWindow(page.next, paged ? SW_SHOW : SW_HIDE);
     ShowWindow(page.restore, page.tab == Versions && page.canRestore ? SW_SHOW : SW_HIDE);
     EnableWindow(page.tabs, ready);
+    EnableWindow(page.priority, ready && page.canSetPriority);
+    if (page.recursive) EnableWindow(page.recursive, ready && page.canSetPriority);
     EnableWindow(page.previous, ready && !page.back.empty());
     EnableWindow(page.next, ready && page.nextCursor >= 0);
     const int selection = ListView_GetNextItem(page.list, -1, LVNI_SELECTED);
@@ -157,8 +187,9 @@ void Controls(Page& page)
 
 void Columns(Page& page, bool reset = true)
 {
+    if (page.tab == Replication) return;
     struct Column { const wchar_t* name; int weight; };
-    const std::vector<Column> columns = page.tab == File
+    const std::vector<Column> columns = page.tab == Information
         ? std::vector<Column>{{L"Свойство", 43}, {L"Значение", 57}}
         : page.tab == Blocks
         ? std::vector<Column>{{L"Смещение", 17}, {L"Байт", 10}, {L"SHA-256", 24}, {L"Тома", 16}, {L"Узлы", 20}, {L"Копии", 13}}
@@ -179,11 +210,48 @@ void Columns(Page& page, bool reset = true)
     }
 }
 
+void RenderPriority(Page& page, const Reply& reply)
+{
+    const bool changed = PriorityChanged(page);
+    int actual = UnavailablePriority;
+    bool editable = false;
+    std::wstring details;
+    if (reply.error.empty() && !reply.rows.empty() && reply.rows[0].size() == 2) {
+        const auto& values = reply.rows[0];
+        const auto match = std::find(std::begin(priorities), std::end(priorities), values[0]);
+        actual = static_cast<int>(match - std::begin(priorities));
+        if (actual > UnavailablePriority) actual = UnavailablePriority;
+        editable = values[1] == L"1" && actual < static_cast<int>(ARRAYSIZE(priorityCommands));
+        if (reply.rows.size() > 1 && !reply.rows[1].empty()) details = reply.rows[1][0];
+    }
+    // Keep pending edits while navigating between the inner tabs.
+    if (reply.error.empty() || !changed) {
+        page.canSetPriority = editable;
+        page.savedPriority = actual;
+        if (!changed || !editable) page.selectedPriority = actual;
+        if (!editable) page.recursivePriority = false;
+        SendMessageW(page.priority, CB_RESETCONTENT, 0, 0);
+        if (editable) {
+            for (int index = 0; index < static_cast<int>(ARRAYSIZE(priorityCommands)); ++index)
+                SendMessageW(page.priority, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(priorities[index]));
+        } else SendMessageW(page.priority, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(priorities[actual]));
+        SendMessageW(page.priority, CB_SETCURSEL, editable ? page.selectedPriority : 0, 0);
+        if (page.recursive) Button_SetCheck(page.recursive, page.recursivePriority ? BST_CHECKED : BST_UNCHECKED);
+    }
+    if (page.priorityDetails) SetWindowTextW(page.priorityDetails, details.c_str());
+    SetWindowTextW(page.status, (reply.error.empty() && !page.priorityDetails ? details : reply.error).c_str());
+    Controls(page);
+}
+
 void Render(Page& page, Reply reply)
 {
+    if (page.tab == Replication) {
+        RenderPriority(page, reply);
+        return;
+    }
     page.rows = std::move(reply.rows);
     page.nextCursor = reply.next;
-    if (page.tab == File)
+    if (page.tab == Information && !page.directory)
         page.canRestore = std::any_of(page.rows.begin(), page.rows.end(), [](const auto& row) {
             return row.size() == 2 && row[0] == L"Запись" && row[1] == L"Доступна";
         });
@@ -207,7 +275,7 @@ void Render(Page& page, Reply reply)
             ListView_SetItemText(page.list, static_cast<int>(row), 5, unknown);
         }
     }
-    const bool hasDurability = page.tab == File && std::any_of(page.rows.begin(), page.rows.end(), [](const auto& row) {
+    const bool hasDurability = page.tab == Information && std::any_of(page.rows.begin(), page.rows.end(), [](const auto& row) {
         return row.size() == 2 && row[0] == L"Отказоустойчивость";
     });
     const auto message = !reply.error.empty() ? reply.error.c_str() : page.rows.empty() ? L"Записей нет."
@@ -218,10 +286,10 @@ void Render(Page& page, Reply reply)
     Controls(page);
 }
 
-void Start(HWND dialog, Page& page, bool restore, const std::wstring& request)
+void Start(HWND dialog, Page& page, DWORD code, const std::wstring& request)
 {
     auto result = std::make_shared<ResultSlot>();
-    auto job = std::make_unique<Job>(Job{result, page.path, request, restore ? RestoreCode : QueryCode, nullptr});
+    auto job = std::make_unique<Job>(Job{result, page.path, request, code, nullptr});
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&instance), &job->module))
         throw std::bad_alloc();
     if (!SetTimer(dialog, PollId, 100, nullptr)) {
@@ -239,17 +307,18 @@ void Start(HWND dialog, Page& page, bool restore, const std::wstring& request)
     }
     CloseHandle(thread);
     page.job = std::move(result);
-    page.restoring = restore;
-    SetWindowTextW(page.status, restore ? L"Восстановление версии…" : L"Загрузка сведений…");
+    page.operation = code;
+    SetWindowTextW(page.status, code == RestoreCode ? L"Восстановление версии…" :
+        code == PriorityCode ? L"Сохранение приоритета…" : L"Загрузка сведений…");
     Controls(page);
 }
 
 void Refresh(HWND dialog, Page& page)
 {
-    const wchar_t* views[] = {L"info", L"blocks", L"versions"};
+    const wchar_t* views[] = {L"info", L"blocks", L"versions", L"priority"};
     std::wstring query = views[page.tab];
-    if (page.tab != File) query += L"\t" + std::to_wstring(page.cursor);
-    Start(dialog, page, false, query);
+    if (page.tab == Blocks || page.tab == Versions) query += L"\t" + std::to_wstring(page.cursor);
+    Start(dialog, page, QueryCode, query);
 }
 
 HWND Child(HWND parent, const wchar_t* kind, const wchar_t* caption, DWORD flags, int id, HFONT font)
@@ -289,6 +358,15 @@ void Layout(HWND dialog, Page& page)
     TabCtrl_AdjustRect(page.tabs, FALSE, &inside);
     MapWindowPoints(page.tabs, dialog, reinterpret_cast<POINT*>(&inside), 2);
     MoveWindow(page.list, inside.left, inside.top, inside.right - inside.left, inside.bottom - inside.top, TRUE);
+    const int formLeft = inside.left + 2 * pad;
+    const int formTop = inside.top + 2 * pad;
+    const int formWidth = std::max(1, static_cast<int>(inside.right) - formLeft - 2 * pad);
+    MoveWindow(page.priorityLabel, formLeft, formTop, formWidth, button, TRUE);
+    MoveWindow(page.priority, formLeft, formTop + button, std::min(formWidth, 32 * pad), 5 * button, TRUE);
+    if (page.priorityDetails)
+        MoveWindow(page.priorityDetails, formLeft, formTop + 2 * button + pad, formWidth, 2 * button, TRUE);
+    if (page.recursive)
+        MoveWindow(page.recursive, formLeft, formTop + 2 * button + pad, formWidth, 2 * button, TRUE);
     MoveWindow(page.status, pad, bounds.bottom - button * 2 - pad, bounds.right - 2 * pad, button, TRUE);
     const int width = std::min(125, (static_cast<int>(bounds.right) - 4 * pad) / 3);
     MoveWindow(page.previous, pad, bounds.bottom - button - pad, width, button, TRUE);
@@ -312,9 +390,17 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
             page->previous = Child(dialog, L"BUTTON", L"Назад", WS_TABSTOP, PreviousId, font);
             page->next = Child(dialog, L"BUTTON", L"Дальше", WS_TABSTOP, NextId, font);
             page->restore = Child(dialog, L"BUTTON", L"Восстановить", WS_TABSTOP, RestoreId, font);
+            page->priorityLabel = Child(dialog, L"STATIC", L"Приоритет репликации", SS_LEFT, 0, font);
+            page->priority = Child(dialog, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, PriorityId, font);
+            if (page->directory)
+                page->recursive = Child(dialog, L"BUTTON", L"Заменить все приоритеты вложенных файлов и каталогов",
+                    BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, RecursiveId, font);
+            else page->priorityDetails = Child(dialog, L"STATIC", L"", SS_LEFT, 0, font);
             SetWindowPos(page->list, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            const wchar_t* labels[] = {L"Файл", L"Блоки", L"Версии"};
-            for (int i = 0; i < static_cast<int>(ARRAYSIZE(labels)); ++i) {
+            const std::vector<const wchar_t*> labels = page->directory
+                ? std::vector<const wchar_t*>{L"Папка", L"Репликация"}
+                : std::vector<const wchar_t*>{L"Файл", L"Блоки", L"Версии", L"Репликация"};
+            for (int i = 0; i < static_cast<int>(labels.size()); ++i) {
                 TCITEMW tab{};
                 tab.mask = TCIF_TEXT;
                 tab.pszText = const_cast<wchar_t*>(labels[i]);
@@ -329,7 +415,7 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
         if (message == WM_DESTROY) {
             KillTimer(dialog, PollId);
             SetWindowLongPtrW(dialog, DWLP_USER, 0);
-        } else if (message == WM_SIZE && page->restore) {
+        } else if (message == WM_SIZE && page->priority) {
             Layout(dialog, *page);
             Columns(*page, false);
         } else if (message == WM_NOTIFY) {
@@ -337,8 +423,29 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
             if (note->code == PSN_SETACTIVE) {
                 Layout(dialog, *page);
                 Columns(*page, false);
+            } else if (note->code == PSN_KILLACTIVE) {
+                SetWindowLongPtrW(dialog, DWLP_MSGRESULT, FALSE);
+                return TRUE;
+            } else if (note->code == PSN_QUERYCANCEL && page->job && page->operation == PriorityCode) {
+                SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
+                return TRUE;
+            } else if (note->code == PSN_APPLY && PriorityChanged(*page)) {
+                if (!page->job) {
+                    try {
+                        const auto command = std::wstring(L"priority\t") + priorityCommands[page->selectedPriority] +
+                            (page->recursivePriority ? L"\t1" : L"\t0");
+                        Start(dialog, *page, PriorityCode, command);
+                        page->closeAfterSave = reinterpret_cast<const PSHNOTIFY*>(lparam)->lParam != 0;
+                    } catch (...) {
+                        MessageBoxW(dialog, L"Не удалось начать сохранение приоритета.", L"PNT-сеть", MB_OK | MB_ICONERROR);
+                    }
+                }
+                SetWindowLongPtrW(dialog, DWLP_MSGRESULT, PSNRET_INVALID_NOCHANGEPAGE);
+                return TRUE;
             } else if (note->idFrom == TabId && note->code == TCN_SELCHANGE && !page->job) {
-                page->tab = TabCtrl_GetCurSel(page->tabs);
+                const int selected = TabCtrl_GetCurSel(page->tabs);
+                if (selected < 0) return FALSE;
+                page->tab = page->directory && selected == 1 ? Replication : static_cast<View>(selected);
                 page->cursor = 0;
                 page->nextCursor = -1;
                 page->back.clear();
@@ -355,17 +462,40 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
             if (result) {
                 KillTimer(dialog, PollId);
                 page->job.reset();
-                if (page->restoring && result->error.empty()) {
+                if (page->operation == PriorityCode) {
+                    const bool close = page->closeAfterSave;
+                    page->closeAfterSave = false;
+                    if (result->error.empty()) {
+                        page->savedPriority = page->selectedPriority;
+                        page->recursivePriority = false;
+                        if (page->recursive) Button_SetCheck(page->recursive, BST_UNCHECKED);
+                        SetWindowTextW(page->status, L"Приоритет сохранён.");
+                        MarkPriorityChange(dialog, *page);
+                        Controls(*page);
+                        if (close) PostMessageW(GetParent(dialog), PSM_PRESSBUTTON, PSBTN_OK, 0);
+                    } else {
+                        SetWindowTextW(page->status, result->error.c_str());
+                        Controls(*page);
+                        MessageBoxW(dialog, result->error.c_str(), L"PNT-сеть", MB_OK | MB_ICONERROR);
+                    }
+                } else if (page->operation == RestoreCode && result->error.empty()) {
                     page->cursor = 0;
                     page->back.clear();
                     Refresh(dialog, *page);
-                } else if (page->restoring) {
+                } else if (page->operation == RestoreCode) {
                     SetWindowTextW(page->status, result->error.c_str());
                     Controls(*page);
                 } else Render(*page, std::move(*result));
             }
+        } else if (message == WM_COMMAND && !page->job && LOWORD(wparam) == PriorityId && HIWORD(wparam) == CBN_SELCHANGE) {
+            page->selectedPriority = static_cast<int>(SendMessageW(page->priority, CB_GETCURSEL, 0, 0));
+            MarkPriorityChange(dialog, *page);
         } else if (message == WM_COMMAND && !page->job && HIWORD(wparam) == BN_CLICKED) {
             switch (LOWORD(wparam)) {
+            case RecursiveId:
+                page->recursivePriority = Button_GetCheck(page->recursive) == BST_CHECKED;
+                MarkPriorityChange(dialog, *page);
+                break;
             case PreviousId:
                 if (!page->back.empty()) {
                     page->cursor = page->back.back();
@@ -387,7 +517,7 @@ INT_PTR CALLBACK PageProc(HWND dialog, UINT message, WPARAM wparam, LPARAM lpara
                     if (version.size() >= 5 && version[4].empty() && MessageBoxW(dialog,
                         (L"Восстановить версию от " + version[1] + L"?\nОна станет новой текущей версией файла.").c_str(),
                         L"PNT-сеть", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
-                        Start(dialog, *page, true, version[0]);
+                        Start(dialog, *page, RestoreCode, version[0]);
                 }
                 break;
             }
@@ -410,6 +540,7 @@ UINT CALLBACK PageCallback(HWND, UINT message, LPPROPSHEETPAGEW props)
 class Handler final : public IShellExtInit, public IShellPropSheetExt, private Counted {
     std::atomic<ULONG> refs{1};
     std::wstring path;
+    bool directory = false;
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override
     {
@@ -437,7 +568,11 @@ public:
                 std::wstring candidate(DragQueryFileW(drop, 0, nullptr, 0) + 1, L'\0');
                 const auto length = DragQueryFileW(drop, 0, candidate.data(), static_cast<UINT>(candidate.size()));
                 candidate.resize(length);
-                if (IsPntFile(candidate)) { path = std::move(candidate); status = S_OK; }
+                if (const auto folder = PntDirectory(candidate)) {
+                    path = std::move(candidate);
+                    directory = *folder;
+                    status = S_OK;
+                }
             }
         } catch (...) { status = E_OUTOFMEMORY; }
         ReleaseStgMedium(&data);
@@ -452,7 +587,7 @@ public:
             if (!InitCommonControlsEx(&common)) return E_FAIL;
             struct Template { DLGTEMPLATE dialog; WORD menu, windowClass, title; };
             alignas(DWORD) static const Template layout{{WS_CHILD | WS_VISIBLE | DS_CONTROL, 0, 0, 0, 0, 295, 215}, 0, 0, 0};
-            auto* state = new Page(path);
+            auto* state = new Page(path, directory);
             PROPSHEETPAGEW page{};
             page.dwSize = sizeof(page);
             page.dwFlags = PSP_DLGINDIRECT | PSP_USETITLE | PSP_USECALLBACK;

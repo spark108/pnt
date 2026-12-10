@@ -221,15 +221,25 @@ internal sealed class StorageWinFspMount : IDisposable
             IntPtr output, uint outputLength, out uint transferred)
         {
             transferred = 0;
-            if (code is not (WindowsStorageProperties.QueryCode or WindowsStorageProperties.RestoreCode)) return STATUS_INVALID_DEVICE_REQUEST;
-            if (fileNode is not OpenFile { File: not null } item || inputLength is < 2 or > 256 || inputLength % 2 != 0)
+            if (code is not (WindowsStorageProperties.QueryCode or WindowsStorageProperties.RestoreCode or WindowsStorageProperties.PriorityCode))
+                return STATUS_INVALID_DEVICE_REQUEST;
+            if (fileNode is not OpenFile item || inputLength is < 2 or > 256 || inputLength % 2 != 0)
                 return STATUS_INVALID_PARAMETER;
-            var write = code == WindowsStorageProperties.RestoreCode;
-            var required = write ? FileSystemRights.WriteData : FileSystemRights.ReadData;
+            var write = code != WindowsStorageProperties.QueryCode;
+            var required = code switch
+            {
+                WindowsStorageProperties.RestoreCode => FileSystemRights.WriteData,
+                WindowsStorageProperties.PriorityCode => FileSystemRights.WriteAttributes,
+                _ => FileSystemRights.ReadData
+            };
             if ((item.Access & (uint)required) == 0 || write && ReadOnly) return STATUS_ACCESS_DENIED;
             if (write && outputLength < WindowsStorageProperties.BufferSize) return STATUS_BUFFER_TOO_SMALL;
             var command = Marshal.PtrToStringUni(input, (int)inputLength / sizeof(char))!;
-            var payload = WindowsStorageProperties.Execute(core, network, area, item.Entry, command, write, token);
+            if (item.Entry.Entry.Directory && (code == WindowsStorageProperties.RestoreCode || !write && command is not ("info" or "priority")))
+                return STATUS_INVALID_PARAMETER;
+            var payload = code == WindowsStorageProperties.PriorityCode
+                ? WindowsStorageProperties.WritePriority(core, area, item.Entry, command, token)
+                : WindowsStorageProperties.Execute(core, network, area, item.Entry, command, write, token);
             var chars = payload.ToCharArray();
             var bytes = (uint)(chars.Length * sizeof(char));
             if (bytes > outputLength) return STATUS_BUFFER_TOO_SMALL;

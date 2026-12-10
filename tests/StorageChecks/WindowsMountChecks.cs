@@ -55,6 +55,7 @@ static class WindowsMountChecks
             CheckBasicInformation(folder);
             CheckHiddenNames(folder);
             CheckLinks(general.Path + "\\", sandbox.FullName, folder, second);
+            CheckPriorities(folder);
             var owner = Path.Combine(system.Path + "\\", ".pnt", "local", "node.json");
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
@@ -291,6 +292,82 @@ static class WindowsMountChecks
                 throw new Exception("A writable file handle could not restore the selected version.");
         if (File.ReadAllText(path) != "write") throw new Exception("The restored version did not become the current content.");
         File.WriteAllText(path, "write append");
+    }
+
+    static void CheckPriorities(string root)
+    {
+        string directory = Path.Combine(root, "priorities");
+        string existing = Path.Combine(directory, "existing.txt");
+        string nested = Path.Combine(directory, "nested");
+        string created = Path.Combine(directory, "new.txt");
+        string createdDirectory = Path.Combine(directory, "new-directory");
+        string moved = Path.Combine(nested, "moved.txt");
+        Directory.CreateDirectory(nested);
+        File.WriteAllText(existing, "existing");
+
+        using (var readDirectory = OpenDirectory(directory, write: false))
+        {
+            var info = Control(readDirectory, WindowsStorageProperties.QueryCode, "info");
+            if (!info.Contains("Папка\tpriorities\n", StringComparison.Ordinal))
+                throw new Exception("The directory handle did not expose PNT folder properties.");
+            try
+            {
+                Control(readDirectory, WindowsStorageProperties.PriorityCode, "priority\thigh\t0");
+                throw new Exception("A read-only directory handle could change replication priority.");
+            }
+            catch (IOException) { }
+        }
+        using (var writeDirectory = OpenDirectory(directory, write: true))
+        {
+            CheckPriorityChange(writeDirectory, "high", recursive: false);
+            CheckPriority(directory, "High");
+            CheckPriority(existing, "Medium");
+            CheckPriority(nested, "Medium");
+            File.WriteAllText(created, "new");
+            Directory.CreateDirectory(createdDirectory);
+            CheckPriority(created, "High");
+            CheckPriority(createdDirectory, "High");
+            File.Move(created, moved);
+            CheckPriority(moved, "High");
+            using (var writeFile = File.OpenHandle(moved, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                CheckPriorityChange(writeFile, "medium", recursive: false);
+            CheckPriority(moved, "Medium");
+
+            CheckPriorityChange(writeDirectory, "low", recursive: true);
+            foreach (var path in new[] { directory, existing, nested, moved, createdDirectory }) CheckPriority(path, "Low");
+        }
+        File.Delete(existing);
+        File.Delete(moved);
+        Directory.Delete(nested);
+        Directory.Delete(createdDirectory);
+        Directory.Delete(directory);
+        Console.WriteLine("PASS: WinFsp priority access, one-time inheritance, moves and recursive changes.");
+    }
+
+    static SafeFileHandle OpenDirectory(string path, bool write)
+    {
+        const uint genericRead = 0x80000000, genericWrite = 0x40000000, backupSemantics = 0x02000000;
+        var handle = CreateFile(path, genericRead | (write ? genericWrite : 0), 7, IntPtr.Zero, 3, backupSemantics, IntPtr.Zero);
+        if (!handle.IsInvalid) return handle;
+        var error = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        throw new IOException($"Opening the WinFsp directory failed with {error}.");
+    }
+
+    static void CheckPriority(string path, string expected)
+    {
+        using var file = Directory.Exists(path) ? OpenDirectory(path, write: false) :
+            File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var actual = Control(file, WindowsStorageProperties.QueryCode, "priority");
+        if (!actual.StartsWith($"PNT1\t-1\n{expected}\t1\n", StringComparison.Ordinal))
+            throw new Exception($"PNT properties did not report priority {expected} for {path}: {actual}");
+    }
+
+    static void CheckPriorityChange(SafeFileHandle file, string priority, bool recursive)
+    {
+        var actual = Control(file, WindowsStorageProperties.PriorityCode, $"priority\t{priority}\t{(recursive ? 1 : 0)}");
+        if (!actual.StartsWith("PNT1\t", StringComparison.Ordinal))
+            throw new Exception($"PNT properties did not save priority {priority}: {actual}");
     }
 
     static string Control(SafeFileHandle file, uint code, string command)

@@ -54,6 +54,8 @@ internal static class WindowsStorageShell
         approved.SetValue(ClassId, Title);
         using var handler = machine.CreateSubKey(@"SOFTWARE\Classes\*\shellex\PropertySheetHandlers\PNTStorage");
         handler.SetValue(null, ClassId);
+        using var folders = machine.CreateSubKey(@"SOFTWARE\Classes\Directory\shellex\PropertySheetHandlers\PNTStorage");
+        folders.SetValue(null, ClassId);
         SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero); // SHCNE_ASSOCCHANGED
     }
 
