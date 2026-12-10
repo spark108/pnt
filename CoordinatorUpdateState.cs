@@ -9,7 +9,12 @@ internal static class CoordinatorUpdateState
     internal const string Requested = "requested";
     internal const string Key = "coordinator:update";
 
-    internal static CoordinatorUpdateOperation? Load(Store db) => Read(db.Get(Key));
+    internal static CoordinatorUpdateOperation? Load(Store db)
+    {
+        if (Read(db.Get(Key)) is not { } request) return null;
+        return CoordinatorRolloutState.Load(db) is { } plan && plan.Id == request.Id
+            ? request with { Phase = plan.Phase } : request;
+    }
 
     internal static CoordinatorUpdateOperation Accept(Store db, string local, Guid revision, Guid request, string requester)
     {
@@ -28,14 +33,26 @@ internal static class CoordinatorUpdateState
             if (member is not { Removed: false } || !Authorized(member, configuration))
                 throw new UnauthorizedAccessException("Источник заявки отсутствует в подтверждённом составе PNT.");
 
-            if (Read(old) is { } pending)
+            var previous = Read(old);
+            if (previous is not null)
             {
-                if (pending.Id == request && pending.RequestedBy != requester)
-                    throw new UnauthorizedAccessException("Идентификатор заявки на обновление закреплён за другим узлом.");
-                result = pending;
-                return null;
+                var rollout = CoordinatorRolloutState.Load(db);
+                var current = rollout?.Id == previous.Id ? previous with { Phase = rollout.Phase } : previous;
+                if (previous.Id == request)
+                {
+                    if (previous.RequestedBy != requester)
+                        throw new UnauthorizedAccessException("Идентификатор заявки на обновление закреплён за другим узлом.");
+                    result = current;
+                    return null;
+                }
+                if (current.Phase != CoordinatorRolloutState.Ready)
+                {
+                    result = current;
+                    return null;
+                }
             }
-            result = new CoordinatorUpdateOperation(request, requester, revision, App.Now, Requested);
+            var created = Math.Max(App.Now, previous?.Created + 1 ?? 0);
+            result = new CoordinatorUpdateOperation(request, requester, revision, created, Requested);
             return JsonSerializer.Serialize(result, App.Json);
         });
         return result!;

@@ -1,0 +1,272 @@
+using System.Text.Json;
+
+namespace Pnt;
+
+internal sealed record CoordinatorRolloutMember(string Node, string Target, string Sha256, bool AuditReady = false,
+    bool Staged = false, int FailedAttempts = 0, Guid? Grant = null, string Status = CoordinatorRolloutState.Pending,
+    string? Error = null);
+
+internal sealed record CoordinatorRolloutPlan(Guid Id, Guid Revision, string Release, long Version, string Phase,
+    CoordinatorRolloutMember[] Members);
+
+internal static class CoordinatorRolloutState
+{
+    internal const string Key = "coordinator:rollout";
+    internal const string ReleaseKey = "coordinator:rollout-release";
+    internal const string Preparing = "preparing";
+    internal const string Installing = "installing";
+    internal const string Completing = "completing";
+    internal const string Ready = "ready";
+    internal const string AuditAdministrator = "audit-administrator";
+    internal const string Pending = "pending";
+    internal const string Running = "running";
+    internal const string Updated = "updated";
+    internal const string Skipped = "skipped";
+    internal const int MaxAttempts = 3;
+    const int ErrorLimit = 1024;
+    sealed record PinnedTarget(Guid Operation, Guid Revision, string Release);
+
+    internal static CoordinatorRolloutPlan? Load(Store db) => Read(db.Get(Key));
+
+    internal static string? PinnedRelease(Store db, Guid operation) =>
+        ReadTarget(db.Get(ReleaseKey)) is { } target && target.Operation == operation ? target.Release : null;
+
+    internal static string PinRelease(Store db, string local, Guid revision, Guid operation, string? candidate)
+    {
+        string? release = null;
+        db.ChangeCoordinatorRolloutRelease(old =>
+        {
+            Authority(db, local, revision);
+            RequireRequest(db, operation, revision);
+            if (ReadTarget(old) is { } pinned && pinned.Operation == operation)
+            {
+                if (pinned.Revision != revision) throw new InvalidOperationException("Ревизия заявки на обновление PNT изменилась.");
+                release = pinned.Release;
+                return null;
+            }
+            RequireAvailable(Load(db), operation);
+            if (!UpdateRollout.Revision(candidate)) throw new ArgumentException("Укажите полный SHA выпуска PNT.");
+            release = candidate!.ToLowerInvariant();
+            return JsonSerializer.Serialize(new PinnedTarget(operation, revision, release), App.Json);
+        });
+        return release!;
+    }
+
+    internal static CoordinatorRolloutPlan Begin(Store db, string local, Guid revision, Guid id, string release,
+        CoordinatorRolloutMember[] members)
+    {
+        CoordinatorRolloutPlan? result = null;
+        db.ChangeCoordinatorRollout(old =>
+        {
+            var configuration = Authority(db, local, revision);
+            RequireRequest(db, id, revision);
+            RequireRelease(db, id, revision, release);
+            var current = Read(old);
+            RequireAvailable(current, id);
+            var ordered = FreezeRoster(configuration, db.Nodes(), members);
+            if (current?.Id == id)
+            {
+                if (current.Revision != revision || current.Release != release || !SameRoster(current.Members, ordered))
+                    throw new InvalidOperationException("Для этой заявки PNT уже сохранён другой план обновления.");
+                result = current;
+                return null;
+            }
+            result = new(id, revision, release, 1, Preparing, ordered);
+            return JsonSerializer.Serialize(result, App.Json);
+        });
+        return result!;
+    }
+
+    internal static bool Save(Store db, string local, CoordinatorRolloutPlan expected, CoordinatorRolloutPlan next)
+    {
+        if (Same(expected, next)) return false;
+        if (!ValidTransition(expected, next)) throw new InvalidOperationException("Некорректное изменение плана обновления PNT.");
+        return db.ChangeCoordinatorRollout(old =>
+        {
+            Authority(db, local, expected.Revision);
+            RequireRequest(db, expected.Id, expected.Revision);
+            return Read(old) is { } current && Same(current, expected) ? JsonSerializer.Serialize(next, App.Json) : null;
+        });
+    }
+
+    internal static CoordinatorRolloutPlan MarkPrepared(CoordinatorRolloutPlan plan, string node, bool auditReady, bool staged)
+    {
+        if (plan.Phase != Preparing) return plan;
+        var index = Array.FindIndex(plan.Members, member => member.Node == node);
+        if (index < 0) return plan;
+        var before = plan.Members[index];
+        var audited = before.AuditReady || auditReady;
+        var prepared = before.Staged || staged && audited;
+        var after = before with { AuditReady = audited, Staged = prepared };
+        if (before == after) return plan;
+        return ChangeMember(plan, index, after, members => members.All(member => member.AuditReady && member.Staged)
+            ? Installing : Preparing);
+    }
+
+    internal static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan) => GrantNext(plan, Guid.NewGuid());
+
+    internal static CoordinatorRolloutPlan RecordSuccess(CoordinatorRolloutPlan plan, string node, Guid grant)
+    {
+        var index = ActiveGrant(plan, node, grant);
+        return index < 0 ? plan : StoreTerminal(plan, index, plan.Members[index] with { Status = Updated, Error = null });
+    }
+
+    internal static CoordinatorRolloutPlan RecordFailure(CoordinatorRolloutPlan plan, string node, Guid grant, string reason)
+    {
+        var index = ActiveGrant(plan, node, grant);
+        if (index < 0) return plan;
+        var previous = plan.Members[index];
+        var attempts = previous.FailedAttempts + 1;
+        var message = string.IsNullOrWhiteSpace(reason) ? "Узел подтвердил отказ установки." : reason.Trim();
+        if (message.Length > ErrorLimit) message = message[..ErrorLimit].TrimEnd();
+        var failed = previous with { FailedAttempts = attempts, Error = message };
+        return attempts >= MaxAttempts
+            ? StoreTerminal(plan, index, failed with { Status = Skipped })
+            : ChangeMember(plan, index, failed with { Status = Pending, Grant = null }, _ => Installing);
+    }
+
+    internal static CoordinatorRolloutPlan Complete(CoordinatorRolloutPlan plan) =>
+        plan.Phase == Completing && plan.Members.All(Terminal)
+            ? plan with { Version = plan.Version + 1, Phase = plan.Members.Any(member => member.Status == Skipped) ? AuditAdministrator : Ready }
+            : plan;
+
+    internal static CoordinatorRolloutPlan ResolveSkip(CoordinatorRolloutPlan plan, string node)
+    {
+        if (plan.Phase != AuditAdministrator) return plan;
+        var index = Array.FindIndex(plan.Members, member => member.Node == node && member.Status == Skipped);
+        return index < 0 ? plan : ChangeMember(plan, index, plan.Members[index] with { Status = Updated, Error = null },
+            members => members.Any(member => member.Status == Skipped) ? AuditAdministrator : Completing);
+    }
+
+    static CoordinatorRolloutPlan GrantNext(CoordinatorRolloutPlan plan, Guid grant)
+    {
+        if (plan.Phase != Installing || plan.Members.Any(member => member.Status == Running) ||
+            grant == Guid.Empty || plan.Members.Any(member => member.Grant == grant)) return plan;
+        var index = Array.FindIndex(plan.Members, member => member.Status == Pending);
+        return index < 0 ? plan : ChangeMember(plan, index, plan.Members[index] with { Status = Running, Grant = grant }, _ => Installing);
+    }
+
+    static int ActiveGrant(CoordinatorRolloutPlan plan, string node, Guid grant) => plan.Phase == Installing
+        ? Array.FindIndex(plan.Members, member => member.Node == node && member.Status == Running && member.Grant == grant)
+        : -1;
+
+    static bool Terminal(CoordinatorRolloutMember member) => member.Status is Updated or Skipped;
+
+    static CoordinatorRolloutPlan StoreTerminal(CoordinatorRolloutPlan plan, int index, CoordinatorRolloutMember member) =>
+        ChangeMember(plan, index, member, members => members.All(Terminal) ? Completing : Installing);
+
+    static CoordinatorRolloutPlan ChangeMember(CoordinatorRolloutPlan plan, int index, CoordinatorRolloutMember after,
+        Func<CoordinatorRolloutMember[], string> phase)
+    {
+        var members = plan.Members.ToArray();
+        members[index] = after;
+        return plan with { Members = members, Phase = phase(members), Version = plan.Version + 1 };
+    }
+
+    static bool ValidTransition(CoordinatorRolloutPlan before, CoordinatorRolloutPlan after)
+    {
+        if (before.Id != after.Id || before.Revision != after.Revision || before.Release != after.Release ||
+            before.Version + 1 != after.Version || !SameRoster(before.Members, after.Members)) return false;
+        var changes = after.Members.Where((member, index) => member != before.Members[index]).Take(2).ToArray();
+        if (changes.Length == 0) return Same(Complete(before), after);
+        if (changes.Length != 1) return false;
+        var changed = changes[0];
+        if (before.Phase == Preparing)
+            return Same(MarkPrepared(before, changed.Node, changed.AuditReady, changed.Staged), after);
+        if (before.Phase == AuditAdministrator)
+            return Same(ResolveSkip(before, changed.Node), after);
+        var prior = before.Members.First(member => member.Node == changed.Node);
+        if (prior.Status == Pending && changed.Status == Running && changed.Grant is { } grant)
+            return Same(GrantNext(before, grant), after);
+        if (prior.Status != Running || prior.Grant is not { } active) return false;
+        return changed.Status == Updated
+            ? Same(RecordSuccess(before, changed.Node, active), after)
+            : Same(RecordFailure(before, changed.Node, active, changed.Error ?? ""), after);
+    }
+
+    static bool Same(CoordinatorRolloutPlan left, CoordinatorRolloutPlan right) =>
+        left with { Members = right.Members } == right && left.Members.SequenceEqual(right.Members);
+
+    static bool SameRoster(CoordinatorRolloutMember[] left, CoordinatorRolloutMember[] right) =>
+        left.Length == right.Length && left.Zip(right).All(pair => pair.First.Node == pair.Second.Node &&
+            pair.First.Target == pair.Second.Target && pair.First.Sha256 == pair.Second.Sha256);
+
+    static CoordinatorConfiguration Authority(Store db, string local, Guid revision)
+    {
+        if (CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready } state ||
+            state.Revision != revision || state.Cluster != db.Get("cluster") || !CoordinatorState.WasActivated(db))
+            throw new InvalidOperationException("Координатор PNT ещё не готов или ревизия его конфигурации изменилась.");
+        if (state.Coordinator != local || db.Get("left") == "1" || db.Self() is not { Removed: false } self ||
+            self.Id != local || !state.Members.Any(member => member.Node == local && member.Fingerprint == self.Cert))
+            throw new UnauthorizedAccessException("План обновления изменяет только действующий координатор PNT.");
+        return state;
+    }
+
+    static void RequireRequest(Store db, Guid id, Guid revision)
+    {
+        if (id == Guid.Empty || CoordinatorUpdateState.Load(db) is not { } request || request.Id != id || request.Revision != revision)
+            throw new InvalidOperationException("Заявка на обновление PNT не найдена или устарела.");
+    }
+
+    static void RequireRelease(Store db, Guid operation, Guid revision, string release)
+    {
+        if (ReadTarget(db.Get(ReleaseKey)) is not { } target || target.Operation != operation ||
+            target.Revision != revision || target.Release != release)
+            throw new InvalidOperationException("Ревизия выпуска не закреплена за этой заявкой PNT.");
+    }
+
+    static void RequireAvailable(CoordinatorRolloutPlan? current, Guid operation)
+    {
+        if (current is not null && current.Id != operation && current.Phase != Ready)
+            throw new InvalidOperationException("Предыдущее обновление PNT ещё не завершено.");
+    }
+
+    static CoordinatorRolloutMember[] FreezeRoster(CoordinatorConfiguration configuration, List<Node> nodes,
+        CoordinatorRolloutMember[] members)
+    {
+        if (members.Length != configuration.Members.Length)
+            throw new ArgumentException("План обновления должен включать всех участников PNT.");
+        var targets = new Dictionary<string, CoordinatorRolloutMember>(StringComparer.Ordinal);
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var member in members)
+        {
+            if (member is null || member.Node is not { Length: 16 } || !member.Node.All(char.IsAsciiHexDigitLower) ||
+                member.Target is null || member.Sha256 is not { Length: 64 } || !member.Sha256.All(char.IsAsciiHexDigit))
+                throw new ArgumentException("Некорректные сведения о комплекте обновления PNT.");
+            var sha256 = member.Sha256.ToLowerInvariant();
+            if (!targets.TryAdd(member.Node, new(member.Node, member.Target, sha256)) ||
+                !hashes.TryAdd(member.Target, sha256) && hashes[member.Target] != sha256)
+                throw new ArgumentException("В плане PNT повторяется узел или не совпадают контрольные суммы одной платформы.");
+        }
+        var active = nodes.Where(node => !node.Removed).ToDictionary(node => node.Id, StringComparer.Ordinal);
+        if (active.Count != configuration.Members.Length || configuration.Members.Any(member =>
+            !active.TryGetValue(member.Node, out var node) || node.Cert != member.Fingerprint ||
+            !targets.TryGetValue(member.Node, out var target) || !MatchesPlatform(node.Platform, target.Target)))
+            throw new InvalidOperationException("Участники или платформы не совпадают с подтверждённой конфигурацией PNT.");
+
+        // The coordinator stays available until the other hosts have finished, even if it is their parent.
+        return configuration.Members.OrderBy(member => member.Node == configuration.Coordinator)
+            .ThenByDescending(member => member.Priority).Select(member => targets[member.Node]).ToArray();
+    }
+
+    static bool MatchesPlatform(string platform, string target) => platform switch
+    {
+        "linux" => ReleaseKit.LinuxTargets.Contains(target),
+        "windows" => target is "win-x64" or "win-arm64",
+        _ => false
+    };
+
+    static CoordinatorRolloutPlan? Read(string? value) =>
+        value is null ? null : JsonSerializer.Deserialize<CoordinatorRolloutPlan>(value, App.Json) ??
+            throw new InvalidDataException("Сохранённый план обновления PNT повреждён.");
+
+    static PinnedTarget? ReadTarget(string? value) =>
+        value is null ? null : JsonSerializer.Deserialize<PinnedTarget>(value, App.Json) ??
+            throw new InvalidDataException("Сохранённая ревизия выпуска PNT повреждена.");
+}
+
+sealed partial class Store
+{
+    internal bool ChangeCoordinatorRollout(Func<string?, string?> change) => ChangeMeta(CoordinatorRolloutState.Key, change);
+    internal bool ChangeCoordinatorRolloutRelease(Func<string?, string?> change) => ChangeMeta(CoordinatorRolloutState.ReleaseKey, change);
+}
