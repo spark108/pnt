@@ -1,0 +1,225 @@
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+from worker_checks import SOURCE, function
+
+
+REVISION = "b" * 40
+SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
+
+
+def shell_path(path):
+    if os.name != "nt":
+        return str(path)
+    return subprocess.check_output(
+        [SHELL, "-c", 'PATH=/usr/bin:$PATH; cygpath -u "$1"', "sh", str(path)], text=True
+    ).strip()
+
+
+class ColdWorkerChecks(unittest.TestCase):
+    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure=""):
+        with tempfile.TemporaryDirectory(prefix="pnt-cold-worker-") as directory:
+            root = Path(directory)
+            fixture = shell_path(root)
+            for relative in ("commands", "source", "source-tree/deploy", "app"):
+                (root / relative).mkdir(parents=True)
+            script = SOURCE.read_text(encoding="utf-8")
+            for old, new in {
+                "/opt/pnt": f"{fixture}/app",
+                "/etc/systemd/system/pnt.service": f"{fixture}/unit",
+                "/var/lib/pnt/operations": f"{fixture}/operations",
+                "/run/pnt-maintenance.lock": f"{fixture}/maintenance.lock",
+            }.items():
+                script = script.replace(old, new)
+            for name in ("require_access", "require_root"):
+                script, count = re.subn(rf"(?m)^{name}\(\) \{{[^\n]*\}}$", f"{name}() {{ :; }}", script)
+                self.assertEqual(count, 1)
+            for name in ("install_dependencies", "prepare_kernel_devices", "configure_access", "save_source_dir"):
+                script = function(script, name, "    :")
+            for name in ("runtime_packages", "runtime_installed"):
+                script = function(script, name, "    :")
+            script = function(script, "debian_target", "    echo linux-x64-debian13")
+            script = function(script, "publish_source", """
+    [ "$1" = "$REVISION" ] && [ -f "$SCRIPT_DIR/deploy/pnt.service" ] || return 1
+    mkdir -p "$TEMP_DIR/build"
+    cp -p "$FIXTURE/candidate" "$TEMP_DIR/build/pnt"
+    echo publish >> "$TRACE" """)
+            (root / "source/pnt.sh").write_text(script, encoding="utf-8", newline="\n")
+            (root / "source-tree/deploy/pnt.service").write_text("new unit")
+            (root / "unit").write_text("old unit")
+            (root / "configuration").write_text("signed configuration")
+            (root / "active").write_text("active" if active else "inactive")
+
+            def executable(relative, body):
+                path = root / relative
+                path.write_text("#!/bin/sh\nset -e\n" + body, encoding="utf-8", newline="\n")
+                path.chmod(0o755)
+
+            executable("commands/git", r"""
+case "$3" in
+    status) ;;
+    rev-parse)
+        if [ "$4" = --show-toplevel ]; then printf '%s\n' "$2"; else echo "$REVISION"; fi ;;
+    archive)
+        [ "${5#--output=}" != "$5" ] && [ "$6" = "$REVISION" ]
+        tar -cf "${5#--output=}" -C "$FIXTURE/source-tree" . ;;
+    *) echo "unexpected git $*" >> "$TRACE"; exit 45 ;;
+esac
+""")
+            executable("commands/systemctl", """
+echo "systemctl $*" >> "$TRACE"
+case "$1:$3" in
+    show:LoadState) echo loaded ;;
+    show:ActiveState) cat "$FIXTURE/active" ;;
+    show:MainPID) echo 0 ;;
+    is-active:*) [ "$(cat "$FIXTURE/active")" = active ] ;;
+    start:*) echo active > "$FIXTURE/active"; [ "$FAILURE" != start ] ;;
+    stop:*) echo inactive > "$FIXTURE/active" ;;
+    daemon-reload:*)
+        if [ "$FAILURE" = reload ] && [ ! -e "$FIXTURE/failed" ]; then
+            touch "$FIXTURE/failed"; exit 46
+        fi ;;
+    *) exit 47 ;;
+esac
+""")
+            executable("commands/sleep", "exit 0\n")
+            executable("commands/flock", "exit 0\n")
+            if os.name == "nt":
+                executable("commands/install", """
+if [ "$1" = -d ]; then shift 3; mkdir -p "$@"; else shift 2; cp "$1" "$2"; fi
+""")
+                executable("commands/mkdir", """
+if [ "$1" = -m ]; then shift 2; fi
+exec /usr/bin/mkdir "$@"
+""")
+            executable("app/pnt", """
+if [ "$1:$2" = _release-kit:verify-complete ]; then
+    [ -f "$3" ] && [ "$4" = linux-x64-debian13 ] && [ "$5" = "$REVISION" ]
+    echo verify-complete >> "$TRACE"
+    exit 0
+fi
+echo "unexpected old $*" >> "$TRACE"; exit 48
+""")
+            executable("candidate", """
+if [ "$1" = --version ]; then echo "1.1.0+$REVISION"; exit 0; fi
+echo "candidate $*" >> "$TRACE"
+[ "$1" = _coordinator-bootstrap ] || exit 49
+case "$2" in
+    verify) [ "$3" = "$REVISION" ] && [ "$FAILURE" != verify ] ;;
+    rollback) [ "$3" = "$REVISION" ] ;;
+    import)
+        [ "$3" = "$REVISION" ] && [ "$4" = "$FIXTURE/configuration" ] && [ -f "$4" ]
+        [ "$FAILURE" != bootstrap ]
+        echo "$BOOTSTRAP" ;;
+    *)
+        [ "$2" = "$REVISION" ]
+        [ "$FAILURE" != bootstrap ]
+        echo "$BOOTSTRAP" ;;
+esac
+""")
+
+            original = (root / "app/pnt").read_bytes()
+            staged = (root / "candidate").read_bytes()
+            arguments = ["--cold", REVISION]
+            if follower:
+                arguments.append(f"{fixture}/configuration")
+            if package:
+                (root / "revision").write_text(REVISION)
+                (root / "operation-ui.sh").write_text("operation ui")
+                kit = root / "package.tar.gz"
+                with tarfile.open(kit, "w:gz") as archive:
+                    for relative, member in (
+                        ("candidate", "pnt"), ("revision", "revision"), ("source/pnt.sh", "pnt.sh"),
+                        ("source-tree/deploy/pnt.service", "deploy/pnt.service"),
+                        ("operation-ui.sh", "deploy/operation-ui.sh"),
+                    ):
+                        archive.add(root / relative, arcname=member)
+                digest = "0" * 64 if failure == "digest" else hashlib.sha256(kit.read_bytes()).hexdigest()
+                arguments.extend((f"{fixture}/package.tar.gz", digest))
+            env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", PNT_INVOKER="root",
+                       REVISION=REVISION, BOOTSTRAP=bootstrap, FAILURE=failure)
+            result = subprocess.run(
+                [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
+                 "sh", f"{fixture}/source/pnt.sh", "_worker", "update", "cold-test", *arguments],
+                env=env, timeout=30, capture_output=True, text=True,
+            )
+            log_path = root / "operations/cold-test.log"
+            self.assertTrue(log_path.exists(), result.stdout + result.stderr)
+            log = log_path.read_text(encoding="utf-8")
+            self.assertEqual(result.returncode, int((root / "operations/cold-test.result").read_text()), log)
+            events = (root / "trace").read_text().splitlines()
+            self.assertFalse(any("unexpected" in event or "update announce" in event for event in events), events)
+            installed = (root / "app/pnt").read_bytes()
+            recovery = list((root / "app").glob(".cold-update.*"))
+            if active or failure == "digest":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("publish", events)
+                self.assertNotIn("verify-complete", events)
+                self.assertNotIn("systemctl start pnt.service", events)
+                self.assertEqual(installed, original)
+            elif failure == "reload":
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("systemctl start pnt.service", events)
+                self.assertEqual(installed, original)
+                self.assertEqual((root / "unit").read_text(), "old unit")
+                self.assertEqual(f"candidate _coordinator-bootstrap rollback {REVISION}" in events, bootstrap == "prepared")
+            elif failure:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(installed, staged)
+                self.assertEqual((root / "active").read_text().strip(), "inactive")
+                self.assertNotIn(f"candidate _coordinator-bootstrap rollback {REVISION}", events)
+                self.assertEqual(len(recovery), 1)
+                self.assertEqual((recovery[0] / "pnt").read_bytes(), original)
+                self.assertEqual((recovery[0] / "pnt.service").read_text(), "old unit")
+                if failure == "bootstrap":
+                    self.assertNotIn("systemctl start pnt.service", events)
+                else:
+                    self.assertIn("systemctl stop pnt.service", events)
+            else:
+                self.assertEqual(result.returncode, 0, log)
+                self.assertEqual(installed, staged)
+                self.assertEqual((root / "unit").read_text(), "new unit")
+                startup = events.index("systemctl start pnt.service")
+                prepare = f"import {REVISION} {fixture}/configuration" if follower else REVISION
+                if package:
+                    self.assertNotIn("publish", events)
+                    self.assertLess(events.index("verify-complete"), startup)
+                self.assertLess(events.index(f"candidate _coordinator-bootstrap {prepare}"), startup)
+                self.assertLess(startup, events.index(f"candidate _coordinator-bootstrap verify {REVISION}"))
+            if not failure or failure == "reload":
+                self.assertFalse(recovery)
+
+    def test_stopped_node_required(self):
+        self.run_worker(active=True)
+
+    def test_coordinator_prepared_before_start_and_verified_after(self):
+        self.run_worker()
+
+    def test_follower_imports_assignment_before_start(self):
+        self.run_worker(follower=True, bootstrap="existing")
+
+    def test_follower_uses_verified_package(self):
+        self.run_worker(follower=True, package=True)
+
+    def test_follower_rejects_package_with_wrong_digest(self):
+        self.run_worker(follower=True, package=True, failure="digest")
+
+    def test_prestart_error_rolls_back_new_assignment_and_preserves_existing_one(self):
+        for bootstrap in ("prepared", "existing"):
+            with self.subTest(bootstrap=bootstrap):
+                self.run_worker(bootstrap=bootstrap, failure="reload")
+
+    def test_uncertain_bootstrap_or_started_service_preserves_recovery(self):
+        for failure in ("bootstrap", "start", "verify"):
+            with self.subTest(failure=failure):
+                self.run_worker(failure=failure)
+
+
+if __name__ == "__main__":
+    unittest.main()

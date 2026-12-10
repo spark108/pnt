@@ -1,16 +1,12 @@
 @echo off
 chcp 65001 >nul
-if /I "%~1"=="update" if "%~2"=="--check" (
-  "%ProgramData%\PNT\app\pnt.exe" update --check
-  exit /b
-)
 if /I "%~1"=="install" if "%~2"=="-r" (
   "%ProgramData%\PNT\app\pnt.exe" %*
   exit /b
 )
 set "PNT_ACTION=%~1"
 if "%PNT_ACTION%"=="" set "PNT_ACTION=status"
-for %%A in (install update repair start stop restart status) do if /I "%PNT_ACTION%"=="%%A" goto management
+for %%A in (install repair start stop restart status) do if /I "%PNT_ACTION%"=="%%A" goto management
 if not exist "%ProgramData%\PNT\app\pnt.exe" (
   echo PNT is not installed. Run pnt.bat install from an Administrator terminal.
   exit /b 1

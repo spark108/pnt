@@ -20,9 +20,14 @@ Usage: sudo ./pnt.sh <command>
   install -r root@ip      Install on another server and join it to this cluster
   install -r root@ip --package FILE
                           Transfer a local release kit to the remote server
-  update                  Update this server and announce it to the cluster
+  update                  Request an update plan from the PNT coordinator
   update --local-only --package FILE
                           Update just this server from a verified local kit
+  update --cold [--coordinator-config FILE]
+                          Update an already stopped node from the local Git checkout
+                          and initialize or import its coordinator assignment
+  update --cold --coordinator-config FILE --package FILE --revision SHA --sha256 DIGEST
+                          Update an already stopped follower from a verified local kit
   update --check          Check GitHub without installing or stopping the service
   start                   Start pnt.service
   stop                    Stop pnt.service
@@ -157,6 +162,7 @@ prepare_cached_runtime() {
             --no-install-recommends --no-remove install -y "$@" &&
             runtime_installed; then return 0; fi
     fi
+    [ "$COLD" -eq 0 ] || die 'The cold update kit cannot install all runtime dependencies offline.'
     install_dependencies runtime
 }
 
@@ -228,8 +234,11 @@ publish_source() {
     as_invoker mkdir -p "$TEMP_DIR/build"
     fuse_bridge=$TEMP_DIR/build/pnt-storage-fuse.so
     as_invoker cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror "$SCRIPT_DIR/storage-native/fuse.c" -o "$fuse_bridge" -lfuse3
-    as_invoker dotnet publish "$SCRIPT_DIR/pnt.csproj" -c Release -r "$(runtime_id)" --self-contained true \
+    source_revision=${1:-}
+    set -- "$SCRIPT_DIR/pnt.csproj" -c Release -r "$(runtime_id)" --self-contained true \
         -p:PublishSingleFile=true -p:PntFuseBridge="$fuse_bridge" -o "$TEMP_DIR/build"
+    if [ -n "$source_revision" ]; then set -- "$@" "-p:SourceRevisionId=$source_revision"; fi
+    as_invoker dotnet publish "$@"
     [ -s "$TEMP_DIR/build/pnt" ] || die 'Build did not produce pnt.'
 }
 
@@ -322,17 +331,93 @@ refresh_update_sources() {
     fi
 }
 
+cold_checkout_revision() (
+    require_command git
+    checkout=$(as_invoker git -C "$SCRIPT_DIR" rev-parse --show-toplevel) || die 'Run the cold update from a Git checkout.'
+    [ "$checkout" = "$SCRIPT_DIR" ] || die 'Run pnt.sh from the checkout root.'
+    changes=$(as_invoker git -C "$SCRIPT_DIR" status --porcelain) || die 'Could not verify the Git checkout.'
+    [ -z "$changes" ] || die 'The cold update requires a clean Git checkout.'
+    revision=$(as_invoker git -C "$SCRIPT_DIR" rev-parse --verify HEAD) || die 'The checkout has no commit.'
+    printf '%s\n' "$revision" | grep -Eq '^[a-f0-9]{40}$' || die 'The cold update requires a full Git SHA.'
+    printf '%s\n' "$revision"
+)
+
+require_cold_stopped() {
+    [ "$(systemctl show -p LoadState --value pnt.service)" = loaded ] &&
+        [ "$(systemctl show -p ActiveState --value pnt.service)" = inactive ] ||
+        die 'Stop the installed pnt.service before the cold update.'
+}
+
+prepare_cold_source() {
+    require_cold_stopped
+    [ -x "$BIN" ] && [ -f "$UNIT" ] || die 'The existing PNT binary and unit are required for rollback.'
+    [ "$(cold_checkout_revision)" = "$RELEASE_COMMIT" ] || die 'The cold update checkout changed before preparation.'
+    step 'Зависимости Debian и QUIC установлены' install_dependencies
+    if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
+    snapshot=$TEMP_DIR/source.tar
+    as_invoker git -C "$SCRIPT_DIR" archive --format=tar --output="$snapshot" "$RELEASE_COMMIT"
+    SCRIPT_DIR=$TEMP_DIR/source
+    as_invoker mkdir -m 700 "$SCRIPT_DIR"
+    as_invoker tar --no-same-owner --no-same-permissions -xf "$snapshot" -C "$SCRIPT_DIR"
+    BUILD_UNIT=$SCRIPT_DIR/deploy/pnt.service
+    step 'Бинарник согласованной ревизии собран' publish_source "$RELEASE_COMMIT"
+}
+
+prepare_cold_package() {
+    require_cold_stopped
+    [ -x "$BIN" ] && [ -f "$UNIT" ] || die 'The existing PNT binary and unit are required for rollback.'
+    package_copy=$TEMP_DIR/release.tar.gz
+    cp -- "$PACKAGE_FILE" "$package_copy"
+    digest=$(sha256sum < "$package_copy" | cut -d ' ' -f1)
+    [ "$digest" = "$COLD_DIGEST" ] || die 'The cold update package SHA-256 does not match.'
+    step 'Проверен полный комплект холодного обновления' "$BIN" _release-kit verify-complete \
+        "$package_copy" "$(debian_target)" "$RELEASE_COMMIT"
+    step 'Комплект холодного обновления распакован' stage_kit "$package_copy"
+}
+
+prepare_cold_bootstrap() {
+    require_cold_stopped
+    begin_stage 'Подготовка полномочий координатора'
+    COLD_BOOTSTRAP=pending
+    if [ -n "$COLD_CONFIG" ]; then
+        bootstrap_result=$("$BIN" _coordinator-bootstrap import "$RELEASE_COMMIT" "$COLD_CONFIG")
+    else
+        bootstrap_result=$("$BIN" _coordinator-bootstrap "$RELEASE_COMMIT")
+    fi
+    case "$bootstrap_result" in
+        prepared|existing) COLD_BOOTSTRAP=$bootstrap_result ;;
+        *) die 'Unexpected result while preparing the coordinator assignment.' ;;
+    esac
+    printf '✓ Полномочия координатора подготовлены\n' >> "$PROGRESS"
+}
+
 update_local() {
     if [ -n "$KIT_DIR" ]; then
         step 'Зависимости Debian подготовлены' prepare_cached_runtime
+    elif [ "$COLD" -eq 1 ]; then
+        prepare_cold_source
     else
         "$BIN" cache release-get installed "$(debian_target)" "$TEMP_DIR/previous.tar.gz" >/dev/null 2>&1 || true
         step 'Зависимости Debian и QUIC установлены' install_dependencies
         if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
         step 'Бинарник собран' publish_source
     fi
+    if [ "$COLD" -eq 1 ]; then
+        version=$("$TEMP_DIR/build/pnt" --version)
+        case "$version" in
+            *+"$RELEASE_COMMIT") ;;
+            *) die 'The PNT executable does not match the cold update SHA.' ;;
+        esac
+    fi
     prepare_kernel_devices
-    BACKUP_BIN=$(mktemp "$INSTALL_DIR/.pnt-old.XXXXXX")
+    if [ "$COLD" -eq 1 ]; then
+        COLD_RECOVERY=$(mktemp -d "$INSTALL_DIR/.cold-update.XXXXXX")
+        BACKUP_BIN=$COLD_RECOVERY/pnt
+        BACKUP_UNIT=$COLD_RECOVERY/pnt.service
+    else
+        BACKUP_BIN=$(mktemp "$INSTALL_DIR/.pnt-old.XXXXXX")
+        BACKUP_UNIT=$TEMP_DIR/pnt.service.old
+    fi
     running=$(systemctl show -p MainPID --value pnt.service)
     case "$running" in ''|0|*[!0-9]*) running='' ;; esac
     if [ -f "$BIN" ]; then
@@ -342,22 +427,25 @@ update_local() {
     else
         die 'The previous PNT binary could not be backed up.'
     fi
-    cp -p "$UNIT" "$TEMP_DIR/pnt.service.old"
-    OLD_ACTIVE=0
-    if systemctl is-active --quiet pnt.service; then OLD_ACTIVE=1; fi
-    if "$BIN" node status --require-cluster >/dev/null 2>&1; then
-        if "$BIN" node maintenance start; then
-            MAINT_STARTED=1
-            printf '✓ Статус update разослан узлам кластера\n' >> "$PROGRESS"
-            sleep 8
-        else
-            printf '%s\n' 'Текущий бинарник ещё не поддерживает статус update; он появится после этого обновления.'
+    cp -p "$UNIT" "$BACKUP_UNIT"
+    if [ "$COLD" -eq 1 ]; then
+        require_cold_stopped
+    else
+        if systemctl is-active --quiet pnt.service; then OLD_ACTIVE=1; fi
+        if "$BIN" node status --require-cluster >/dev/null 2>&1; then
+            if "$BIN" node maintenance start; then
+                MAINT_STARTED=1
+                printf '✓ Статус update разослан узлам кластера\n' >> "$PROGRESS"
+                sleep 8
+            else
+                printf '%s\n' 'Текущий бинарник ещё не поддерживает статус update; он появится после этого обновления.'
+            fi
         fi
+        begin_stage 'Остановка службы'
+        systemctl stop pnt.service
+        STOPPED=1
+        printf '✓ Служба остановлена\n' >> "$PROGRESS"
     fi
-    begin_stage 'Остановка службы'
-    systemctl stop pnt.service
-    STOPPED=1
-    printf '✓ Служба остановлена\n' >> "$PROGRESS"
     [ -s "$TEMP_DIR/build/pnt" ] || die 'Build did not produce pnt.'
     STAGED_BIN=$(mktemp "$INSTALL_DIR/.pnt-new.XXXXXX")
     install -m 755 "$TEMP_DIR/build/pnt" "$STAGED_BIN"
@@ -365,8 +453,9 @@ update_local() {
     STAGED_BIN=''
     SWAPPED=1
     install -m 644 "$BUILD_UNIT" "$UNIT"
-    if [ -z "$KIT_DIR" ]; then save_source_dir; fi
+    if [ -z "$KIT_DIR" ] && [ "$COLD" -eq 0 ]; then save_source_dir; fi
     step 'Группа pnt и права доступа настроены' configure_access
+    if [ "$COLD" -eq 1 ]; then prepare_cold_bootstrap; fi
     if [ "$LOCAL_ONLY" -eq 1 ]; then
         override=$(mktemp /etc/pnt/.local-update.XXXXXX)
         printf '%s\n%s\n' "$RELEASE_COMMIT" "$(date +%s%3N)" > "$override"
@@ -374,9 +463,20 @@ update_local() {
     fi
     begin_stage 'Запуск обновлённой службы'
     systemctl daemon-reload
+    if [ "$COLD" -eq 1 ]; then
+        require_cold_stopped
+        COLD_START_ATTEMPTED=1
+    fi
     systemctl start pnt.service
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Updated service did not start.'
+    if [ "$COLD" -eq 1 ]; then
+        step 'Полномочия и ревизия службы подтверждены' "$BIN" _coordinator-bootstrap verify "$RELEASE_COMMIT"
+        if [ -z "$KIT_DIR" ]; then KIT_DIR=$SCRIPT_DIR; fi
+        save_source_dir
+        UPDATE_OK=1
+        return
+    fi
     if [ -n "$KIT_DIR" ]; then save_source_dir; fi
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
     publish_web_assets
@@ -513,6 +613,30 @@ install_remote() {
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
 }
 
+restore_cold_update() {
+    [ "$SWAPPED" -eq 1 ] || return 0
+    if [ "$COLD_START_ATTEMPTED" -eq 1 ] ||
+        [ "$(systemctl show -p ActiveState --value pnt.service)" != inactive ]; then
+        COLD_PRESERVE=1
+        systemctl stop pnt.service || printf '%s\n' 'PNT: не удалось подтвердить остановку службы после ошибки обновления.'
+    elif [ "$COLD_BOOTSTRAP" = pending ] ||
+        { [ "$COLD_BOOTSTRAP" = prepared ] && ! "$BIN" _coordinator-bootstrap rollback "$RELEASE_COMMIT"; }; then
+        COLD_PRESERVE=1
+    else
+        # Keep the original backup until both the binary and the unit have been restored.
+        STAGED_BIN=$(mktemp "$INSTALL_DIR/.pnt-restore.XXXXXX")
+        if [ -n "$STAGED_BIN" ] && cp -p "$BACKUP_BIN" "$STAGED_BIN" &&
+            mv -f "$STAGED_BIN" "$BIN" && install -m 644 "$BACKUP_UNIT" "$UNIT" && systemctl daemon-reload; then
+            STAGED_BIN=''
+        else
+            COLD_PRESERVE=1
+        fi
+    fi
+    if [ "$COLD_PRESERVE" -eq 1 ]; then
+        printf 'PNT: резервные бинарник и unit сохранены в %s. Проверьте состояние миграции перед запуском службы.\n' "$COLD_RECOVERY"
+    fi
+}
+
 finish_worker() {
     code=$?
     trap - EXIT HUP INT TERM
@@ -523,12 +647,14 @@ finish_worker() {
             rm -f "$LINK" "$BIN" "$UNIT"
             systemctl daemon-reload
         fi
-        if [ "$ACTION" = update ] && [ "$UPDATE_OK" -eq 0 ]; then
+        if [ "$COLD" -eq 1 ] && [ "$UPDATE_OK" -eq 0 ]; then
+            restore_cold_update
+        elif [ "$ACTION" = update ] && [ "$UPDATE_OK" -eq 0 ]; then
             if [ "$SWAPPED" -eq 1 ]; then
                 systemctl stop pnt.service
                 mv -f "$BACKUP_BIN" "$BIN"
                 BACKUP_BIN=''
-                install -m 644 "$TEMP_DIR/pnt.service.old" "$UNIT"
+                install -m 644 "$BACKUP_UNIT" "$UNIT"
                 systemctl daemon-reload
             fi
             if [ "$STOPPED" -eq 1 ] && [ "$OLD_ACTIVE" -eq 1 ]; then systemctl start pnt.service; fi
@@ -541,7 +667,13 @@ finish_worker() {
         ssh -S "$SSH_SOCKET" -O exit "$REMOTE_HOST" >/dev/null 2>&1
     fi
     [ -z "$STAGED_BIN" ] || rm -f "$STAGED_BIN"
-    [ -z "$BACKUP_BIN" ] || rm -f "$BACKUP_BIN"
+    if [ "$COLD_PRESERVE" -eq 0 ]; then
+        [ -z "$BACKUP_BIN" ] || rm -f "$BACKUP_BIN"
+        if [ -n "$COLD_RECOVERY" ]; then
+            rm -f "$COLD_RECOVERY/pnt.service"
+            rmdir "$COLD_RECOVERY"
+        fi
+    fi
     [ -z "$TEMP_DIR" ] || rm -rf "$TEMP_DIR"
     if [ "$code" -eq 0 ]; then printf '100\nГотово\n' > "$STATE.tmp";mv -f "$STATE.tmp" "$STATE";fi
     printf '%s\n' "$code" > "$RESULT"
@@ -554,12 +686,30 @@ worker() {
     OP_ID=$2
     EVENT_ID=${3:-}
     LOCAL_ONLY=0
+    COLD=0
+    COLD_REVISION=''
+    COLD_CONFIG=''
+    COLD_DIGEST=''
     PACKAGE_FILE=''
     if [ "$ACTION" = install ]; then PACKAGE_FILE=$EVENT_ID; EVENT_ID=''; fi
     CURRENT_WORKER=${4:-}
     if [ "$ACTION" = update ] && [ "$EVENT_ID" = --package ]; then
         PACKAGE_FILE=$4; EVENT_ID=''; CURRENT_WORKER=''
         if [ "${5:-}" = --local-only ]; then LOCAL_ONLY=1; fi
+    fi
+    if [ "$ACTION" = update ] && [ "$EVENT_ID" = --cold ]; then
+        COLD=1; COLD_REVISION=${4:-}; COLD_CONFIG=${5:-}
+        PACKAGE_FILE=${6:-}; COLD_DIGEST=${7:-}
+        printf '%s\n' "$COLD_REVISION" | grep -Eq '^[a-f0-9]{40}$' || die 'Invalid cold update SHA.'
+        if [ -n "$COLD_CONFIG" ]; then
+            case "$COLD_CONFIG" in /*) ;; *) die 'The coordinator configuration must use an absolute path.' ;; esac
+            [ -f "$COLD_CONFIG" ] || die 'The coordinator configuration file is unavailable.'
+        fi
+        if [ -n "$PACKAGE_FILE" ]; then
+            [ -n "$COLD_CONFIG" ] && [ -f "$PACKAGE_FILE" ] || die 'The cold follower update requires a package and configuration.'
+            printf '%s\n' "$COLD_DIGEST" | grep -Eq '^[a-f0-9]{64}$' || die 'Invalid cold update package SHA-256.'
+        fi
+        EVENT_ID=''; CURRENT_WORKER=''
     fi
     SSH_SOCKET=''
     REMOTE_HOST=''
@@ -582,6 +732,7 @@ worker() {
     TEMP_DIR=''
     STAGED_BIN=''
     BACKUP_BIN=''
+    BACKUP_UNIT=''
     SWAPPED=0
     STOPPED=0
     OLD_ACTIVE=0
@@ -589,7 +740,11 @@ worker() {
     MAINT_STARTED=0
     INSTALLED=0
     KIT_DIR=''
-    RELEASE_COMMIT=''
+    RELEASE_COMMIT=$COLD_REVISION
+    COLD_BOOTSTRAP=unprepared
+    COLD_START_ATTEMPTED=0
+    COLD_PRESERVE=0
+    COLD_RECOVERY=''
     BUILD_UNIT=$SCRIPT_DIR/deploy/pnt.service
     begin_stage 'Подготовка'
     trap finish_worker EXIT
@@ -603,6 +758,11 @@ worker() {
     fi
     flock -n 9 || die 'Another PNT installation or update is already running.'
     TEMP_DIR=$(mktemp -d)
+    if [ "$COLD" -eq 1 ]; then
+        if [ -n "$PACKAGE_FILE" ]; then prepare_cold_package; fi
+        update_local
+        return
+    fi
     if [ "$ACTION" = update ] && [ -n "$PACKAGE_FILE" ]; then
         if [ "$LOCAL_ONLY" -eq 1 ]; then
             verifier=$BIN
@@ -777,6 +937,28 @@ case "$command_name" in
         esac ;;
     update)
         if [ "$#" -eq 1 ] && [ "$1" = --check ]; then exec "$BIN" update --check; fi
+        if [ "${1:-}" = --cold ]; then
+            require_root
+            require_cold_stopped
+            if [ "$#" -eq 9 ] && [ "$2" = --coordinator-config ] && [ "$4" = --package ] &&
+                [ "$6" = --revision ] && [ "$8" = --sha256 ]; then
+                config=$(realpath -e -- "$3")
+                package=$(realpath -e -- "$5")
+                [ -f "$config" ] && [ -f "$package" ] || die 'Specify the coordinator configuration and release kit files.'
+                launch_operation update --cold "$7" "$config" "$package" "$9"
+                exit $?
+            fi
+            config=''
+            if [ "$#" -eq 3 ] && [ "$2" = --coordinator-config ]; then
+                config=$(realpath -e -- "$3")
+                [ -f "$config" ] || die 'Specify a coordinator configuration file.'
+            else
+                [ "$#" -eq 1 ] || die 'Use update --cold [--coordinator-config FILE].'
+            fi
+            revision=$(cold_checkout_revision)
+            launch_operation update --cold "$revision" "$config"
+            exit $?
+        fi
         if [ "$#" -eq 3 ] && [ "$1" = --local-only ] && [ "$2" = --package ]; then
             package=$(realpath -e -- "$3")
             [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
@@ -789,8 +971,8 @@ case "$command_name" in
             launch_operation update --package "$package"
             exit $?
         fi
-        [ "$#" -eq 0 ] || die 'Use update, update --check or update --local-only --package FILE.'
-        launch_operation update ;;
+        [ "$#" -eq 0 ] || die 'Use update, update --check, update --cold or update --local-only --package FILE.'
+        exec "$BIN" update ;;
     _worker) worker "$@" ;;
     _kit-dependencies) [ "$#" -eq 1 ] || die 'Specify a release build directory.'; download_kit_dependencies "$1" ;;
     _worker-current) worker update "$1" "${2:-}" current ;;

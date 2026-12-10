@@ -7,7 +7,8 @@
     [string]$ComponentSha256,
     [switch]$SourcesReady,
     [IO.FileStream]$UpdateLock,
-    [switch]$LocalOnly
+    [switch]$LocalOnly,
+    [ValidateNotNullOrEmpty()][string]$CoordinatorConfig
 )
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -32,6 +33,36 @@ function Cluster-Available {
     $previous=$ErrorActionPreference
     try{$ErrorActionPreference='Continue';& $exe node status --require-cluster *> $null;return ($LASTEXITCODE -eq 0)}
     finally{$ErrorActionPreference=$previous}
+}
+function Assert-PntColdServiceStopped {
+    $service=Get-Service -Name PNT -ErrorAction Stop
+    if($service.Status -ne 'Stopped'){
+        throw 'Stop the installed PNT service before the coordinator update.'
+    }
+    if($service.StartType -eq 'Disabled'){throw 'The PNT service must allow a manual start after the coordinator update.'}
+}
+function Assert-PntColdExecutable([string]$Path,[string]$Revision,[string]$Runtime){
+    $product=[Diagnostics.FileVersionInfo]::GetVersionInfo($Path).ProductVersion
+    if(!$product -or !$product.EndsWith("+$Revision",[StringComparison]::Ordinal)){
+        throw 'The PNT executable does not match the coordinator update SHA.'
+    }
+    $reader=[IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        $reader.BaseStream.Position=0x3c
+        $reader.BaseStream.Position=$reader.ReadUInt32()
+        $machine=if($Runtime -eq 'win-arm64'){0xaa64}else{0x8664}
+        if($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $machine){
+            throw 'The PNT executable does not match the Windows architecture.'
+        }
+    }finally{$reader.Dispose()}
+}
+function Save-PntDeployment([string]$Kit){
+    $deployment=Join-Path $root 'deployment'
+    New-Item -ItemType Directory -Force $deployment,(Join-Path $deployment 'deploy') | Out-Null
+    foreach($relative in @('pnt.bat','deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1')){
+        Copy-Item -LiteralPath (Join-Path $Kit $relative) -Destination (Join-Path $deployment $relative) -Force
+    }
+    return $deployment
 }
 function Begin-Stage([string]$Message,[int]$Percent){
     [IO.File]::WriteAllText($state,"$Percent`n$Message`n",[Text.UTF8Encoding]::new($false))
@@ -97,6 +128,10 @@ try {
         if($recent){Get-Content -LiteralPath $recent.FullName -Encoding UTF8};exit 0
     }
     if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run from an Administrator terminal.'}
+    $cold=[bool]$CoordinatorConfig
+    if($cold -and ($Action -ne 'update' -or !$LocalOnly -or !$ComponentPackage -or $EventId -or $SourcesReady)){
+        throw 'CoordinatorConfig requires a local-only update with a release package and its SHA-256.'
+    }
     . (Join-Path $PSScriptRoot 'access.ps1')
     if($Action -eq 'repair'){
         Repair-PntAccess -DataPath (Join-Path $root 'data')
@@ -110,6 +145,11 @@ try {
     if($LocalOnly -and $ComponentPackage -and $ComponentSha256 -notmatch '^[0-9a-fA-F]{64}$'){
         throw 'A local update package requires its SHA-256 digest.'
     }
+    if($cold){
+        Assert-PntColdServiceStopped
+        $CoordinatorConfig=(Resolve-Path -LiteralPath $CoordinatorConfig).Path
+        if(!(Test-Path -LiteralPath $CoordinatorConfig -PathType Leaf)){throw 'Specify a coordinator configuration file.'}
+    }
     $operations=Join-Path $root 'operations';New-Item -ItemType Directory -Force $operations | Out-Null
     if(-not $Worker){
         $Operation=[guid]::NewGuid().ToString('N')
@@ -122,6 +162,7 @@ try {
             $arguments+=" -ComponentPackage `"$packagePath`""
             if($LocalOnly){$arguments+=" -ComponentSha256 $ComponentSha256"}
         }
+        if($cold){$arguments+=" -CoordinatorConfig `"$CoordinatorConfig`""}
         $child=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $operations "$Operation.log") -RedirectStandardError (Join-Path $operations "$Operation.err")
         Write-Output "Background operation: $Action"
         . (Join-Path $PSScriptRoot 'operation-ui.ps1')
@@ -133,6 +174,7 @@ try {
     $progress=Join-Path $operations "$Operation.progress";$result=Join-Path $operations "$Operation.result"
     $state=Join-Path $operations "$Operation.stage"
     $lock=$null;$temp=$null;$backup=$null;$failed=$null;$stopped=$false;$maintenance=$false;$success=$false;$createdService=$false;$installedApp=$false
+    $bootstrapState='unprepared';$coldStartAttempted=$false;$keepBackup=$false
     try{
         if($SourcesReady){
             if($Action -ne 'update' -or -not $UpdateLock -or $UpdateLock.Name -ne (Join-Path $root 'maintenance.lock')){throw 'Invalid update handoff.'}
@@ -144,11 +186,20 @@ try {
         $tools=Join-Path $root 'tools';New-Item -ItemType Directory -Force $tools | Out-Null
         $env:PATH=(Join-Path $tools 'git\cmd')+';'+(Join-Path $tools 'dotnet')+';'+$env:PATH
         $temp=Join-Path $root ('build-'+[guid]::NewGuid().ToString('N'));New-Item -ItemType Directory $temp | Out-Null
-        $rid=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'win-arm64'}else{'win-x64'}
+        $architecture=if($env:PROCESSOR_ARCHITEW6432){$env:PROCESSOR_ARCHITEW6432}else{$env:PROCESSOR_ARCHITECTURE}
+        $rid=if($architecture -eq 'ARM64'){'win-arm64'}else{'win-x64'}
         $build=Join-Path $temp 'publish'
         $kit=$null;$releaseRevision=$null;$cachedArchive=$null
         if($ComponentPackage -and ($Action -eq 'install' -or $LocalOnly)){
             $cachedArchive=(Resolve-Path -LiteralPath $ComponentPackage).Path
+            if($cold){
+                $transfer=Join-Path $temp 'transfer'
+                Set-PntDirectoryAcl -DataPath $transfer -GroupSid 'S-1-5-32-544'
+                Copy-Item -LiteralPath $cachedArchive -Destination (Join-Path $transfer 'release.zip')
+                Copy-Item -LiteralPath $CoordinatorConfig -Destination (Join-Path $transfer 'coordinator.json')
+                $cachedArchive=Join-Path $transfer 'release.zip'
+                $CoordinatorConfig=Join-Path $transfer 'coordinator.json'
+            }
             if($LocalOnly -and (Get-FileHash -LiteralPath $cachedArchive -Algorithm SHA256).Hash -ne $ComponentSha256){
                 throw 'The local update package SHA-256 does not match.'
             }
@@ -174,6 +225,12 @@ try {
             if($EventId){
                 $expected=& $exe cache release-version $EventId
                 if($LASTEXITCODE -ne 0 -or $releaseRevision -ne $expected){throw 'Kit revision differs from the update announcement.'}
+            }
+            if($cold){
+                foreach($relative in @('pnt.bat','deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1')){
+                    if(!(Test-Path -LiteralPath (Join-Path $kit $relative) -PathType Leaf)){throw 'Incomplete Windows PNT release kit.'}
+                }
+                Assert-PntColdExecutable (Join-Path $kit 'pnt.exe') $releaseRevision $rid
             }
             New-Item -ItemType Directory $build | Out-Null
             Copy-Item -LiteralPath (Join-Path $kit 'pnt.exe') -Destination $build
@@ -210,7 +267,7 @@ try {
         if($Action -eq 'update'){
             Begin-Stage 'Repairing data permissions' 15
             Repair-PntAccess -DataPath (Join-Path $root 'data');Stage 'Data permissions repaired'
-            if(Cluster-Available){
+            if(!$cold -and (Cluster-Available)){
                 Begin-Stage 'Announcing maintenance' 20
                 try{Native $exe -Arguments @('node','maintenance','start');$maintenance=$true;Stage 'Update status announced';Start-Sleep 8}
                 catch{Write-Output ('Update announcement unavailable: '+$_.Exception.Message)}
@@ -246,7 +303,8 @@ try {
             Native (Join-Path $build 'pnt.exe') -Arguments @('_prepare-windows-runtime',$temp)
             Stage 'Windows drivers ready'
         }
-        if($Action -eq 'update'){
+        if($cold){Assert-PntColdServiceStopped}
+        elseif($Action -eq 'update'){
             Begin-Stage 'Stopping Windows service' 70
             $service=Get-Service PNT -ErrorAction SilentlyContinue
             if($service -and $service.Status -ne 'Stopped'){Stop-Service PNT -ErrorAction Stop;$stopped=$true}
@@ -258,34 +316,53 @@ try {
         if(Test-Path $app){$backup=Join-Path $root ('app-backup-'+$Operation);Move-Managed $app $backup}
         Move-Managed $build $app;$installedApp=$true
         Native $exe -Arguments @('_prepare-access')
-        if($kit -and ($Action -eq 'install' -or !(Test-Path -LiteralPath (Join-Path $source '.git')))){
-            $source=Join-Path $root 'deployment'
-            New-Item -ItemType Directory -Force $source,(Join-Path $source 'deploy') | Out-Null
-            foreach($relative in @('pnt.bat','deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1')){
-                Copy-Item -LiteralPath (Join-Path $kit $relative) -Destination (Join-Path $source $relative) -Force
+        if(!$cold){
+            if($kit -and ($Action -eq 'install' -or !(Test-Path -LiteralPath (Join-Path $source '.git')))){
+                $source=Save-PntDeployment $kit
             }
+            [IO.File]::WriteAllText($sourceFile,$source)
+            [IO.File]::WriteAllText((Join-Path $root 'bin\pnt.cmd'),"@echo off`r`n`"$exe`" %*`r`n",[Text.Encoding]::ASCII)
+            $bin=Join-Path $root 'bin';$machinePath=[Environment]::GetEnvironmentVariable('PATH','Machine')
+            if(($machinePath -split ';') -notcontains $bin){[Environment]::SetEnvironmentVariable('PATH',($machinePath+';'+$bin),'Machine')}
+            if(-not (Get-Service PNT -ErrorAction SilentlyContinue)){New-Service -Name PNT -DisplayName 'PNT cluster node' -BinaryPathName ('"'+$exe+'" serve') -StartupType Automatic | Out-Null;$createdService=$true}
+            Set-Service PNT -StartupType Automatic
+            Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
         }
-        [IO.File]::WriteAllText($sourceFile,$source)
-        [IO.File]::WriteAllText((Join-Path $root 'bin\pnt.cmd'),"@echo off`r`n`"$exe`" %*`r`n",[Text.Encoding]::ASCII)
-        $bin=Join-Path $root 'bin';$machinePath=[Environment]::GetEnvironmentVariable('PATH','Machine')
-        if(($machinePath -split ';') -notcontains $bin){[Environment]::SetEnvironmentVariable('PATH',($machinePath+';'+$bin),'Machine')}
-        if(-not (Get-Service PNT -ErrorAction SilentlyContinue)){New-Service -Name PNT -DisplayName 'PNT cluster node' -BinaryPathName ('"'+$exe+'" serve') -StartupType Automatic | Out-Null;$createdService=$true}
-        Set-Service PNT -StartupType Automatic
-        Native sc.exe -Arguments @('failure','PNT','reset=','86400','actions=','restart/5000/restart/10000/restart/30000')
-        if($LocalOnly){
+        if($LocalOnly -and !$cold){
             $override=Join-Path $config "local-update-$Operation.tmp"
             [IO.File]::WriteAllLines($override,@($releaseRevision,[string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()))
             Move-Item -LiteralPath $override -Destination (Join-Path $config 'local-update') -Force
         }
-        Begin-Stage 'Starting Windows service' 95
-        Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'};Stage 'Windows service started; pnt added to system PATH'
-        try {
-            if($kit -and (Test-Path -LiteralPath (Join-Path $kit 'web.zip') -PathType Leaf)){
-                Native $exe -Arguments @('cache','web-publish','installed',(Join-Path $kit 'web.zip'))
-            }elseif(!$kit -and (Test-Path -LiteralPath (Join-Path $source 'web\index.html') -PathType Leaf)){
-                Native $exe -Arguments @('cache','web-publish-directory','installed',(Join-Path $source 'web'))
+        if($cold){
+            Assert-PntColdServiceStopped
+            Begin-Stage 'Preparing the coordinator assignment' 90
+            $bootstrapState='pending'
+            $assignment=@(& $exe _coordinator-bootstrap import $releaseRevision $CoordinatorConfig)
+            if($LASTEXITCODE -ne 0 -or $assignment.Count -ne 1 -or $assignment[0] -cnotin @('prepared','existing')){
+                throw 'Could not prepare the coordinator assignment.'
             }
-        }catch{Write-Output ('Web assets could not be published to PNT Storage: '+$_.Exception.Message)}
+            $bootstrapState=$assignment[0]
+        }
+        Begin-Stage 'Starting Windows service' 95
+        if($cold){
+            Assert-PntColdServiceStopped
+            $coldStartAttempted=$true
+        }
+        Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'}
+        Stage 'Windows service started'
+        if($cold){
+            Native $exe -Arguments @('_coordinator-bootstrap','verify',$releaseRevision)
+            $source=Save-PntDeployment $kit
+            [IO.File]::WriteAllText($sourceFile,$source)
+        }else{
+            try {
+                if($kit -and (Test-Path -LiteralPath (Join-Path $kit 'web.zip') -PathType Leaf)){
+                    Native $exe -Arguments @('cache','web-publish','installed',(Join-Path $kit 'web.zip'))
+                }elseif(!$kit -and (Test-Path -LiteralPath (Join-Path $source 'web\index.html') -PathType Leaf)){
+                    Native $exe -Arguments @('cache','web-publish-directory','installed',(Join-Path $source 'web'))
+                }
+            }catch{Write-Output ('Web assets could not be published to PNT Storage: '+$_.Exception.Message)}
+        }
         if((-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
             (Select-String -LiteralPath $kitWorker -SimpleMatch "'_install-storage-shell'" -Quiet))){
             Native $exe -Arguments @('_install-storage-shell')
@@ -304,8 +381,22 @@ try {
         $success=$true;Begin-Stage 'Operation completed' 100;Stage 'Operation completed'
     }finally{
         if(-not $success){
+            if($cold -and $installedApp){
+                $service=Get-Service -Name PNT -ErrorAction SilentlyContinue
+                if($coldStartAttempted -or !$service -or $service.Status -ne 'Stopped'){
+                    $keepBackup=$true
+                    try{Stop-Service PNT -ErrorAction Stop;Assert-PntColdServiceStopped}
+                    catch{Write-Output ('Could not confirm that PNT stopped: '+$_.Exception.Message)}
+                }elseif($bootstrapState -eq 'pending'){
+                    $keepBackup=$true
+                }elseif($bootstrapState -eq 'prepared'){
+                    try{Native $exe -Arguments @('_coordinator-bootstrap','rollback',$releaseRevision)}
+                    catch{$keepBackup=$true;Write-Output $_.Exception.Message}
+                }
+                if($keepBackup){Write-Output ("Previous application kept at $backup. Check the migration state before starting PNT.")}
+            }
             if($createdService){Stop-Service PNT -ErrorAction SilentlyContinue;& sc.exe delete PNT | Out-Null}
-            if($backup -and (Test-Path $backup)){
+            if(!$keepBackup -and $backup -and (Test-Path $backup)){
                 Stop-Service PNT -ErrorAction SilentlyContinue
                 if(Test-Path $app){$failed=Join-Path $root ('app-failed-'+$Operation);Move-Managed $app $failed}
                 Move-Managed $backup $app
