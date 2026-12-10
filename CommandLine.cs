@@ -368,6 +368,8 @@ static class CommandLine
             Leaf("proxy group node priority " + direction, direction == "up" ? "Поднять выход группы на одну позицию." : "Опустить выход группы на одну позицию.",
                 [("exit_node_id", "Узел выхода."), ("target_node_id?", "Узел применения группы. По умолчанию текущий.")]);
         Leaf("tap status", "Показать состояние TAP.", [("id?", "ID узла.")]);
+        Leaf("tap address", "Получить TAP-адрес узла и состояние его применения в JSON.", [("id", "ID узла.")], flags: ["--json"]);
+        Leaf("tap map", "Получить карту TAP-адресов и последнее изменение в JSON.", flags: ["--json"]);
         Leaf("tap restart", "Перезапустить TAP на текущем узле.");
         Leaf("tap enable", "Включить TAP или сменить его подсеть без смены номеров узлов.", options: [("--subnet", "IPv4-подсеть /24. По умолчанию последняя сохранённая или 37.0.0.0/24.", false)]);
         Leaf("tap disable", "Выключить TAP, сохранив адресацию.");

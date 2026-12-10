@@ -226,6 +226,8 @@ sealed partial class Store : IDisposable
     {
         if (key.StartsWith("coordinator:", StringComparison.Ordinal))
             throw new UnauthorizedAccessException("Состояние координатора изменяется только ядром PNT.");
+        if (key is "tap_config" or "tap_pool")
+            throw new UnauthorizedAccessException("Конфигурация TAP изменяется через управление TAP.");
         if (remote is not null) { remote.Call(nameof(Set), key, value); return; }
         Write(c =>
         {

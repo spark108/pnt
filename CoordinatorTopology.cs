@@ -40,6 +40,8 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
             request.Name != next.Revision.ToString("N") ||
             request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower))
             return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Передача полномочий не подтверждена.");
+        if (request.CoordinatorTapMap is { } tap)
+            CoordinatorTap.Accept(db, tap);
         migration.Accept(proof, storage);
         return Probe(request, migration);
     }
@@ -57,13 +59,14 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         if (!await Confirm(current, member, routing, token))
             throw new IOException("Преемник не подтвердил доступность и текущую ревизию координатора.");
         var next = migration.Transfer(current.Revision, member.Node);
-        var confirmed = await Confirm(next.Configuration, member, routing, token, next) ||
+        var tap = CoordinatorTap.Published(db, current);
+        var confirmed = await Confirm(next.Configuration, member, routing, token, next, tap) ||
             await Confirm(next.Configuration, member, routing, token);
         return (member.Node, confirmed);
     }
 
     internal async Task<bool> Confirm(CoordinatorConfiguration state, CoordinatorMember member, RouteTransport routing,
-        CancellationToken token, SignedCoordinatorConfiguration? handoff = null)
+        CancellationToken token, SignedCoordinatorConfiguration? handoff = null, SignedCoordinatorTap? tap = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(ProbeTimeout);
@@ -73,7 +76,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
             using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
             var request = await RouteTransport.SendTask(peer, new Message(handoff is null ? PresenceRequest : HandoffRequest,
                 Id: self, Target: member.Node, Name: state.Revision.ToString("N"), Secret: challenge,
-                Coordinator: handoff)).WaitAsync(budget.Token);
+                Coordinator: handoff, CoordinatorTapMap: tap)).WaitAsync(budget.Token);
             var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), budget.Token);
             var expected = new CoordinatorPresence(state.Cluster, state.Revision, member.Node, state.Coordinator, challenge);
             return reply.Type == PresenceReply && reply.Id == member.Node && reply.Error is null &&
