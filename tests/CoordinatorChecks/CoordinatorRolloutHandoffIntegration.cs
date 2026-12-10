@@ -73,6 +73,16 @@ static partial class CoordinatorChecks
             var invalid = await ProbeThroughLoopback(service, first, successor,
                 Wire(CoordinatorTopology.RolloutActivateRequest, notice with { CheckpointDigest = new string('0', 64) }));
             Require(invalid.Error is not null && !migrating.SystemWrites, "The successor accepted a mismatched checkpoint");
+            receiver.WriteRolloutHandoff((_, write) =>
+            {
+                write("coordinator:rollout-handoff-stage:" + intent.ProposedAuthority.ToString("N"), null);
+                return true;
+            });
+            var missing = await ProbeThroughLoopback(service, first, successor, Wire(CoordinatorTopology.RolloutActivateRequest, notice));
+            Require(missing.Name == "stage-required" && !migrating.SystemWrites, "Lost staging did not ask for recovery of the exact committed checkpoint");
+            var restored = await ProbeThroughLoopback(service, first, successor,
+                Wire(CoordinatorTopology.RolloutStageRequest, CoordinatorRolloutHandoffState.PendingActivation(owner)!.Checkpoint));
+            Require(restored.Error is null && !migrating.SystemWrites, "The source outbox could not restore a lost checkpoint");
             var accepted = await ProbeThroughLoopback(service, first, successor, Wire(CoordinatorTopology.RolloutActivateRequest, notice));
             var active = CoordinatorRolloutState.Load(receiver)!;
             Require(accepted.Error is null && migrating.SystemWrites && active.Id == operation.Id && active.Release == release &&

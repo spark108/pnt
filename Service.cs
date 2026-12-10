@@ -91,8 +91,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var authorityWork = Topology is { } topology && Migration is { } topologyAuthority
             ? Task.Run(() => topology.Run(topologyAuthority, Storage, routing, stop.Token))
             : Task.CompletedTask;
-        var rolloutHandoffWork = Topology is { } handoff && Migration is { } handoffAuthority
-            ? Task.Run(() => handoff.RunRolloutHandoff(handoffAuthority, routing, stop.Token))
+        var rolloutHandoffWork = Topology is { } handoff && Migration is { } handoffAuthority && Storage is { } handoffStorage
+            ? Task.Run(() => handoff.RunRolloutHandoff(handoffAuthority, handoffStorage, components, routing, stop.Token))
             : Task.CompletedTask;
         var storageWork = Storage is { } storage ?
             Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
@@ -393,7 +393,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         {
             case CoordinatorTopology.RolloutCheckRequest:
                 await Peer.Send(stream, Topology is { } checker && Migration is { } checkAuthority
-                    ? checker.CheckRolloutHandoff(request, checkAuthority, Storage)
+                    ? await checker.CheckRolloutHandoff(request, checkAuthority, Storage, components, stop.Token)
                     : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
                 break;
             case CoordinatorTopology.RolloutStageRequest or CoordinatorTopology.RolloutActivateRequest:

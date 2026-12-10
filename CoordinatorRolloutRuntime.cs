@@ -47,9 +47,23 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
         IsPreparedForHandoff(db, plan.Id, plan.Revision, plan.Release, member.Target, member.Sha256);
 
     internal static bool IsPreparedForHandoff(Store db, Guid operation, Guid revision, string release, string target, string digest) =>
-        ReadLocal(db) is { Mode: AuditUpdate, Restricted: true, Prepared: true } lease &&
-        lease.Operation == operation && lease.Revision == revision && lease.Release == release &&
-        lease.Target == target && lease.Digest == digest;
+        MatchesHandoffLease(ReadLocal(db), new CoordinatorUpdatePackageSpec(operation, revision, release, target, digest));
+
+    internal static async Task VerifyHandoffFiles(Store db, ComponentCache components, CoordinatorUpdatePackageSpec spec,
+        string status, Guid? grant, int failedAttempts, CancellationToken token)
+    {
+        var lease = ReadLocal(db);
+        if (lease is not { Previous: { } previous } || !MatchesHandoffLease(lease, spec) || !UpdateRollout.Revision(previous))
+            throw new IOException("Узел не подтвердил локальную подготовку и ограничения передаваемого плана обновления.");
+        await new CoordinatorUpdateWorker(App.Dir, components)
+            .VerifyHandoffFiles(spec, status, grant, failedAttempts, previous, token);
+        if (ReadLocal(db) != lease)
+            throw new IOException("Локальное состояние обновления изменилось во время проверки передачи.");
+    }
+
+    static bool MatchesHandoffLease(LocalCoordinatorRollout? lease, CoordinatorUpdatePackageSpec spec) =>
+        lease is { Mode: AuditUpdate, Restricted: true, Prepared: true } && lease.Operation == spec.Operation &&
+        lease.Revision == spec.Revision && lease.Release == spec.Release && lease.Target == spec.Target && lease.Digest == spec.Sha256;
 
     static CancellationTokenSource NewVpnGate(bool blocked)
     {

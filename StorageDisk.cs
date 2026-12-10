@@ -124,10 +124,25 @@ internal sealed class StorageDisk : IDisposable
         }
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         using var handle = OpenLinux(directory, true);
+        RequireOwnedDirectory(handle, directory);
+        File.SetUnixFileMode(handle, PrivateMode);
+    }
+
+    [SupportedOSPlatform("linux")]
+    internal static void VerifyPrivateLinuxDirectory(string directory)
+    {
+        CheckPath(directory);
+        using var handle = OpenLinux(directory, true);
+        RequireOwnedDirectory(handle, directory);
+        if (File.GetUnixFileMode(handle) != PrivateMode)
+            throw new UnauthorizedAccessException("Изменены права каталога обновления PNT: " + directory);
+    }
+
+    static void RequireOwnedDirectory(SafeFileHandle handle, string directory)
+    {
         if (statx(handle, "", 0x1000, 0x8, out var owner) != 0) throw NativeError(directory);
         if ((owner.Mask & 0x8) == 0 || owner.User != geteuid())
             throw new UnauthorizedAccessException("Каталог Storage должен принадлежать пользователю службы PNT.");
-        File.SetUnixFileMode(handle, PrivateMode);
     }
 
     [SupportedOSPlatform("windows")]

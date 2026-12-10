@@ -91,16 +91,21 @@ static partial class CoordinatorChecks
         var request = CoordinatorUpdateState.Accept(source, oldId, revision, Guid.NewGuid(), oldId);
         var release = new string('b', 40);
         var hash = new string('c', 64);
-        CoordinatorRolloutState.PinRelease(source, oldId, revision, request.Id, release);
-        var plan = CoordinatorRolloutState.Begin(source, oldId, revision, request.Id, release,
-            [new(oldId, "linux-x64-debian13", hash), new(target, "linux-x64-debian13", hash), new(witness, "linux-x64-debian13", hash)]);
-        foreach (var member in plan.Members)
+        CoordinatorRolloutPlan Prepare(CoordinatorUpdateOperation operation)
         {
-            var prepared = CoordinatorRolloutState.MarkPrepared(plan, member.Node, true, true);
-            Require(CoordinatorRolloutState.Save(source, oldId, plan, prepared), "Could not establish the frozen preparation barrier");
-            plan = prepared;
+            CoordinatorRolloutState.PinRelease(source, oldId, operation.Revision, operation.Id, release);
+            var plan = CoordinatorRolloutState.Begin(source, oldId, operation.Revision, operation.Id, release,
+                [new(oldId, "linux-x64-debian13", hash), new(target, "linux-x64-debian13", hash), new(witness, "linux-x64-debian13", hash)]);
+            foreach (var member in plan.Members)
+            {
+                var prepared = CoordinatorRolloutState.MarkPrepared(plan, member.Node, true, true);
+                Require(CoordinatorRolloutState.Save(source, oldId, plan, prepared), "Could not establish the frozen preparation barrier");
+                plan = prepared;
+            }
+            return plan;
         }
 
+        _ = Prepare(request);
         var cancelled = CoordinatorRolloutHandoffState.Request(source, original, revision, target);
         var stale = CoordinatorRolloutHandoffState.Checkpoint(source, original, cancelled)!;
         CoordinatorRolloutHandoffState.SaveStage(receiver, successor, stale);
@@ -129,6 +134,19 @@ static partial class CoordinatorChecks
             CoordinatorRolloutState.PinnedRelease(source, request.Id) is null &&
             CoordinatorState.Accept(follower, committed.Authority), "Commit failed to fence old state or signed history could not reach an ordinary member");
         var notice = new CoordinatorRolloutCommitNotice(committed.Authority, digest);
+        using (var recovered = Create(Path.Combine(directory, "handoff-recovery.db"), successor, members))
+        {
+            CoordinatorState.Import(recovered, audit, oldId);
+            CoordinatorState.Activate(recovered);
+            Require(CoordinatorState.Accept(recovered, ready), "Could not recover the predecessor authority from backup");
+            Reject<UnauthorizedAccessException>(() => CoordinatorRolloutHandoffState.Activate(recovered, successor,
+                notice with { CheckpointDigest = hash }), "An invalid activation triggered a stage replay");
+            Reject<CoordinatorRolloutHandoffMissingStageException>(() => CoordinatorRolloutHandoffState.Activate(recovered, successor, notice),
+                "An authenticated activation without its checkpoint did not allow re-staging");
+            CoordinatorRolloutHandoffState.SaveStage(recovered, successor, stage);
+            Require(CoordinatorRolloutHandoffState.Activate(recovered, successor, notice).Configuration.Revision == intent.ProposedAuthority,
+                "The durable outbound checkpoint could not recover a lost stage");
+        }
         Require(CoordinatorRolloutHandoffState.Activate(receiver, successor, notice).Configuration.Revision == intent.ProposedAuthority,
             "The new checkpoint could not activate after a late replay of the cancelled one");
         var active = CoordinatorRolloutState.Load(receiver)!;
@@ -154,10 +172,30 @@ static partial class CoordinatorChecks
         var tampered = notice with { Authority = committed.Authority with { Signature = new byte[committed.Authority.Signature.Length] } };
         Reject<UnauthorizedAccessException>(() => CoordinatorRolloutHandoffState.Activate(receiver, successor, tampered),
             "The historical acknowledgement accepted a modified signature");
-        Require(CoordinatorRolloutHandoffState.Acknowledge(source, intent.ProposedAuthority) &&
-            CoordinatorUpdateState.Accept(source, oldId, returned.Configuration.Revision, Guid.NewGuid(), oldId).Id != request.Id,
+        var nextRevision = returned.Configuration.Revision;
+        Require(CoordinatorRolloutHandoffState.Acknowledge(source, intent.ProposedAuthority), "The former coordinator could not retire the outbox");
+        var next = CoordinatorUpdateState.Accept(source, oldId, nextRevision, Guid.NewGuid(), oldId);
+        Require(next.Id != request.Id,
             "The former coordinator retained the old request and could not accept a new one after transfer back");
-        Console.WriteLine("PASS: cancelled staging isolation, stable checkpoint digest and historical rollout activation acknowledgements");
+        var later = Prepare(next);
+        while (later.Phase == CoordinatorRolloutState.Installing)
+        {
+            var granted = CoordinatorRolloutState.GrantNext(later, oldId);
+            Require(CoordinatorRolloutState.Save(source, oldId, later, granted), "Could not issue the final rollout grants");
+            var running = granted.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
+            if (running.Node == oldId) CoordinatorRolloutHandoffState.Request(source, original, nextRevision, target);
+            later = CoordinatorRolloutState.RecordSuccess(granted, running.Node, running.Grant!.Value);
+            Require(CoordinatorRolloutState.Save(source, oldId, granted, later), "Could not settle the final rollout grants");
+        }
+        Require(CoordinatorRolloutHandoffState.Pending(source)?.Operation == next.Id &&
+            CoordinatorRolloutState.Save(source, oldId, later, CoordinatorRolloutState.Complete(later)),
+            "Could not finish the final grant while a handoff intent is still waiting");
+        var fresh = CoordinatorUpdateState.Accept(source, oldId, nextRevision, Guid.NewGuid(), oldId);
+        _ = Prepare(fresh);
+        Require(CoordinatorRolloutHandoffState.Pending(source) is null &&
+            CoordinatorRolloutHandoffState.Request(source, original, nextRevision, witness).Operation == fresh.Id,
+            "The abandoned handoff from the old rollout blocked a new successor");
+        Console.WriteLine("PASS: stable staging digest, recovery after lost staging, stale handoff replacement and historical activation acknowledgements");
     }
 
     static void CheckSignedParents(string directory)

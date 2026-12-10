@@ -3,7 +3,8 @@ using System.Text.Json;
 namespace Pnt;
 
 internal sealed record CoordinatorRolloutHandoffCheck(string Cluster, Guid Authority, string Coordinator, string Node,
-    Guid Operation, Guid Revision, string Release, string Target, string Digest, string Challenge);
+    Guid Operation, Guid Revision, string Release, string Target, string Digest, string Status, Guid? Grant,
+    int FailedAttempts, string Challenge);
 internal sealed record SignedCoordinatorRolloutHandoffCheck(CoordinatorRolloutHandoffCheck Check, byte[] Certificate, byte[] Signature);
 
 internal sealed partial class CoordinatorTopology
@@ -15,21 +16,29 @@ internal sealed partial class CoordinatorTopology
     const string RolloutCheckReply = "coordinator-rollout-handoff-checked";
     const string RolloutHandoffReply = "coordinator-rollout-handoff-receipt";
 
-    internal Message CheckRolloutHandoff(Message request, CoordinatorMigration migration, StorageControl? storage)
+    internal async Task<Message> CheckRolloutHandoff(Message request, CoordinatorMigration migration, StorageControl? storage,
+        ComponentCache components, CancellationToken token)
     {
-        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } state ||
-            request.Target != self || request.Id != state.Coordinator ||
-            request.StoreData?.Deserialize<CoordinatorRolloutHandoffCheck>(App.Json) is not { } check ||
-            check.Cluster != state.Cluster || check.Authority != state.Revision || check.Coordinator != state.Coordinator ||
-            check.Node != self || !ValidChallenge(check.Challenge) || storage?.AuditReady() != true ||
-            !CoordinatorRolloutRuntime.IsPreparedForHandoff(db, check.Operation, check.Revision, check.Release, check.Target, check.Digest))
-            return new Message(RolloutCheckReply, Id: self, RequestId: request.RequestId,
-                Error: "Узел не подтвердил совместимость с передачей плана и локальную подготовку.");
+        try
+        {
+            if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } state ||
+                request.Target != self || request.Id != state.Coordinator ||
+                request.StoreData?.Deserialize<CoordinatorRolloutHandoffCheck>(App.Json) is not { } check ||
+                check.Cluster != state.Cluster || check.Authority != state.Revision || check.Coordinator != state.Coordinator ||
+                check.Node != self || !ValidChallenge(check.Challenge) || storage is null)
+                throw new IOException("Узел не подтвердил совместимость с передачей плана и локальную подготовку.");
 
-        var signed = new SignedCoordinatorRolloutHandoffCheck(check, identity.RawData,
-            CoordinatorMigration.Sign(CheckBytes(check), identity));
-        return new Message(RolloutCheckReply, Id: self, RequestId: request.RequestId,
-            StoreData: JsonSerializer.SerializeToElement(signed, App.Json));
+            await CheckHandoffFiles(check, storage, components, token);
+            var signed = new SignedCoordinatorRolloutHandoffCheck(check, identity.RawData,
+                CoordinatorMigration.Sign(CheckBytes(check), identity));
+            return new Message(RolloutCheckReply, Id: self, RequestId: request.RequestId,
+                StoreData: JsonSerializer.SerializeToElement(signed, App.Json));
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or ArgumentException or
+            UnauthorizedAccessException or JsonException)
+        {
+            return new Message(RolloutCheckReply, Id: self, RequestId: request.RequestId, Error: error.GetBaseException().Message);
+        }
     }
 
     internal void CancelRolloutHandoff(CoordinatorMigration migration)
@@ -66,7 +75,9 @@ internal sealed partial class CoordinatorTopology
         }
         catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException or UnauthorizedAccessException or JsonException)
         {
-            return new Message(RolloutHandoffReply, Id: self, RequestId: request.RequestId, Error: error.GetBaseException().Message);
+            return new Message(RolloutHandoffReply, Id: self, RequestId: request.RequestId,
+                Name: error is CoordinatorRolloutHandoffMissingStageException ? "stage-required" : null,
+                Error: error.GetBaseException().Message);
         }
     }
 
@@ -79,7 +90,8 @@ internal sealed partial class CoordinatorTopology
             StoreData: JsonSerializer.SerializeToElement(signed, App.Json));
     }
 
-    async Task AdvanceRolloutHandoff(CoordinatorMigration migration, RouteTransport routing, CancellationToken token)
+    async Task AdvanceRolloutHandoff(CoordinatorMigration migration, StorageControl storage, ComponentCache components,
+        RouteTransport routing, CancellationToken token)
     {
         if (CoordinatorRolloutHandoffState.PendingActivation(db) is { } activation)
         {
@@ -97,7 +109,7 @@ internal sealed partial class CoordinatorTopology
         }
         if (CoordinatorRolloutHandoffState.Checkpoint(db, identity, intent) is not { } checkpoint) return;
 
-        await RequireHandoffPeers(checkpoint.Checkpoint, state, routing, token);
+        await RequireHandoffPeers(checkpoint.Checkpoint, state, storage, components, routing, token);
         var successor = state.Members.Single(member => member.Node == intent.To);
         var staged = await ConfirmReceipt(successor, RolloutStageRequest, checkpoint, intent,
             CoordinatorRolloutHandoffState.Digest(checkpoint), "staged", routing, token);
@@ -112,7 +124,12 @@ internal sealed partial class CoordinatorTopology
         var successor = activation.Authority.Configuration.Members.Single(member => member.Node == intent.To);
         var digest = CoordinatorRolloutHandoffState.Digest(activation.Checkpoint);
         var notice = new CoordinatorRolloutCommitNotice(activation.Authority, digest);
-        await ConfirmReceipt(successor, RolloutActivateRequest, notice, intent, digest, "activated", routing, token);
+        try { await ConfirmReceipt(successor, RolloutActivateRequest, notice, intent, digest, "activated", routing, token); }
+        catch (CoordinatorRolloutHandoffMissingStageException)
+        {
+            await ConfirmReceipt(successor, RolloutStageRequest, activation.Checkpoint, intent, digest, "staged", routing, token);
+            await ConfirmReceipt(successor, RolloutActivateRequest, notice, intent, digest, "activated", routing, token);
+        }
         CoordinatorRolloutHandoffState.Acknowledge(db, intent.ProposedAuthority);
     }
 
@@ -130,7 +147,8 @@ internal sealed partial class CoordinatorTopology
         return signed;
     }
 
-    internal async Task RunRolloutHandoff(CoordinatorMigration migration, RouteTransport routing, CancellationToken token)
+    internal async Task RunRolloutHandoff(CoordinatorMigration migration, StorageControl storage, ComponentCache components,
+        RouteTransport routing, CancellationToken token)
     {
         string? previousError = null;
         try
@@ -139,7 +157,7 @@ internal sealed partial class CoordinatorTopology
             {
                 try
                 {
-                    await AdvanceRolloutHandoff(migration, routing, token);
+                    await AdvanceRolloutHandoff(migration, storage, components, routing, token);
                     previousError = null;
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
@@ -155,7 +173,7 @@ internal sealed partial class CoordinatorTopology
     }
 
     async Task RequireHandoffPeers(CoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration state,
-        RouteTransport routing, CancellationToken token)
+        StorageControl storage, ComponentCache components, RouteTransport routing, CancellationToken token)
     {
         using var parallel = new SemaphoreSlim(8);
         var checkedNodes = await Task.WhenAll(checkpoint.Plan.Members.Select(async participant =>
@@ -163,40 +181,55 @@ internal sealed partial class CoordinatorTopology
             await parallel.WaitAsync(token);
             try
             {
-                if (participant.Node == self)
-                    return (participant.Node, Ready: CoordinatorRolloutRuntime.IsPreparedForHandoff(db,
-                        checkpoint.Plan.Id, checkpoint.Plan.Revision, checkpoint.Plan.Release, participant.Target, participant.Sha256));
                 var node = state.Members.Single(member => member.Node == participant.Node);
                 var check = new CoordinatorRolloutHandoffCheck(state.Cluster, state.Revision, self, participant.Node,
                     checkpoint.Plan.Id, checkpoint.Plan.Revision, checkpoint.Plan.Release, participant.Target, participant.Sha256,
-                    Guid.NewGuid().ToString("N"));
+                    participant.Status, participant.Grant, participant.FailedAttempts, Guid.NewGuid().ToString("N"));
                 try
                 {
+                    if (node.Node == self)
+                    {
+                        await CheckHandoffFiles(check, storage, components, token);
+                        return (node.Node, Error: (string?)null);
+                    }
                     var reply = await SendHandoff(node, RolloutCheckRequest, check, routing, token);
-                    return (node.Node, Ready: reply.Type == RolloutCheckReply &&
-                        reply.StoreData?.Deserialize<SignedCoordinatorRolloutHandoffCheck>(App.Json) is { } proof && proof.Check == check &&
-                        CoordinatorMigration.Verify(CheckBytes(check), node.Node, node.Fingerprint, proof.Certificate, proof.Signature));
+                    if (reply.Type != RolloutCheckReply ||
+                        reply.StoreData?.Deserialize<SignedCoordinatorRolloutHandoffCheck>(App.Json) is not { } proof || proof.Check != check ||
+                        !CoordinatorMigration.Verify(CheckBytes(check), node.Node, node.Fingerprint, proof.Certificate, proof.Signature))
+                        throw new IOException("Узел не подтвердил точные параметры проверенного комплекта.");
+                    return (node.Node, Error: (string?)null);
                 }
-                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or TimeoutException or OperationCanceledException
-                    or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or JsonException)
-                { return (node.Node, Ready: false); }
+                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or InvalidDataException or TimeoutException
+                    or UnauthorizedAccessException or OperationCanceledException or System.Net.Sockets.SocketException or
+                    System.Security.Authentication.AuthenticationException or JsonException)
+                { return (node.Node, Error: error.GetBaseException().Message); }
             }
             finally { parallel.Release(); }
         }));
-        var missing = checkedNodes.Where(result => !result.Ready).Select(result => result.Node).ToArray();
+        var missing = checkedNodes.Where(result => result.Error is not null).ToArray();
         if (missing.Length != 0)
-            throw new IOException($"Проверку передачи ещё не подтвердили {missing.Length} узлов ({string.Join(", ", missing.Take(12))}).");
+            throw new IOException($"Проверку передачи ещё не подтвердили {missing.Length} узлов. {string.Join(" | ", missing.Take(4).Select(result => $"{result.Node} {result.Error}"))}");
+    }
+
+    async Task CheckHandoffFiles(CoordinatorRolloutHandoffCheck check, StorageControl storage, ComponentCache components, CancellationToken token)
+    {
+        if (!storage.AuditReady(token)) throw new IOException("Хранилище ещё не подтвердило аудит обновления.");
+        var spec = new CoordinatorUpdatePackageSpec(check.Operation, check.Revision, check.Release, check.Target, check.Digest);
+        await CoordinatorRolloutRuntime.VerifyHandoffFiles(db, components, spec, check.Status, check.Grant, check.FailedAttempts, token);
     }
 
     async Task<Message> SendHandoff<T>(CoordinatorMember member, string type, T payload, RouteTransport routing,
         CancellationToken token, string? challenge = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(ProbeTimeout);
+        var timeout = type == RolloutCheckRequest ? TimeSpan.FromMinutes(2) : ProbeTimeout;
+        budget.CancelAfter(timeout);
         using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
         var task = await RouteTransport.SendTask(peer, new Message(type, Id: self, Target: member.Node, Secret: challenge,
             StoreData: JsonSerializer.SerializeToElement(payload, App.Json))).WaitAsync(budget.Token);
-        var reply = await RouteTransport.ReadResult(peer, task.RequestId, TimeSpan.FromSeconds(8), budget.Token);
+        var reply = await RouteTransport.ReadResult(peer, task.RequestId, timeout, budget.Token);
+        if (reply.Id == member.Node && reply.Type == RolloutHandoffReply && type == RolloutActivateRequest && reply.Name == "stage-required")
+            throw new CoordinatorRolloutHandoffMissingStageException();
         if (reply.Id != member.Node || reply.Error is not null)
             throw new IOException(reply.Error ?? "Ответ о передаче плана получен от другого узла.");
         return reply;
