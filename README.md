@@ -34,7 +34,7 @@ The installer prepares Git/.NET, registers the automatic `PNT` service under Loc
 
 Interactive installation and cold updates on Debian and Windows show progress and a live log. Redirected output streams plain text. The installer keeps recovery data in case an update fails.
 
-In PNT 1.1.0, `pnt update` submits an update request to the cluster coordinator. `pnt update --check` checks the available Git revision. Follow the [cold migration procedure](PNT_UPDATE_PLAN.md#первый-этап-реализации-в-pnt-110) for the first transition. In this first stage the coordinator durably records requests in the `requested` state. Automatic installation from those requests is a later stage.
+In PNT 1.1.0, `pnt update` submits an update request to the cluster coordinator. The coordinator prepares the rollout kits, waits for each node to stage its package in audit mode, and grants one installation at a time. Inspect progress with `pnt node update status` on the coordinator. `pnt update --check` checks the available Git revision. See the [update plan](PNT_UPDATE_PLAN.md) for cold migration and recovery procedures.
 
 ### Remote Debian installation
 
