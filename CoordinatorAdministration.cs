@@ -7,6 +7,7 @@ internal static class CoordinatorAdministration
 {
     internal const string PinRequest = "local-coordinator-admin-key";
     internal const string RevokeRequest = "local-coordinator-revoke";
+    internal const string RecoveryRequest = "local-coordinator-recover";
 
     internal static string ReadKey(string path)
     {
@@ -25,12 +26,31 @@ internal static class CoordinatorAdministration
         JsonSerializer.Deserialize<SignedCoordinatorRevocation>(ReadSmallText(path), App.Json) ??
             throw new InvalidDataException("Файл подписанного отзыва PNT пуст.");
 
+    internal static SignedCoordinatorRecovery ReadRecovery(string path) =>
+        JsonSerializer.Deserialize<SignedCoordinatorRecovery>(ReadSmallText(path), App.Json) ??
+            throw new InvalidDataException("Файл административного восстановления PNT пуст.");
+
     internal static void SignRevocation(string cluster, string node, string fingerprint, string privateKeyPath, string outputPath)
     {
         using var key = ECDsa.Create();
         key.ImportFromPem(ReadSmallText(privateKeyPath));
         var decision = new CoordinatorRevocation(cluster, Guid.NewGuid(), node.ToLowerInvariant(), fingerprint.ToUpperInvariant());
         var signed = CoordinatorRevocation.Sign(decision, key);
+        using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        JsonSerializer.Serialize(output, signed, App.Json);
+    }
+
+    internal static void SignRecovery(string previousRevision, string revocationPath, string successor, string fingerprint,
+        string privateKeyPath, string outputPath)
+    {
+        if (!Guid.TryParse(previousRevision, out var previous) || previous == Guid.Empty)
+            throw new ArgumentException("Укажите подтверждённую ревизию полномочий координатора PNT.");
+        using var key = ECDsa.Create();
+        key.ImportFromPem(ReadSmallText(privateKeyPath));
+        var revocation = ReadRevocation(revocationPath);
+        var decision = new CoordinatorRecovery(revocation.Decision.Cluster, previous, Guid.NewGuid(), successor.ToLowerInvariant(),
+            fingerprint.ToUpperInvariant(), revocation);
+        var signed = CoordinatorRecovery.Sign(decision, key);
         using var output = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         JsonSerializer.Serialize(output, signed, App.Json);
     }

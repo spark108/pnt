@@ -122,6 +122,8 @@ await Invoke("node","coordinator","admin-key","set","administrator.pem");
 Require(executed is ["node","coordinator","admin-key","set","administrator.pem"],"Administrator public key lost its path.");
 await Invoke("node","coordinator","revoke","decision.json");
 Require(executed is ["node","coordinator","revoke","decision.json"],"Administrator revocation lost its signed file.");
+await Invoke("node","coordinator","recover","successor.json");
+Require(executed is ["node","coordinator","recover","successor.json"],"Administrator recovery lost its signed file.");
 await Invoke("node","coordinator","place","member","upper","lower");
 Require(executed is ["node","coordinator","place","member","upper","lower"],"Priority change lost its neighbors.");
 var inviteHelp=await Invoke("node","invite","--help");Require(!inviteHelp.Output.Contains("accept")&&inviteHelp.Output.Contains("create"),"Member help offered joining by invite");

@@ -53,6 +53,17 @@ sealed partial class Service
                 CoordinatorState.PinAdministratorKey(db, cert, current.Revision, key);
                 Migration.Refresh();
             }
+            else if (request.Type == CoordinatorAdministration.RecoveryRequest)
+            {
+                if (request.StoreData?.Deserialize<SignedCoordinatorRecovery>(App.Json) is not { Decision: { } recovery } signed ||
+                    !CoordinatorRecovery.Verify(signed, current.AdministratorKey) || recovery.Successor != id ||
+                    (recovery.Revision != current.Revision && (recovery.Previous != current.Revision ||
+                        recovery.Revocation.Decision.Node != current.Coordinator)))
+                    throw new UnauthorizedAccessException("Документ восстановления не назначает этот узел из действующей конфигурации PNT.");
+                ApplyRevocations([recovery.Revocation]);
+                CoordinatorState.RecoverCoordinator(db, cert, signed);
+                Migration.Refresh();
+            }
             else
             {
                 if (request.StoreData?.Deserialize<SignedCoordinatorRevocation>(App.Json) is not { Decision: { Node: not null } decision } signed ||

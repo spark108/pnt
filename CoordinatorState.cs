@@ -106,9 +106,9 @@ internal static partial class CoordinatorState
         return db.ChangeCoordinatorMetadata(old =>
         {
             if (Read(old) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
-                HasRevokedAuthority(db, local.State.Configuration, history))
+                HasRevokedAuthority(db, local.State.Configuration, history, incoming.Authority))
                 return null;
-            if (incoming.Authority?.Rollout is not null && db.Get("self") == incoming.Configuration.Coordinator)
+            if (incoming.Authority is { Rollout: not null } or { Recovery: not null } && db.Get("self") == incoming.Configuration.Coordinator)
                 return null;
             var baseline = local.State.Configuration;
             var audit = baseline.Mode == Audit;

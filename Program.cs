@@ -129,6 +129,13 @@ static class App
                 Console.WriteLine("Сохранён подписанный отзыв PNT.");
                 return 0;
             }
+            if (a is ["node", "coordinator", "recover-sign", var previous, var revokeFile, var successor, var successorFingerprint,
+                var recoveryKey, var recoveryOutput])
+            {
+                CoordinatorAdministration.SignRecovery(previous, revokeFile, successor, successorFingerprint, recoveryKey, recoveryOutput);
+                Console.WriteLine("Сохранено подписанное административное восстановление PNT.");
+                return 0;
+            }
 
             if(a is ["update","--check"])return await Management.CheckUpdate();
             if (a is ["update"])
@@ -311,6 +318,13 @@ static class App
                     Secret: StorageControl.ReadLocalAuthority(Dir),
                     StoreData: JsonSerializer.SerializeToElement(CoordinatorAdministration.ReadRevocation(decisionPath), Json)), TimeSpan.FromSeconds(20));
                 Console.WriteLine("Подписанный отзыв сохранён. Синхронизация " + await Broadcast(db, cert) + ".");
+                break;
+            case ["node", "coordinator", "recover", var recoveryPath]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdministration.RecoveryRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir),
+                    StoreData: JsonSerializer.SerializeToElement(CoordinatorAdministration.ReadRecovery(recoveryPath), Json)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Полномочия координатора восстановлены. Синхронизация " + await Broadcast(db, cert) + ".");
                 break;
             case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
                 LocalAccess.DemandAdministrator();

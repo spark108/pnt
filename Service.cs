@@ -172,14 +172,15 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
-            CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest)
+            CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
+            CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
-            else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest)
+            else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest)
                 await Peer.Send(peer.Stream, AdministerCoordinator(request), stop.Token);
             else if (request.Type == CoordinatorTapRequest.Local)
             {
@@ -626,19 +627,26 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
 
     async Task Merge(Message m)
     {
-        if (m.CoordinatorRevocations is { Length: > 0 } revocations)
+        var signedRevocations = m.CoordinatorRevocations ?? [];
+        if (m.Coordinator?.Authority is { } proof)
+        {
+            signedRevocations = [.. signedRevocations, .. (proof.Steps ?? []).Where(step => step?.Recovery?.Decision?.Revocation is not null)
+                .Select(step => step.Recovery!.Decision.Revocation)];
+            if (proof.Recovery?.Decision?.Revocation is { } revoked) signedRevocations = [.. signedRevocations, revoked];
+        }
+        if (signedRevocations.Length > 0)
         {
             if (Migration is { } migration && migration.Current?.Configuration.AdministratorKey is null &&
                 CoordinatorState.AdministratorPinFromChain(db, m.Coordinator) is { } pin)
                 migration.Accept(pin, Storage);
-            ApplyRevocations(revocations);
+            ApplyRevocations(signedRevocations);
         }
         if (m.Id is { } sender && db.Nodes().FirstOrDefault(node => node.Id == sender) is { } source &&
             CoordinatorRevocations.Contains(db, source)) return;
         await db.MergeState(m, stop.Token);
         if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
-        if (m.CoordinatorRevocations is { Length: > 0 } additional)
-            ApplyRevocations(additional);
+        if (signedRevocations.Length > 0)
+            ApplyRevocations(signedRevocations);
         if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);

@@ -152,10 +152,11 @@ internal static class CoordinatorTap
     {
         if (CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready } authority ||
             !CoordinatorState.WasActivated(db) || authority.Cluster != db.Get("cluster") || db.Get("left") == "1" ||
-            db.Self() is not { Removed: false } local || !authority.Members.Any(member => member.Node == local.Id && member.Fingerprint == local.Cert))
+            db.Self() is not { Removed: false } local || CoordinatorRevocations.Contains(db, local) ||
+            !authority.Members.Any(member => member.Node == local.Id && member.Fingerprint == local.Cert))
             return null;
-        return db.Nodes().Any(node => !node.Removed && node.Id == authority.Coordinator && authority.Members.Any(member =>
-            member.Node == node.Id && member.Fingerprint == node.Cert)) ? authority : null;
+        return db.Resolve(authority.Coordinator) is { } node && authority.Members.Any(member =>
+            member.Node == node.Id && member.Fingerprint == node.Cert) ? authority : null;
     }
 
     static CoordinatorConfiguration? LocalAuthority(Store db, X509Certificate2 identity)

@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../CoordinatorRevocation.cs" />
+    <Compile Include="../../CoordinatorRecovery.cs" />
   </ItemGroup>
 </Project>

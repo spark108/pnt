@@ -9,8 +9,8 @@ internal sealed record CoordinatorRevocation(string Cluster, Guid Decision, stri
     const string P256Oid = "1.2.840.10045.3.1.7";
     const int PublicKeySize = 91;
     const int KeyTextLength = 4 * ((PublicKeySize + 2) / 3);
-    const int SignatureSize = 64;
-    const DSASignatureFormat SignatureFormat = DSASignatureFormat.IeeeP1363FixedFieldConcatenation;
+    internal const int SignatureSize = 64;
+    internal const DSASignatureFormat SignatureFormat = DSASignatureFormat.IeeeP1363FixedFieldConcatenation;
 
     internal static SignedCoordinatorRevocation Sign(CoordinatorRevocation decision, ECDsa privateKey)
     {
@@ -23,12 +23,16 @@ internal sealed record CoordinatorRevocation(string Cluster, Guid Decision, stri
     internal static bool Verify(SignedCoordinatorRevocation? signed, string? administratorKey, string? cluster, string? node,
         string? fingerprint)
     {
-        if (signed is not { Decision: { } decision, Signature.Length: SignatureSize } || !Valid(decision) ||
+        if (signed is not { Decision: { } decision, Signature.Length: SignatureSize } ||
             decision.Cluster != cluster || decision.Node != node || decision.Fingerprint != fingerprint) return false;
 
         using var key = ImportAdministratorKey(administratorKey);
-        return key?.VerifyData(Encode(decision), signed.Signature, HashAlgorithmName.SHA256, SignatureFormat) == true;
+        return key is not null && VerifyWithAdministratorKey(signed, key);
     }
+
+    internal static bool VerifyWithAdministratorKey(SignedCoordinatorRevocation? signed, ECDsa verifiedAdministratorKey) =>
+        signed is { Decision: { } decision, Signature.Length: SignatureSize } && Valid(decision) &&
+        verifiedAdministratorKey.VerifyData(Encode(decision), signed.Signature, HashAlgorithmName.SHA256, SignatureFormat);
 
     internal static bool ValidAdministratorKey(string? administratorKey)
     {
@@ -36,10 +40,14 @@ internal sealed record CoordinatorRevocation(string Cluster, Guid Decision, stri
         return key is not null;
     }
 
-    static bool Valid(CoordinatorRevocation? decision) => decision is
-        { Cluster.Length: 32, Decision: var id, Node.Length: 16, Fingerprint.Length: 64 } && id != Guid.Empty &&
-        decision.Cluster.All(char.IsAsciiHexDigit) && decision.Node.All(char.IsAsciiHexDigitLower) &&
-        decision.Fingerprint.All(char.IsAsciiHexDigitUpper);
+    static bool Valid(CoordinatorRevocation? decision) => decision is not null && decision.Decision != Guid.Empty &&
+        ValidCluster(decision.Cluster) && ValidIdentity(decision.Node, decision.Fingerprint);
+
+    internal static bool ValidCluster(string? cluster) => cluster is { Length: 32 } && cluster.All(char.IsAsciiHexDigit);
+
+    internal static bool ValidIdentity(string? node, string? fingerprint) =>
+        node is { Length: 16 } && node.All(char.IsAsciiHexDigitLower) &&
+        fingerprint is { Length: 64 } && fingerprint.All(char.IsAsciiHexDigitUpper);
 
     static byte[] Encode(CoordinatorRevocation value) => JsonSerializer.SerializeToUtf8Bytes(new
     {
@@ -50,9 +58,9 @@ internal sealed record CoordinatorRevocation(string Cluster, Guid Decision, stri
         fingerprint = value.Fingerprint
     });
 
-    static bool P256(ECDsa key) => key.KeySize == 256 && key.ExportParameters(false).Curve.Oid.Value == P256Oid;
+    internal static bool P256(ECDsa key) => key.KeySize == 256 && key.ExportParameters(false).Curve.Oid.Value == P256Oid;
 
-    static ECDsa? ImportAdministratorKey(string? value)
+    internal static ECDsa? ImportAdministratorKey(string? value)
     {
         if (value is not { Length: KeyTextLength }) return null;
         Span<byte> bytes = stackalloc byte[PublicKeySize];

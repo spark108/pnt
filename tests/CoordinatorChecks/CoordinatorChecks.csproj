@@ -13,6 +13,7 @@
     <Compile Include="CoordinatorChecks.cs"/>
     <Compile Include="CoordinatorAuthorityChecks.cs"/>
     <Compile Include="CoordinatorAdministratorChecks.cs"/>
+    <Compile Include="CoordinatorRecoveryIntegration.cs"/>
     <Compile Include="CoordinatorTapChecks.cs"/>
     <Compile Include="CoordinatorRolloutHandoffIntegration.cs"/>
     <EmbeddedResource Include="../../web/index.html" Link="web/index.html"/>

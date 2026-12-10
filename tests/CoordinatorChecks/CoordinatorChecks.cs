@@ -20,6 +20,7 @@ static partial class CoordinatorChecks
             await Check(temporary.FullName);
             CheckAuthority(temporary.FullName);
             CheckAdministratorKey(temporary.FullName);
+            await CheckRecoverySync(temporary.FullName);
             CheckCoordinatorPriorities(temporary.FullName);
             CheckPartitionAuthority(temporary.FullName);
             CheckCoordinatorTap(temporary.FullName);

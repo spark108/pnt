@@ -27,6 +27,7 @@ internal static class CoordinatorRevocations
             var known = db.Nodes().ToDictionary(node => node.Id, StringComparer.Ordinal);
             accepted = incoming.Where(value => value?.Decision is { Node: { Length: 16 } id } decision &&
                 known.TryGetValue(id, out var node) &&
+                !revoked.Contains((decision.Node, decision.Fingerprint)) &&
                 CoordinatorRevocation.Verify(value, key, current.Cluster, node.Id, node.Cert) &&
                 revoked.Add((decision.Node, decision.Fingerprint))).ToArray();
             if (accepted.Length == 0) return null;

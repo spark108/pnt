@@ -64,6 +64,62 @@ RejectSign(decision, otherCurve);
 
 Console.WriteLine("PASS: canonical administrator revocation, pinned key and identity, field and purpose binding, and malformed input rejection.");
 
+var recovery = new CoordinatorRecovery(cluster, Guid.NewGuid(), Guid.NewGuid(), otherNode, otherFingerprint, signed);
+var signedRecovery = CoordinatorRecovery.Sign(recovery, administrator);
+var restoredRecovery = JsonSerializer.Deserialize<SignedCoordinatorRecovery>(JsonSerializer.Serialize(signedRecovery, wire), wire);
+Assert(CoordinatorRecovery.Verify(restoredRecovery, administratorKey) && !CoordinatorRecovery.Verify(restoredRecovery, outsiderKey),
+    "An administrator recovery could not be verified with only the pinned public key.");
+
+var amendedRevocation = CoordinatorRevocation.Sign(decision with { Decision = Guid.NewGuid() }, administrator);
+var alteredRecovery = new[]
+{
+    recovery with { Previous = Guid.NewGuid() },
+    recovery with { Revision = Guid.NewGuid() },
+    recovery with { Successor = "3bc49ed888ea6540" },
+    recovery with { SuccessorFingerprint = new string('F', 64) },
+    recovery with { Revocation = amendedRevocation },
+    recovery with { Cluster = otherCluster, Revocation = CoordinatorRevocation.Sign(decision with { Cluster = otherCluster }, administrator) }
+};
+Assert(alteredRecovery.All(altered => !CoordinatorRecovery.Verify(signedRecovery with { Decision = altered }, administratorKey)),
+    "The recovery signature did not bind every field and its complete revocation.");
+
+byte[] RecoveryBytes(byte[] revocationSignature, string purpose = "pnt-coordinator-recovery-v1") => Encoding.UTF8.GetBytes($$$"""
+    {"purpose":"{{{purpose}}}","cluster":"{{{recovery.Cluster}}}","previous":"{{{recovery.Previous:D}}}","revision":"{{{recovery.Revision:D}}}","successor":"{{{recovery.Successor}}}","successorFingerprint":"{{{recovery.SuccessorFingerprint}}}","revocation":{"decision":{"cluster":"{{{decision.Cluster}}}","decision":"{{{decision.Decision:D}}}","node":"{{{decision.Node}}}","fingerprint":"{{{decision.Fingerprint}}}"},"signature":"{{{Convert.ToBase64String(revocationSignature)}}}"}}
+    """);
+Assert(administrator.VerifyData(RecoveryBytes(signed.Signature), signedRecovery.Signature, HashAlgorithmName.SHA256,
+    CoordinatorRevocation.SignatureFormat), "The signed recovery representation differs from the canonical format.");
+var falseProof = administrator.SignData(RecoveryBytes(damaged), HashAlgorithmName.SHA256, CoordinatorRevocation.SignatureFormat);
+Assert(!CoordinatorRecovery.Verify(new(recovery with { Revocation = signed with { Signature = damaged } }, falseProof), administratorKey),
+    "A valid outer signature admitted a forged nested revocation.");
+var anotherPurpose = administrator.SignData(RecoveryBytes(signed.Signature, "pnt-coordinator-rollout-v1"),
+    HashAlgorithmName.SHA256, CoordinatorRevocation.SignatureFormat);
+Assert(!CoordinatorRecovery.Verify(signedRecovery with { Signature = anotherPurpose }, administratorKey),
+    "Another signing purpose was accepted as coordinator recovery.");
+
+var invalidRecovery = new[]
+{
+    recovery with { Revocation = null! },
+    recovery with { Revocation = new(null!, new byte[64]) },
+    recovery with { Revocation = CoordinatorRevocation.Sign(decision, outsider) },
+    recovery with { Cluster = otherCluster },
+    recovery with { Previous = Guid.Empty },
+    recovery with { Revision = Guid.Empty },
+    recovery with { Revision = recovery.Previous },
+    recovery with { Successor = node },
+    recovery with { Successor = otherNode.ToUpperInvariant() },
+    recovery with { SuccessorFingerprint = fingerprint },
+    recovery with { SuccessorFingerprint = otherFingerprint.ToLowerInvariant() }
+};
+foreach (var invalid in invalidRecovery)
+{
+    Assert(!CoordinatorRecovery.Verify(signedRecovery with { Decision = invalid }, administratorKey), "An invalid recovery was verified.");
+    try { CoordinatorRecovery.Sign(invalid, administrator); }
+    catch (ArgumentException) { continue; }
+    throw new Exception("The offline signer issued an invalid recovery.");
+}
+Assert(malformedKeys.All(key => !CoordinatorRecovery.Verify(signedRecovery, key)), "Recovery accepted a noncanonical key.");
+Console.WriteLine("PASS: canonical successor recovery, revision binding, domain separation, nested revocation signatures, and self-recovery rejection.");
+
 static void RejectSign(CoordinatorRevocation value, ECDsa signer)
 {
     try { CoordinatorRevocation.Sign(value, signer); }

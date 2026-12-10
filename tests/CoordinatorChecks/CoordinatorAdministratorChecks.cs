@@ -87,5 +87,80 @@ static partial class CoordinatorChecks
             !CoordinatorState.Accept(lagging, transfer) && CoordinatorState.Load(lagging)?.Configuration.AdministratorKey == key,
             "A first synchronization could not pin the key, apply the revocation and reject the untrusted tail independently");
         Console.WriteLine("PASS: one-time administrative key, legacy signature compatibility, signed propagation and revoked authority guard");
+        CheckAdministratorRecovery(directory);
+    }
+
+    static void CheckAdministratorRecovery(string directory)
+    {
+        using var owner = Certificate.Load(Path.Combine(directory, "admin-recovery-owner.pfx"));
+        using var successor = Certificate.Load(Path.Combine(directory, "admin-recovery-successor.pfx"));
+        using var witness = Certificate.Load(Path.Combine(directory, "admin-recovery-witness.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "admin-recovery-child.pfx"));
+        using var admin = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var ownerId = Certificate.Id(owner);
+        var successorId = Certificate.Id(successor);
+        var successorFingerprint = Certificate.Fingerprint(successor);
+        var childId = Certificate.Id(child);
+        var key = Convert.ToBase64String(admin.ExportSubjectPublicKeyInfo());
+        X509Certificate2[] members = [owner, successor, witness, child];
+        Store Open(string name, X509Certificate2 identity) => Create(Path.Combine(directory, name + ".db"), identity, members, ownerId, childId);
+        using var coordinator = Open("admin-recovery-owner", owner);
+        using var target = Open("admin-recovery-successor", successor);
+        using var targetClone = Open("admin-recovery-clone", successor);
+        using var observer = Open("admin-recovery-witness", witness);
+        using var dependent = Open("admin-recovery-child", child);
+        var audit = CoordinatorState.Bootstrap(coordinator, owner, Release);
+        CoordinatorState.Activate(coordinator);
+        var ready = CoordinatorState.Complete(coordinator, owner, audit.Configuration.Revision);
+        var pinned = CoordinatorState.PinAdministratorKey(coordinator, owner, ready.Configuration.Revision, key);
+        foreach (var node in new[] { target, targetClone, observer, dependent })
+        {
+            CoordinatorState.Import(node, audit, ownerId);
+            CoordinatorState.Activate(node);
+            Require(CoordinatorState.Accept(node, pinned), "Recovery fixture did not pin the cluster and administrator");
+        }
+        var current = pinned.Configuration;
+        var revoked = CoordinatorRevocation.Sign(new(current.Cluster, Guid.NewGuid(), ownerId, Certificate.Fingerprint(owner)), admin);
+        var decision = new CoordinatorRecovery(current.Cluster, current.Revision, Guid.NewGuid(), successorId, successorFingerprint, revoked);
+        var recovery = CoordinatorRecovery.Sign(decision, admin);
+        Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(target, successor, recovery),
+            "Recovery briefly granted authority without durably revoking the predecessor");
+        foreach (var node in new[] { target, targetClone, dependent })
+            Require(CoordinatorRevocations.Apply(node, [revoked]).Length == 1, "Could not apply the administrative revocation in the fixture");
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.RecoverCoordinator(dependent, child, recovery),
+            "A node that is not the assigned successor applied the recovery");
+        var assignChild = CoordinatorRecovery.Sign(decision with { Successor = childId, SuccessorFingerprint = Certificate.Fingerprint(child) }, admin);
+        Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(dependent, child, assignChild),
+            "Administrative recovery installed a dependent child as global coordinator");
+        var wrongRevision = CoordinatorRecovery.Sign(decision with { Previous = Guid.NewGuid() }, admin);
+        Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(target, successor, wrongRevision),
+            "Recovery crossed a different pinned authority revision");
+
+        var lease = new LocalCoordinatorRollout(Guid.NewGuid(), 1, current.Revision, Release, "linux-x64-debian13",
+            new string('a', 64), Release, CoordinatorRolloutRuntime.AuditUpdate, true, true);
+        target.WriteCoordinatorRolloutNode("coordinator:local-rollout", JsonSerializer.Serialize(lease, App.Json));
+        Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(target, successor, recovery),
+            "Recovery discarded the successor's audit lease");
+        target.WriteCoordinatorRolloutNode("coordinator:local-rollout", "null");
+
+        var recovered = CoordinatorState.RecoverCoordinator(target, successor, recovery);
+        Require(recovered.Configuration.Coordinator == successorId && recovered.Configuration.Previous == current.Revision &&
+            recovered.Configuration.Members.SequenceEqual(current.Members) && recovered.Certificate.Length == 0 && recovered.Signature.Length == 0 &&
+            CoordinatorState.RecoverCoordinator(target, successor, recovery).Configuration.Revision == decision.Revision &&
+            !CoordinatorState.Accept(targetClone, recovered) && !CoordinatorState.Accept(observer, recovered),
+            "Recovery required the previous node signature, rewrote the roster, replayed, or bypassed local authorization or revocation");
+        CoordinatorRevocations.Apply(observer, [revoked]);
+        var mixed = recovered with { Authority = recovered.Authority! with { AdminKeyPin = key } };
+        Require(!CoordinatorState.Accept(observer, mixed) &&
+            !CoordinatorState.Accept(observer, recovered with { Certificate = owner.RawData }) &&
+            CoordinatorState.Accept(observer, recovered), "A mixed signature envelope was accepted or signed recovery did not synchronize");
+
+        var handed = CoordinatorState.Transfer(target, successor, decision.Revision, Certificate.Id(witness));
+        Require(handed.Authority?.Steps.Any(step => step.Recovery?.Decision.Revision == decision.Revision) == true &&
+            CoordinatorState.Accept(dependent, handed) && CoordinatorState.Accept(observer, handed),
+            "A later ordinary transfer lost its administrative recovery or could not catch up through the recovery history");
+        Reject<InvalidOperationException>(() => CoordinatorState.RecoverCoordinator(target, successor, recovery),
+            "Replaying recovery could displace a later acting coordinator");
+        Console.WriteLine("PASS: administrator recovery fences the revoked coordinator, requires local activation and retains signed recovery history");
     }
 }

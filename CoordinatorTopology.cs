@@ -34,7 +34,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
     internal Message ReceiveHandoff(Message request, CoordinatorMigration migration, StorageControl? storage)
     {
         if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
-            request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null, Rollout: null } } proof ||
+            request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null, Rollout: null, Recovery: null } } proof ||
             request.Target != self || next.Coordinator != self || next.Cluster != current.Cluster ||
             next.Previous != current.Revision || request.Id != current.Coordinator ||
             request.Name != next.Revision.ToString("N") ||

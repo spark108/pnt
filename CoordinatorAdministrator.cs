@@ -34,7 +34,7 @@ internal static partial class CoordinatorState
             !Verify(incoming, out var history) || !ExtendsPinnedAuthority(pinned, history)) return null;
 
         var index = Array.FindIndex(history, state => state.AdministratorKey is not null);
-        if (index <= 0 || HasRevokedAuthority(db, pinned, history[..(index + 1)]) ||
+        if (index <= 0 || HasRevokedAuthority(db, pinned, history[..(index + 1)], proof) ||
             !MatchesLocal(db, pinned.Mode == Audit ? pinned : history[index], pinned.Mode == Audit)) return null;
         if (index == history.Length - 1) return incoming;
 
@@ -43,10 +43,10 @@ internal static partial class CoordinatorState
             new CoordinatorAuthorityProof(proof.Root, proof.Steps[..(index - 1)], AdminKeyPin: step.AdminKeyPin));
     }
 
-    static bool HasRevokedAuthority(Store db, CoordinatorConfiguration pinned, CoordinatorConfiguration[] history)
+    static bool HasRevokedAuthority(Store db, CoordinatorConfiguration pinned, CoordinatorConfiguration[] history,
+        CoordinatorAuthorityProof? proof = null)
     {
         var revoked = CoordinatorRevocations.Load(db);
-        if (revoked.Length == 0) return false;
 
         bool IsRevoked(CoordinatorConfiguration state)
         {
@@ -56,7 +56,12 @@ internal static partial class CoordinatorState
 
         if (IsRevoked(history[^1])) return true;
         for (var i = 0; i < history.Length; i++)
-            if (history[i].Sequence > pinned.Sequence && IsRevoked(history[Math.Max(0, i - 1)])) return true;
+        {
+            if (history[i].Sequence <= pinned.Sequence) continue;
+            var previousRevoked = IsRevoked(history[Math.Max(0, i - 1)]);
+            var recovery = i > 0 && proof is not null && (i <= proof.Steps.Length ? proof.Steps[i - 1].Recovery : proof.Recovery) is not null;
+            if (previousRevoked != recovery) return true;
+        }
         return false;
     }
 }
