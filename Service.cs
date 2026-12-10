@@ -235,7 +235,18 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             else await Join(peer, request);
             return;
         }
-        if(request.Type=="vpn-client") {await VpnControl.ClientRequest(db,cert,peer,request,stop.Token,tap);return;}
+        if (request.Type == "vpn-client")
+        {
+            if (Rollout is { } rollout && request.Name is "ensure" or "udp")
+            {
+                using var vpn = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, rollout.VpnToken);
+                if (rollout.ReadOnly || vpn.IsCancellationRequested)
+                    await Peer.Send(peer.Stream, new Message("error", Name: "audit-update", Error: CoordinatorRolloutRuntime.UpdatingVpn));
+                else await VpnControl.ClientRequest(db, cert, peer, request, vpn.Token, tap);
+            }
+            else await VpnControl.ClientRequest(db, cert, peer, request, stop.Token, tap);
+            return;
+        }
         var known = db.Nodes().FirstOrDefault(x => x.Id == request.Id && x.Cert == peer.RemoteFingerprint);
         if (known?.Removed == true && request.Type == "sync")
         {
@@ -311,7 +322,17 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             case "latency-open":
                 await LatencyProbe.Reply(stream,request,id,stop.Token);break;
             case "vpn-admin":
-                await VpnControl.Execute(db,cert,stream,request,stop.Token,tap);break;
+                if (Rollout is { } update && request.VpnPayload is { } payload &&
+                    JsonSerializer.Deserialize<VpnOperation>(payload, App.Json)?.Action is "ensure" or "udp")
+                {
+                    using var vpn = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, update.VpnToken);
+                    if (update.ReadOnly || vpn.IsCancellationRequested)
+                        await Peer.Send(stream, new Message("error", Name: "audit-update",
+                            Error: CoordinatorRolloutRuntime.UpdatingVpn, RequestId: request.RequestId));
+                    else await VpnControl.Execute(db, cert, stream, request, vpn.Token, tap);
+                }
+                else await VpnControl.Execute(db, cert, stream, request, stop.Token, tap);
+                break;
             case "route-info":
                 await Peer.Send(stream, new Message("route-info", id, Pings: db.Pings().ToArray(), Links: db.Links().ToArray())); break;
             case "route-search":
