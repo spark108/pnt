@@ -16,7 +16,6 @@ sudo ./pnt.sh start
 sudo ./pnt.sh stop
 sudo ./pnt.sh restart
 ./pnt.sh status
-sudo ./pnt.sh update
 ```
 
 Installation prepares the .NET 10 SDK, libmsquic, Git, SSH, PTY and firewall dependencies, publishes a self-contained binary and starts `pnt.service`. Keep the checkout: installed management commands use its installer. If address detection is wrong, set `PNT_ADVERTISE_IP` in `/etc/default/pnt` and restart before joining/initializing.
@@ -25,7 +24,6 @@ On Windows, open the source checkout in an elevated terminal:
 
 ```bat
 pnt.bat install
-pnt.bat update
 pnt.bat start
 pnt.bat stop
 pnt.bat restart
@@ -34,9 +32,9 @@ pnt.bat status
 
 The installer prepares Git/.NET, registers the automatic `PNT` service under LocalSystem and adds `pnt.cmd` to the machine PATH. Open a new terminal afterward. `npt.bat` is a compatibility script name. For old SQLite permission errors, update the checkout and run `pnt.bat repair` as administrator; identity/data are preserved.
 
-The installed CLI also provides `pnt install`, `pnt update` and `pnt update --check`. Interactive installation and updates on Debian and Windows show a full-screen progress dialog with a live log at the bottom. Redirected output streams plain text. The worker runs in the background, so closing the viewer does not cancel it. Updates fetch sources first, reload the new installer, apply its dependencies, rebuild and restart. Failed installation stages attempt rollback.
+Interactive installation and cold updates on Debian and Windows show progress and a live log. Redirected output streams plain text. The installer keeps recovery data in case an update fails.
 
-A manual update announces an event to the cluster, even for an already installed commit. Peers apply it without a loop; offline peers receive it after reconnecting. Updating nodes display `update`. Old installations need an initial local update to gain this behavior.
+In PNT 1.1.0, `pnt update` submits an update request to the cluster coordinator. `pnt update --check` checks the available Git revision. Follow the [cold migration procedure](PNT_UPDATE_PLAN.md#первый-этап-реализации-в-pnt-110) for the first transition. In this first stage the coordinator durably records requests in the `requested` state. Automatic installation from those requests is a later stage.
 
 ### Remote Debian installation
 
