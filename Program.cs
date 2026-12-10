@@ -31,7 +31,8 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
     VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null, NodePlacement[]? NodePlacements=null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorConfiguration? Coordinator = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTap? CoordinatorTapMap = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTap? CoordinatorTapMap = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation[]? CoordinatorRevocations = null);
 
 static class App
 {
@@ -122,6 +123,12 @@ static class App
             if (a is ["proxy", "tracetest", var pid]) { await ProcessNetworkTrace.Run(pid); return 0; }
             if(a is ["_prepare-access"]){LocalAccess.Prepare();return 0;}
             if(a is ["_vpn-server-setup",var selection])return await VpnServerInstaller.Setup(selection);
+            if (a is ["node", "coordinator", "revoke-sign", var cluster, var node, var fingerprint, var keyFile, var output])
+            {
+                CoordinatorAdministration.SignRevocation(cluster, node, fingerprint, keyFile, output);
+                Console.WriteLine("Сохранён подписанный отзыв PNT.");
+                return 0;
+            }
 
             if(a is ["update","--check"])return await Management.CheckUpdate();
             if (a is ["update"])
@@ -227,6 +234,8 @@ static class App
                             updateHandoff.Operation, updateHandoff.From, updateHandoff.To,
                             revision = updateHandoff.ProposedAuthority, phase = handoffPhase
                         }, Json);
+                    if (status is not null && CoordinatorRevocations.Published(db) is { } revoked)
+                        status["revoked"] = JsonSerializer.SerializeToNode(revoked.Select(value => value.Decision), Json);
                     Console.WriteLine(status?.ToJsonString(Json) ?? "null");
                 }
                 else if (coordinator is null)
@@ -283,6 +292,25 @@ static class App
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.RolloutCancelRequest,
                     Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
                 Console.WriteLine("Ожидающая передача отменена. Координатор продолжит обновление.");
+                break;
+            case ["node", "coordinator", "admin-key", "status"]:
+                Console.WriteLine(CoordinatorState.Load(db)?.Configuration.AdministratorKey is { } administratorKey
+                    ? $"Административный ключ SHA-256 {CoordinatorAdministration.Fingerprint(administratorKey)}. Отзывов узлов {CoordinatorRevocations.Load(db).Length}."
+                    : "Публичный ключ администратора ещё не закреплён.");
+                break;
+            case ["node", "coordinator", "admin-key", "set", var keyPath]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdministration.PinRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir),
+                    StoreData: JsonSerializer.SerializeToElement(CoordinatorAdministration.ReadKey(keyPath), Json)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Публичный ключ администратора закреплён. Синхронизация " + await Broadcast(db, cert) + ".");
+                break;
+            case ["node", "coordinator", "revoke", var decisionPath]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdministration.RevokeRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir),
+                    StoreData: JsonSerializer.SerializeToElement(CoordinatorAdministration.ReadRevocation(decisionPath), Json)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Подписанный отзыв сохранён. Синхронизация " + await Broadcast(db, cert) + ".");
                 break;
             case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
                 LocalAccess.DemandAdministrator();
@@ -638,7 +666,8 @@ static class App
         var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
             Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Cesium: db.Cesium(), Ftp: db.Ftp(),
             Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(),
-            NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db));
+            NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
+            CoordinatorRevocations: CoordinatorRevocations.Published(db));
         if (state is null) message = UpdateRollout.Advertise(message, db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);

@@ -28,9 +28,10 @@ static class FtpChecks
         var directory=Path.Combine(Path.GetTempPath(),"pnt-ftp-check-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(directory);
         Environment.SetEnvironmentVariable("PNT_DATA_DIR",directory);Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL","0");Environment.SetEnvironmentVariable("PNT_DISABLE_QUIC","1");
         var certs=Enumerable.Range(0,4).Select(i=>Certificate.Load(Path.Combine(directory,i+".pfx"))).ToArray();var ids=certs.Select(Certificate.Id).ToArray();var config=new FtpConfig(Guid.NewGuid().ToString("N"),true,App.Now);
+        const string cluster = "953B685F9341AA767D715102DEA86628";
         var stores=Enumerable.Range(0,4).Select(own=>
         {
-            var db=new Store(Path.Combine(directory,own+".db"));db.Set("self",ids[own]);db.Set("cluster","test");db.Set("key_hash",Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("ftp-test-password"))));db.PutFtp(config);
+            var db=new Store(Path.Combine(directory,own+".db"));db.Set("self",ids[own]);db.Set("cluster",cluster);db.Set("key_hash",Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("ftp-test-password"))));db.PutFtp(config);
             for(var i=0;i<4;i++)db.Put(new Node(ids[i],"Узел "+i,"unreachable invalid host",Certificate.Fingerprint(certs[i]),App.Now,BehindNat:i==2,Platform:App.Platform));return db;
         }).ToArray();
         var storagePath=Directory.CreateDirectory(Path.Combine(directory,"storage-node")).FullName;
@@ -484,6 +485,22 @@ static class FtpChecks
             var disabled=config with{Id=Guid.NewGuid().ToString("N"),Enabled=false,Version=App.Now+1};stores[0].PutFtp(disabled);await gateway.Refresh();Assert(gateway.ListeningPort==0,"Disabled listener remains open");
             try{var closing=await Line(secured).WaitAsync(TimeSpan.FromSeconds(3));Assert(closing.Length==0||closing.StartsWith("421"),"Unexpected disable response");if(closing.StartsWith("421"))Assert((await Line(secured).WaitAsync(TimeSpan.FromSeconds(3))).Length==0,"Disabled authenticated session remains open");}catch(IOException){}
             db.PutFtp(disabled);await Denied(async()=>{await FileService.Execute(db,new("stat",path,Settings:config.Id),null,stop.Token);},"Disabled backend retained access");
+            Environment.SetEnvironmentVariable("PNT_DISABLE_QUIC", "1");
+            await Link(0, 1); await Link(1, 2); await Link(0, 2); await Link(1, 3);
+            Routes();
+            var router = new RouteTransport(stores[0], certs[0]);
+            using (var initial = await router.Connect(ids[2], cancellation: stop.Token))
+                Assert(initial.RouteReady!.Hops!.Contains(ids[1]), "The preferred relay was unavailable before revocation.");
+            using var administrator = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var revocation = CoordinatorRevocation.Sign(new(cluster, Guid.NewGuid(), ids[1], Certificate.Fingerprint(certs[1])), administrator);
+            Assert(stores[0].RecordCoordinatorRevocations("coordinator:revocations", _ => JsonSerializer.Serialize(new[] { revocation }, App.Json)),
+                "Failed to store the signed revocation for route selection.");
+            using (var alternate = await router.Connect(ids[2], cancellation: stop.Token))
+                Assert(alternate.RouteReady!.Hops!.SequenceEqual([ids[0], ids[3], ids[2]]), "A revoked cached relay was used.");
+            var discovered = await router.Search(new Message("route-search", ids[0], Target: ids[2], Hops: [],
+                RequestId: Guid.NewGuid().ToString("N"), Deadline: App.Now + 10_000));
+            Assert(discovered.Length != 0 && discovered.All(route => !route.Contains(ids[1])), "New discovery returned a revoked relay.");
+            Console.WriteLine("PASS: cached and newly discovered PNT routes exclude the administrator-revoked relay.");
             Console.WriteLine("PASS: explicit FTPS interoperability, TLS-only auth/data, virtual nodes, Unicode, list/stat/upload/download/resume/rename/delete, SHA-256, atomic writes, stale-file rejection, relay/NAT routes, interrupted-route recovery, rate limits and disable.");
         }
         finally

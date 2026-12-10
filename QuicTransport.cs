@@ -46,10 +46,12 @@ static class QuicTransport
         token.ThrowIfCancellationRequested();
         if (!Enabled || !Supported) return null;
         var self = Certificate.Id(cert); var key = Key(self, fingerprint, port);
+        if (MultiplexPool.IsRevoked(self, fingerprint)) return null;
         var gate = gates.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(token);
         try
         {
+            if (MultiplexPool.IsRevoked(self, fingerprint)) return null;
             if (sessions.TryGetValue(key, out var current) && current.Alive)
             {
                 try { return await current.Open(token); }
@@ -78,16 +80,22 @@ static class QuicTransport
                         RemoteCertificateValidationCallback = (_, presented, _, _) => Matches(presented, fingerprint)
                     }
                 }, limit.Token);
+                if (MultiplexPool.IsRevoked(self, fingerprint)) return null;
                 var control = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, limit.Token);
                 await Peer.Send(control, new Message("quic", self, Name: handlers.ContainsKey(self) ? "service" : "client")).WaitAsync(limit.Token);
                 var reply = await Peer.Read(control).WaitAsync(limit.Token);
                 using var remote = new X509Certificate2(connection.RemoteCertificate!);
                 if (reply?.Type != "quic-ready" || reply.Id != Certificate.Id(remote)) throw new IOException("QUIC channel not authorized.");
                 var session = new Session(connection, control, self);
+                connection = null;
+                if (MultiplexPool.IsRevoked(self, fingerprint))
+                {
+                    session.Close();
+                    return null;
+                }
                 sessions[key] = session;
                 retryAfter.TryRemove(key, out _);
                 session.Start();
-                connection = null;
                 try { return await session.Open(token); }
                 catch when (!token.IsCancellationRequested) { session.Close(); throw; }
             }
@@ -111,6 +119,7 @@ static class QuicTransport
     internal static async Task<QuicListener?> Listen(X509Certificate2 cert, IPEndPoint endpoint, Func<string, string, bool> authorized, CancellationToken token)
     {
         if (!Enabled || !Supported) return null;
+        var self = Certificate.Id(cert);
         var options = new QuicServerConnectionOptions
             {
                 DefaultCloseErrorCode = 1, DefaultStreamErrorCode = 2,
@@ -125,7 +134,8 @@ static class QuicTransport
                     {
                         if (presented is null) return false;
                         using var remote = new X509Certificate2(presented);
-                        return authorized(Certificate.Id(remote), Certificate.Fingerprint(remote));
+                        var fingerprint = Certificate.Fingerprint(remote);
+                        return !MultiplexPool.IsRevoked(self, fingerprint) && authorized(Certificate.Id(remote), fingerprint);
                     }
                 }
             };
@@ -168,14 +178,21 @@ static class QuicTransport
             var remoteId = Certificate.Id(remote); var fingerprint = Certificate.Fingerprint(remote);
             var control = await connection.AcceptInboundStreamAsync(limit.Token);
             var hello = await Peer.Read(control).WaitAsync(limit.Token);
-            if (hello?.Type != "quic" || hello.Id != remoteId || hello.Name is not ("service" or "client") || !authorized(remoteId, fingerprint))
+            if (hello?.Type != "quic" || hello.Id != remoteId || hello.Name is not ("service" or "client") ||
+                MultiplexPool.IsRevoked(self, fingerprint) || !authorized(remoteId, fingerprint))
                 throw new IOException("QUIC channel not authorized.");
             observed(remoteId, connection.RemoteEndPoint.Address);
             await Peer.Send(control, new Message("quic-ready", self)).WaitAsync(limit.Token);
             var session = new Session(connection, control, self);
+            adopted = true;
+            if (MultiplexPool.IsRevoked(self, fingerprint))
+            {
+                session.Close();
+                return;
+            }
             if (hello.Name == "service")
                 sessions.AddOrUpdate(Key(self, fingerprint, ((IPEndPoint)connection.LocalEndPoint).Port), session, (_, old) => old.Alive ? old : session);
-            session.Start(); adopted = true;
+            session.Start();
         }
         catch { }
         finally { if (!adopted) { try { await connection.DisposeAsync(); } catch { } } }
@@ -189,6 +206,18 @@ static class QuicTransport
         foreach (var pair in retryAfter.Where(p => p.Key.StartsWith(self + ":", StringComparison.Ordinal))) retryAfter.TryRemove(pair.Key, out _);
     }
 
+    internal static void ClosePeer(string self, string fingerprint)
+    {
+        if (!Supported) return;
+        foreach (var pair in active)
+            if (pair.Value == self && pair.Key.Fingerprint == fingerprint) pair.Key.Close();
+        var prefix = self + ":" + fingerprint + ":";
+        foreach (var pair in sessions)
+            if (pair.Key.StartsWith(prefix, StringComparison.Ordinal)) sessions.TryRemove(pair);
+        foreach (var pair in retryAfter)
+            if (pair.Key.StartsWith(prefix, StringComparison.Ordinal)) retryAfter.TryRemove(pair);
+    }
+
     sealed class Session
     {
         readonly QuicConnection connection;
@@ -198,6 +227,7 @@ static class QuicTransport
         readonly string fingerprint, remoteId;
         int closed;
         public bool Alive => Volatile.Read(ref closed) == 0;
+        public string Fingerprint => fingerprint;
         public Session(QuicConnection connection, QuicStream control, string self)
         {
             if (!Supported) throw new PlatformNotSupportedException();

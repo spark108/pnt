@@ -537,7 +537,9 @@ sealed partial class Store : IDisposable
     {
         if (remote is not null) return remote.Call<Node?>(nameof(Resolve), id);
         var exact = Find<Node>("nodes", id);
-        return exact is { Removed: false } ? exact : Nodes().FirstOrDefault(x => !x.Removed && (x.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || x.Ip == id));
+        if (exact is { Removed: false }) return CoordinatorRevocations.Contains(this, exact) ? null : exact;
+        return Nodes().FirstOrDefault(x => !x.Removed && (x.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || x.Ip == id) &&
+            !CoordinatorRevocations.Contains(this, x));
     }
     public void Invite(Invite value)
     {

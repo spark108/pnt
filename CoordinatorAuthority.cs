@@ -8,11 +8,13 @@ internal sealed record CoordinatorPriorityMove(string Node, string After, string
 internal sealed record CoordinatorAuthorityStep(string Coordinator, Guid Revision, byte[] Certificate, byte[] Signature,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPriorityMove? Move = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorParentMove? ParentMove = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRolloutAuthority? Rollout = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRolloutAuthority? Rollout = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdminKeyPin = null);
 internal sealed record CoordinatorAuthorityProof(CoordinatorAuthorityAnchor Root, CoordinatorAuthorityStep[] Steps,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPriorityMove? Move = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorParentMove? ParentMove = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRolloutAuthority? Rollout = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRolloutAuthority? Rollout = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdminKeyPin = null);
 
 internal static partial class CoordinatorState
 {
@@ -25,7 +27,8 @@ internal static partial class CoordinatorState
         {
             var local = RequireChange(db, identity, expectedRevision, old);
             var current = local.State.Configuration;
-            if (target == current.Coordinator || !current.Members.Any(member => member.Node == target && member.Parent is null))
+            if (target == current.Coordinator || current.Members.FirstOrDefault(member => member.Node == target && member.Parent is null) is not { } successor ||
+                CoordinatorRevocations.Contains(db, target, successor.Fingerprint))
                 throw new ArgumentException("Выберите другого независимого участника или родительский узел PNT.");
             var next = NextAuthority(current, target, Guid.NewGuid());
             result = Sign(next, identity) with { Authority = AdvanceProof(local.State, null) };
@@ -65,7 +68,8 @@ internal static partial class CoordinatorState
         if (current.Revision != revision) throw new InvalidOperationException("Ревизия полномочий координатора PNT изменилась.");
         var signer = Certificate.Id(identity);
         var (_, own, _) = RequireLocalMember(db, current);
-        if (signer != current.Coordinator || own.Id != signer || own.Cert != Certificate.Fingerprint(identity))
+        if (signer != current.Coordinator || own.Id != signer || own.Cert != Certificate.Fingerprint(identity) ||
+            CoordinatorRevocations.Contains(db, own))
             throw new UnauthorizedAccessException("Изменять полномочия может только действующий координатор PNT.");
         if (CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
             throw new InvalidOperationException("Сначала завершите действующее обновление PNT.");
@@ -75,22 +79,27 @@ internal static partial class CoordinatorState
     }
 
     static CoordinatorAuthorityProof AdvanceProof(SignedCoordinatorConfiguration state, CoordinatorPriorityMove? move,
-        CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null)
+        CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null, string? adminKeyPin = null)
     {
         var current = state.Configuration;
         return state.Authority is { } existing
-            ? existing with { Move = move, ParentMove = parentMove, Rollout = rollout, Steps = [.. existing.Steps,
-                new(current.Coordinator, current.Revision, state.Certificate, state.Signature, existing.Move, existing.ParentMove, existing.Rollout)] }
-            : new(new(current, state.Certificate, state.Signature), [], move, parentMove, rollout);
+            ? existing with { Move = move, ParentMove = parentMove, Rollout = rollout, AdminKeyPin = adminKeyPin, Steps = [.. existing.Steps,
+                new(current.Coordinator, current.Revision, state.Certificate, state.Signature, existing.Move, existing.ParentMove, existing.Rollout,
+                    existing.AdminKeyPin)] }
+            : new(new(current, state.Certificate, state.Signature), [], move, parentMove, rollout, adminKeyPin);
     }
 
     static CoordinatorConfiguration NextAuthority(CoordinatorConfiguration previous, string coordinator, Guid revision) =>
         previous with { Coordinator = coordinator, Revision = revision, Previous = previous.Revision, Sequence = previous.Sequence + 1 };
 
     static CoordinatorConfiguration? BuildAuthorityStep(CoordinatorConfiguration previous, string coordinator, Guid revision,
-        CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove, CoordinatorRolloutAuthority? rollout)
+        CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove, CoordinatorRolloutAuthority? rollout, string? adminKeyPin = null)
     {
         if (!ValidNode(coordinator) || !previous.Members.Any(member => member.Node == coordinator && member.Parent is null)) return null;
+        if (adminKeyPin is not null)
+            return move is null && parentMove is null && rollout is null && previous.AdministratorKey is null && coordinator == previous.Coordinator &&
+                CoordinatorRevocation.ValidAdministratorKey(adminKeyPin)
+                ? NextAuthority(previous, coordinator, revision) with { AdministratorKey = adminKeyPin } : null;
         if (rollout is not null && (move is not null || parentMove is not null || !rollout.Valid() || coordinator == previous.Coordinator))
             return null;
         if (move is null && parentMove is null)
@@ -145,17 +154,19 @@ internal static partial class CoordinatorState
         foreach (var step in steps)
         {
             if (step is null || step.Revision == Guid.Empty || !revisions.Add(step.Revision) ||
-                BuildAuthorityStep(previous, step.Coordinator, step.Revision, step.Move, step.ParentMove, step.Rollout) is not { } next ||
-                !VerifySignature(next, members[previous.Coordinator], step.Certificate, step.Signature, step.Move, step.ParentMove, step.Rollout))
+                BuildAuthorityStep(previous, step.Coordinator, step.Revision, step.Move, step.ParentMove, step.Rollout, step.AdminKeyPin) is not { } next ||
+                !VerifySignature(next, members[previous.Coordinator], step.Certificate, step.Signature, step.Move, step.ParentMove, step.Rollout,
+                    step.AdminKeyPin))
                 return false;
             signed.Add(next);
             previous = next;
         }
         if (!revisions.Add(head.Revision) ||
-            BuildAuthorityStep(previous, head.Coordinator, head.Revision, value.Authority.Move, value.Authority.ParentMove, value.Authority.Rollout) is not { } candidate ||
+            BuildAuthorityStep(previous, head.Coordinator, head.Revision, value.Authority.Move, value.Authority.ParentMove, value.Authority.Rollout,
+                value.Authority.AdminKeyPin) is not { } candidate ||
             !SameConfiguration(candidate, head) ||
             !VerifySignature(head, members[previous.Coordinator], value.Certificate, value.Signature, value.Authority.Move,
-                value.Authority.ParentMove, value.Authority.Rollout)) return false;
+                value.Authority.ParentMove, value.Authority.Rollout, value.Authority.AdminKeyPin)) return false;
         signed.Add(head);
         history = [.. signed];
         return true;

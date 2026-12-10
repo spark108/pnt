@@ -19,6 +19,7 @@ static class TransportChecks
         using var other = Certificate.Load(Path.Combine(directory, "other.pfx"));
         var aid = Certificate.Id(a); var bid = Certificate.Id(b);
         var afp = Certificate.Fingerprint(a); var bfp = Certificate.Fingerprint(b);
+        var otherId = Certificate.Id(other); var otherFingerprint = Certificate.Fingerprint(other);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bytes = RandomNumberGenerator.GetBytes(2 * 1024 * 1024);
@@ -105,6 +106,7 @@ static class TransportChecks
         db.Set("self", aid); db.Set("cluster", "transport-check");
         db.Put(new Node(aid, "server", "127.0.0.1", afp, App.Now));
         db.Put(new Node(bid, "client", "127.0.0.2", bfp, App.Now));
+        db.Put(new Node(otherId, "other-client", "127.0.0.3", otherFingerprint, App.Now));
         var service = new Service(db, a);
         var tcp = new TcpListener(IPAddress.Loopback, 0); tcp.Start();
         port = ((IPEndPoint)tcp.LocalEndpoint).Port;
@@ -132,17 +134,33 @@ static class TransportChecks
             await Peer.Send(fallback.Stream, new Message("route-info", bid));
             Assert((await Peer.Read(fallback.Stream))?.Type == "route-info", "Fallback did not preserve the existing protocol.");
             using var upgradeStop = new CancellationTokenSource();
-            var upgradeListener = await QuicTransport.Listen(a, new IPEndPoint(IPAddress.Loopback, port), Authorized, upgradeStop.Token)
+            bool AuthorizedForUpgrade(string id, string fingerprint) => Authorized(id, fingerprint) ||
+                id == otherId && fingerprint == otherFingerprint;
+            var upgradeListener = await QuicTransport.Listen(a, new IPEndPoint(IPAddress.Loopback, port), AuthorizedForUpgrade, upgradeStop.Token)
                 ?? throw new Exception("Upgrade listener unavailable.");
-            var upgrading = QuicTransport.AcceptLoop(upgradeListener, aid, Authorized, (_, _) => { }, upgradeStop.Token);
+            var upgrading = QuicTransport.AcceptLoop(upgradeListener, aid, AuthorizedForUpgrade, (_, _) => { }, upgradeStop.Token);
             try
             {
                 Console.WriteLine("Waiting for automatic UDP retry after TCP fallback");
                 await Task.Delay(TimeSpan.FromSeconds(31));
                 using var upgraded = await Peer.Connect("127.0.0.1", afp, b, port: port);
                 Assert(upgraded.Transport == "quic", "TCP fallback prevented automatic recovery to UDP.");
+                using var goodTcp = await MultiplexPool.Connect("127.0.0.1", afp, b, default, port);
+                using var revokedTcp = await MultiplexPool.Connect("127.0.0.1", afp, other, default, port);
+                using var revokedQuic = await QuicTransport.Connect("127.0.0.1", afp, other, default, port)
+                    ?? throw new Exception("Could not establish the second QUIC session.");
+                var tcpEnding = ExpectClosed(revokedTcp);
+                var quicEnding = ExpectClosed(revokedQuic);
+                MultiplexPool.ClosePeer(aid, otherFingerprint);
+                await Task.WhenAll(tcpEnding, quicEnding);
+                Assert(await QuicTransport.Connect("127.0.0.1", afp, other, default, port) is null,
+                    "The revoked peer reopened a QUIC channel.");
+                await Peer.Send(goodTcp.Stream, new Message("route-info", bid));
+                Assert((await Peer.Read(goodTcp.Stream).WaitAsync(TimeSpan.FromSeconds(5)))?.Type == "route-info",
+                    "Closing a revoked peer also closed an unrelated TCP mux session.");
                 await Peer.Send(upgraded.Stream, new Message("route-info", bid));
-                Assert((await Peer.Read(upgraded.Stream).WaitAsync(TimeSpan.FromSeconds(5)))?.Type == "route-info", "Recovered UDP channel failed.");
+                Assert((await Peer.Read(upgraded.Stream).WaitAsync(TimeSpan.FromSeconds(5)))?.Type == "route-info",
+                    "Closing a revoked peer also closed an unrelated QUIC session.");
             }
             finally { upgradeStop.Cancel(); await upgradeListener.DisposeAsync(); await upgrading; }
         }
@@ -174,6 +192,17 @@ static class TransportChecks
         {
             live.Stop(); await serving.WaitAsync(TimeSpan.FromSeconds(10)); MultiplexPool.CloseLocal(bid);
         }
-        Console.WriteLine("PASS: UDP priority, persistent QUIC, independent streams, bulk transfer, reverse NAT, certificate pins, authorization, revocation, cancellation, TCP fallback and automatic UDP recovery.");
+        Console.WriteLine("PASS: UDP priority, persistent QUIC, independent streams, bulk transfer, reverse NAT, certificate pins, authorization, targeted TCP/QUIC revocation, cancellation, TCP fallback and automatic UDP recovery.");
+    }
+
+    static async Task ExpectClosed(Peer peer)
+    {
+        try
+        {
+            Assert(await Peer.Read(peer.Stream).WaitAsync(TimeSpan.FromSeconds(5)) is null,
+                "An open stream of a revoked peer was not closed.");
+        }
+        catch (IOException) { }
+        catch (OperationCanceledException) { }
     }
 }

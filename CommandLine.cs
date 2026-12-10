@@ -203,6 +203,13 @@ static class CommandLine
             [("inventory", "JSON-список участников, адресов SSH и платформ.")]);
         Leaf("node coordinator transfer", "Передать полномочия и действующий план обновления доступному узлу.", [("node", "ID или имя преемника.")]);
         Leaf("node coordinator cancel-transfer", "Отменить ожидающую передачу плана обновления.");
+        Group("node coordinator admin-key", "Публичный ключ администратора кластера.");
+        Leaf("node coordinator admin-key set", "Закрепить публичный ключ администратора.", [("file", "PEM-файл публичного ключа P-256.")]);
+        Leaf("node coordinator admin-key status", "Показать отпечаток закреплённого ключа администратора.");
+        Leaf("node coordinator revoke", "Применить подписанный административный отзыв узла.", [("file", "Файл отзыва.")]);
+        Leaf("node coordinator revoke-sign", "Подписать отзыв узла локально.", [("cluster", "ID кластера."), ("node", "ID узла."),
+            ("fingerprint", "Отпечаток сертификата узла SHA-256."), ("key", "PEM-файл закрытого ключа P-256."),
+            ("file", "Путь для нового JSON-файла.")]);
         Leaf("node coordinator place", "Поместить узел между соседями в таблице приоритетов.",
             [("node", "Перемещаемый узел."), ("after", "Узел с более высоким приоритетом."),
             ("before", "Узел с более низким приоритетом.")]);

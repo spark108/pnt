@@ -7,7 +7,8 @@ namespace Pnt;
 
 internal sealed record CoordinatorMember(string Node, string Fingerprint, int Priority, string? Parent);
 internal sealed record CoordinatorConfiguration(int Protocol, string Cluster, string Coordinator, string Release,
-    Guid Revision, Guid? Previous, long Sequence, string Mode, CoordinatorMember[] Members);
+    Guid Revision, Guid? Previous, long Sequence, string Mode, CoordinatorMember[] Members,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdministratorKey = null);
 internal sealed record SignedCoordinatorConfiguration(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorAuthorityProof? Authority = null);
 
@@ -104,7 +105,8 @@ internal static partial class CoordinatorState
         if (!Verify(incoming, out var history) || incoming.Configuration.Mode != Ready) return false;
         return db.ChangeCoordinatorMetadata(old =>
         {
-            if (Read(old) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history))
+            if (Read(old) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
+                HasRevokedAuthority(db, local.State.Configuration, history))
                 return null;
             if (incoming.Authority?.Rollout is not null && db.Get("self") == incoming.Configuration.Coordinator)
                 return null;
@@ -231,7 +233,8 @@ internal static partial class CoordinatorState
             !UpdateRollout.Revision(value.Release) || value.Release.Any(char.IsAsciiLetterUpper) ||
             value.Members is not { Length: > 0 and <= InitialPriority } ||
             value is not ({ Mode: Audit, Sequence: 1, Previous: null } or { Mode: Ready, Sequence: >= 2, Previous: not null }) ||
-            value.Previous == Guid.Empty || value.Previous == value.Revision) return false;
+            value.Previous == Guid.Empty || value.Previous == value.Revision ||
+            value.AdministratorKey is { } key && (value.Sequence <= 2 || !CoordinatorRevocation.ValidAdministratorKey(key))) return false;
         var byId = new Dictionary<string, CoordinatorMember>(StringComparer.Ordinal);
         var priorities = new HashSet<int>();
         foreach (var member in value.Members)
@@ -246,8 +249,10 @@ internal static partial class CoordinatorState
     }
 
     static byte[] SignedBytes(CoordinatorConfiguration configuration, CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove,
-        CoordinatorRolloutAuthority? rollout)
+        CoordinatorRolloutAuthority? rollout, string? adminKeyPin)
     {
+        if (adminKeyPin is not null)
+            return JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-admin-key-v1", Configuration = configuration, AdminKeyPin = adminKeyPin }, App.Json);
         if (rollout is not null)
             return JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-handoff-v1", Configuration = configuration, Rollout = rollout }, App.Json);
         if (parentMove is not null)
@@ -257,12 +262,13 @@ internal static partial class CoordinatorState
     }
 
     static SignedCoordinatorConfiguration Sign(CoordinatorConfiguration configuration, X509Certificate2 identity,
-        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null)
+        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null,
+        string? adminKeyPin = null)
     {
         if (!Valid(configuration)) throw new InvalidDataException("Недопустимая конфигурация координатора PNT.");
         using var sign = identity.GetECDsaPrivateKey() ??
             throw new UnauthorizedAccessException("Нет ключа подписи координатора PNT.");
-        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration, move, parentMove, rollout), HashAlgorithmName.SHA256));
+        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin), HashAlgorithmName.SHA256));
     }
 
     static bool Verify(SignedCoordinatorConfiguration? value) => Verify(value, out _);
@@ -280,7 +286,8 @@ internal static partial class CoordinatorState
     }
 
     static bool VerifySignature(CoordinatorConfiguration configuration, CoordinatorMember authority, byte[]? certificate, byte[]? signature,
-        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null)
+        CoordinatorPriorityMove? move = null, CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null,
+        string? adminKeyPin = null)
     {
         if (certificate is not { Length: > 0 and <= 4096 } || signature is not { Length: > 0 and <= 256 }) return false;
         try
@@ -289,7 +296,7 @@ internal static partial class CoordinatorState
             if (Certificate.Id(cert) != authority.Node || Certificate.Fingerprint(cert) != authority.Fingerprint)
                 return false;
             using var sign = cert.GetECDsaPublicKey();
-            return sign?.VerifyData(SignedBytes(configuration, move, parentMove, rollout), signature, HashAlgorithmName.SHA256) == true;
+            return sign?.VerifyData(SignedBytes(configuration, move, parentMove, rollout, adminKeyPin), signature, HashAlgorithmName.SHA256) == true;
         }
         catch (CryptographicException) { return false; }
     }

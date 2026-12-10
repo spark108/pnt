@@ -1,0 +1,70 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+
+namespace Pnt;
+
+sealed partial class Service
+{
+    readonly ConcurrentDictionary<RevocableTraffic, byte> revocableTraffic = new();
+
+    IDisposable TrackTraffic(Stream stream, string[] nodes)
+    {
+        var tracked = new RevocableTraffic(revocableTraffic, stream, nodes);
+        revocableTraffic.TryAdd(tracked, 0);
+        return tracked;
+    }
+
+    sealed class RevocableTraffic(ConcurrentDictionary<RevocableTraffic, byte> active, Stream stream, string[] nodes) : IDisposable
+    {
+        internal void CloseFor(string node)
+        {
+            if (nodes.Contains(node, StringComparer.Ordinal)) stream.Dispose();
+        }
+
+        public void Dispose() => active.TryRemove(this, out _);
+    }
+
+    void ApplyRevocations(IEnumerable<SignedCoordinatorRevocation> incoming)
+    {
+        foreach (var signed in CoordinatorRevocations.Apply(db, incoming))
+        {
+            var decision = signed.Decision;
+            foreach (var session in revocableTraffic.Keys)
+            {
+                try { session.CloseFor(decision.Node); }
+                catch (Exception error) when (error is ObjectDisposedException or IOException) { }
+            }
+            MultiplexPool.ClosePeer(id, decision.Fingerprint);
+        }
+    }
+
+    Message AdministerCoordinator(Message request)
+    {
+        try
+        {
+            if (Storage?.HasLocalAuthority(request.Secret) != true)
+                throw new UnauthorizedAccessException("Команда требует локальных прав администратора PNT.");
+            if (Migration?.Current?.Configuration is not { Mode: CoordinatorState.Ready } current)
+                throw new IOException("Подписанная конфигурация координатора PNT ещё не готова.");
+            if (request.Type == CoordinatorAdministration.PinRequest)
+            {
+                var key = request.StoreData?.Deserialize<string>(App.Json);
+                if (key is null) throw new ArgumentException("Укажите публичный ключ администратора.");
+                CoordinatorState.PinAdministratorKey(db, cert, current.Revision, key);
+                Migration.Refresh();
+            }
+            else
+            {
+                if (request.StoreData?.Deserialize<SignedCoordinatorRevocation>(App.Json) is not { Decision: { Node: not null } decision } signed ||
+                    db.Nodes().FirstOrDefault(node => node.Id == decision.Node) is not { } node ||
+                    !CoordinatorRevocation.Verify(signed, current.AdministratorKey, current.Cluster, node.Id, node.Cert))
+                    throw new UnauthorizedAccessException("Отзыв не подтверждён закреплённым ключом администратора для этого узла.");
+                if (node.Id == id) throw new IOException("Передайте подписанный отзыв с другого действующего узла PNT.");
+                ApplyRevocations([signed]);
+            }
+            return new Message(request.Type, Id: id);
+        }
+        catch (Exception error) when (error is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException or JsonException)
+        { return new Message(request.Type, Error: error.GetBaseException().Message); }
+    }
+}

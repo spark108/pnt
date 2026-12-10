@@ -35,8 +35,8 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         if (CoordinatorState.Load(db) is { } latest) Publish(latest);
     }
     internal bool ReadOnly => Current?.Configuration.Mode == CoordinatorState.Audit;
-    internal bool SystemWrites => Current?.Configuration.Coordinator == local && db.Self() is { Removed: false } &&
-        db.Get("left") != "1";
+    internal bool SystemWrites => Current?.Configuration.Coordinator == local && db.Self() is { Removed: false } self &&
+        db.Get("left") != "1" && !CoordinatorRevocations.Contains(db, self);
 
     internal void Start()
     {

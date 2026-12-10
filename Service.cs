@@ -8,7 +8,7 @@ using System.Text.Json;
 
 namespace Pnt;
 
-sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService, int controlPort)
+sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxyService, int controlPort)
 {
     public Service(Store db, X509Certificate2 cert, int controlPort = 442)
         : this(db, cert, new ProxyService(db, cert), controlPort) { }
@@ -58,6 +58,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     public async Task Run()
     {
         RegisterMultiplex();
+        foreach (var revocation in CoordinatorRevocations.Load(db)) MultiplexPool.ClosePeer(id, revocation.Decision.Fingerprint);
         if(db.Get("bootstrap_peer_cert") is string fp && db.Get("bootstrap_host") is string host)MultiplexPool.SetAddress(id,fp,host);
         PublishUpdateState();
         var control = new TcpListener(IPAddress.Any, ControlPort); control.Start();
@@ -151,7 +152,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     }
 
     bool QuicMember(string remote, string fingerprint) => db.Resolve(remote) is Node member && !member.Removed && member.Cert == fingerprint
-        && db.Get("left") != "1" && db.Self()?.Removed == false;
+        && db.Get("left") != "1" && db.Self() is { Removed: false } self && !CoordinatorRevocations.Contains(db, self);
     void ObserveQuic(string remote, IPAddress address)
     {
         tap.Observe(remote, address.MapToIPv4());
@@ -163,19 +164,23 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         RegisterMultiplex();
         using var peer = await Peer.Accept(socket, cert);
+        using var tracked = peer.RemoteId == id ? null : TrackTraffic(peer.Stream, [peer.RemoteId]);
+        if (CoordinatorRevocations.Contains(db, peer.RemoteId, peer.RemoteFingerprint)) return;
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
-            CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest)
+            CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest)
+                await Peer.Send(peer.Stream, AdministerCoordinator(request), stop.Token);
             else if (request.Type == CoordinatorTapRequest.Local)
             {
                 Message reply;
@@ -321,6 +326,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 await RestartTap(peer.Stream);
             return;
         }
+        if (CoordinatorRevocations.Contains(db, db.Self())) return;
         if (request.Type is "enroll" or "join")
         {
             if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
@@ -379,7 +385,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var request = await Peer.Read(stream).WaitAsync(TimeSpan.FromSeconds(20));
         if (request is null) return;
         var member = db.Resolve(remote);
-        if (member is null || member.Cert != fingerprint || request.Id != remote || db.Get("left") == "1" || db.Self()?.Removed == true)
+        if (member is null || member.Cert != fingerprint || request.Id != remote || db.Get("left") == "1" ||
+            db.Self()?.Removed == true || CoordinatorRevocations.Contains(db, db.Self()))
         {
             await Peer.Send(stream, new Message("error", Error: "Узел не состоит в активном кластере.", RequestId: request.RequestId)); return;
         }
@@ -549,6 +556,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         {
             await Peer.Send(incoming, new Message("error", Error: "Недопустимый или устаревший маршрут.", RequestId: request.RequestId)); return;
         }
+        using var tracked = TrackTraffic(incoming, path);
+        if (path.Any(node => db.Resolve(node) is null)) return;
         if (index < path.Length - 1)
         {
             var next = db.Resolve(path[index + 1])!;
@@ -564,7 +573,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         await Peer.Send(incoming, new Message("ready", Hops: path, RequestId: request.RequestId));
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
-        if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
+        if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now || path.Any(node => db.Resolve(node) is null) ||
             task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or
                 "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
@@ -610,14 +619,26 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             Web: db.Web(), Links: db.Links().ToArray(), VpnServers: db.VpnServers().ToArray(), VpnClients: db.VpnClients().ToArray(),
             Cesium: db.Cesium(), Traffic: db.Traffic().ToArray(), Ftp: db.Ftp(), VpnDevices: db.VpnDeviceSnapshot(),
             Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: db.ProxyGroupSnapshot(),
-            NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db));
+            NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
+            CoordinatorRevocations: CoordinatorRevocations.Published(db));
         return state is null ? UpdateRollout.Advertise(sync, db.Update()) : sync;
     }
 
     async Task Merge(Message m)
     {
+        if (m.CoordinatorRevocations is { Length: > 0 } revocations)
+        {
+            if (Migration is { } migration && migration.Current?.Configuration.AdministratorKey is null &&
+                CoordinatorState.AdministratorPinFromChain(db, m.Coordinator) is { } pin)
+                migration.Accept(pin, Storage);
+            ApplyRevocations(revocations);
+        }
+        if (m.Id is { } sender && db.Nodes().FirstOrDefault(node => node.Id == sender) is { } source &&
+            CoordinatorRevocations.Contains(db, source)) return;
         await db.MergeState(m, stop.Token);
         if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
+        if (m.CoordinatorRevocations is { Length: > 0 } additional)
+            ApplyRevocations(additional);
         if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);
@@ -915,6 +936,9 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             {
                 Id = id, Hops = (request.Hops ?? []).Append(id).ToArray()
             });
+            var path = route.RouteReady?.Hops ?? [request.Target];
+            using var tracked = TrackTraffic(incoming, path);
+            if (path.Any(node => db.Resolve(node) is null)) return;
             await Peer.Send(incoming, new Message("ready", Hops: route.RouteReady?.Hops));
             await CopyBoth(incoming, route.Stream);
         }

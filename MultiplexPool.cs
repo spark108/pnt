@@ -10,33 +10,46 @@ static class MultiplexPool
     static readonly ConcurrentDictionary<string, Func<Stream, string, string, Task>> handlers = new();
     static readonly ConcurrentDictionary<MultiplexSession, string> active = new();
     static readonly ConcurrentDictionary<string,string> addresses=new();
+    static readonly ConcurrentDictionary<(string Self, string Fingerprint), byte> revoked = new();
     internal static void SetAddress(string self,string fingerprint,string address)=>addresses[Key(self,fingerprint)]=address;
     internal static void Register(string self, Func<Stream, string, string, Task> handler)
     { handlers[self] = handler; QuicTransport.Register(self, handler); }
     internal static string Address(string self, string fingerprint, string fallback) => addresses.TryGetValue(Key(self, fingerprint), out var configured) ? configured : fallback;
     internal static bool IsService(string self) => handlers.ContainsKey(self);
     static string Key(string self, string fingerprint) => self + ":" + fingerprint;
+    internal static bool IsRevoked(string self, string fingerprint) => revoked.ContainsKey((self, fingerprint));
+
+    static void RequirePeer(string self, string fingerprint)
+    {
+        if (IsRevoked(self, fingerprint)) throw new IOException("Идентичность узла PNT отозвана.");
+    }
 
     public static async Task<Peer> Connect(string ip, string fingerprint, X509Certificate2 cert, CancellationToken token, int port = 442)
     {
         var self = Certificate.Id(cert); var key = Key(self, fingerprint) + (port == 442 ? "" : ":" + port);
+        RequirePeer(self, fingerprint);
         var gate = gates.GetOrAdd(key, _ => new SemaphoreSlim(1,1));
         await gate.WaitAsync(token);
         try
         {
+            RequirePeer(self, fingerprint);
             if (!sessions.TryGetValue(key, out var session) || !session.Alive)
             {
                 ip = Address(self, fingerprint, ip);
                 var raw = await Peer.ConnectRaw(ip, fingerprint, cert, token, port);
                 try
                 {
+                    RequirePeer(self, fingerprint);
                     await Peer.Send(raw.Stream, new Message("mux", self, Name: handlers.ContainsKey(self) ? "service" : "client")).WaitAsync(TimeSpan.FromSeconds(5), token);
                     var reply = await Peer.Read(raw.Stream).WaitAsync(TimeSpan.FromSeconds(5), token);
                     if (reply?.Type != "mux-ready")
                     {
+                        RequirePeer(self, fingerprint);
                         raw.Dispose();
                         // Old nodes still support the original pinned TLS protocol during rollout.
-                        return await Peer.ConnectRaw(ip, fingerprint, cert, token, port);
+                        raw = await Peer.ConnectRaw(ip, fingerprint, cert, token, port);
+                        RequirePeer(self, fingerprint);
+                        return raw;
                     }
                     session = Create(raw, self, true);
                     sessions[key] = session;
@@ -52,6 +65,7 @@ static class MultiplexPool
 
     internal static async Task Accept(Peer raw, string self, bool bidirectional)
     {
+        RequirePeer(self, raw.RemoteFingerprint);
         await Peer.Send(raw.Stream, new Message("mux-ready", self));
         var session = Create(raw, self, false);
         if (bidirectional) sessions.AddOrUpdate(Key(self, raw.RemoteFingerprint), session, (_, old) => old.Alive ? old : session);
@@ -78,7 +92,24 @@ static class MultiplexPool
         });
         active[session] = self;
         _ = session.Completion.ContinueWith(_ => active.TryRemove(session, out var ignored), TaskScheduler.Default);
+        if (IsRevoked(self, session.Fingerprint))
+        {
+            session.Close();
+            throw new IOException("Идентичность узла PNT отозвана.");
+        }
         return session;
+    }
+
+    internal static void ClosePeer(string self, string fingerprint)
+    {
+        revoked.TryAdd((self, fingerprint), 0);
+        QuicTransport.ClosePeer(self, fingerprint);
+        foreach (var pair in active)
+            if (pair.Value == self && pair.Key.Fingerprint == fingerprint) pair.Key.Close();
+        var key = Key(self, fingerprint);
+        foreach (var pair in sessions)
+            if (pair.Key == key || pair.Key.StartsWith(key + ":", StringComparison.Ordinal)) sessions.TryRemove(pair);
+        addresses.TryRemove(key, out _);
     }
 
     internal static void CloseLocal(string self)

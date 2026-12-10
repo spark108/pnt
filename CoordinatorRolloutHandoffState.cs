@@ -51,7 +51,8 @@ internal static class CoordinatorRolloutHandoffState
             var authority = CoordinatorState.HandoffState(db, identity, read(CoordinatorState.Key)).Configuration;
             var own = Certificate.Id(identity);
             if (authority.Coordinator != own || authority.Revision != expectedAuthority ||
-                authority.Coordinator == target || !authority.Members.Any(member => member.Node == target && member.Parent is null))
+                authority.Coordinator == target || authority.Members.FirstOrDefault(member => member.Node == target && member.Parent is null) is not { } successor ||
+                CoordinatorRevocations.Contains(db, target, successor.Fingerprint))
                 throw new UnauthorizedAccessException("Укажите доступного независимого участника текущего состава PNT.");
             if (read(ActivationKey) is not null)
                 throw new IOException("Преемник ещё не подтвердил предыдущую передачу обновления PNT.");
@@ -99,7 +100,7 @@ internal static class CoordinatorRolloutHandoffState
             var key = StageKey(intent.ProposedAuthority);
             var previous = Deserialize<SignedCoordinatorRolloutCheckpoint>(read(key));
             if (intent.To != Certificate.Id(identity) ||
-                !ValidCheckpoint(incoming, authority.Configuration, authority.Configuration.Revision == intent.PriorAuthority))
+                !ValidCheckpoint(db, incoming, authority.Configuration, authority.Configuration.Revision == intent.PriorAuthority))
                 throw new UnauthorizedAccessException("Контрольная точка не подписана прежним координатором PNT для этого узла.");
             var digest = Digest(incoming);
             if (previous is not null)
@@ -124,7 +125,7 @@ internal static class CoordinatorRolloutHandoffState
         if (checkpoint is not { Checkpoint.Intent: { } intent })
             throw new UnauthorizedAccessException("В контрольной точке отсутствует назначение преемника PNT.");
         var digest = Digest(checkpoint);
-        if (intent.From != Certificate.Id(identity) || !ValidCheckpoint(checkpoint, previous.Configuration,
+        if (intent.From != Certificate.Id(identity) || !ValidCheckpoint(db, checkpoint, previous.Configuration,
             previous.Configuration.Revision == intent.PriorAuthority) ||
             !ValidReceipt(staged, intent, digest, previous.Configuration, Staged))
             throw new UnauthorizedAccessException("Преемник не подтвердил сохранение контрольной точки PNT.");
@@ -172,7 +173,7 @@ internal static class CoordinatorRolloutHandoffState
 
             var checkpoint = staged.Checkpoint;
             var intent = checkpoint.Intent;
-            if (!ValidCheckpoint(staged, previous.Configuration, true) || intent.To != own)
+            if (!ValidCheckpoint(db, staged, previous.Configuration, true) || intent.To != own)
                 throw new UnauthorizedAccessException("Контрольная точка PNT относится к другой действующей ревизии.");
             if (Deserialize<CoordinatorUpdateOperation>(read(CoordinatorUpdateState.Key)) is { } existing &&
                 existing.Id != intent.Operation && existing.Created >= checkpoint.Request.Created ||
@@ -262,14 +263,15 @@ internal static class CoordinatorRolloutHandoffState
             .SetEquals(authority.Members.Select(member => member.Node));
     }
 
-    static bool ValidCheckpoint(SignedCoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration authority, bool current)
+    static bool ValidCheckpoint(Store db, SignedCoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration authority, bool current)
     {
         if (!ValidData(checkpoint.Checkpoint, authority)) return false;
         var intent = checkpoint.Checkpoint.Intent;
         if (current && (intent.From != authority.Coordinator || intent.PriorAuthority != authority.Revision)) return false;
         if (!current && (intent.To != authority.Coordinator || intent.ProposedAuthority != authority.Revision)) return false;
         var issuer = authority.Members.First(member => member.Node == intent.From);
-        return CoordinatorMigration.Verify(CheckpointBytes(checkpoint.Checkpoint), issuer.Node, issuer.Fingerprint, checkpoint.Certificate, checkpoint.Signature);
+        return !CoordinatorRevocations.Contains(db, issuer.Node, issuer.Fingerprint) &&
+            CoordinatorMigration.Verify(CheckpointBytes(checkpoint.Checkpoint), issuer.Node, issuer.Fingerprint, checkpoint.Certificate, checkpoint.Signature);
     }
 
     static bool ValidReceipt(SignedCoordinatorRolloutHandoffReceipt proof, CoordinatorRolloutHandoffIntent intent, string digest,
@@ -299,7 +301,7 @@ internal static partial class CoordinatorState
         if (Read(serialized) is not { Activated: true } state || state.State.Configuration.Mode != Ready)
             throw new InvalidOperationException("Полномочия координатора PNT не подтверждены.");
         var (_, own, _) = RequireLocalMember(db, state.State.Configuration);
-        if (own.Id != Certificate.Id(identity) || own.Cert != Certificate.Fingerprint(identity))
+        if (own.Id != Certificate.Id(identity) || own.Cert != Certificate.Fingerprint(identity) || CoordinatorRevocations.Contains(db, own))
             throw new UnauthorizedAccessException("Локальная идентичность PNT не совпадает с подписанной таблицей.");
         return state.State;
     }
@@ -318,6 +320,7 @@ internal static partial class CoordinatorState
         if (Read(serialized) is not { Activated: true } local || next.Authority?.Rollout is null ||
             next.Configuration.Previous != local.State.Configuration.Revision ||
             !Verify(next, out var history) || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
+            HasRevokedAuthority(db, local.State.Configuration, history) ||
             !MatchesLocal(db, next.Configuration, false))
             throw new UnauthorizedAccessException("Подписанная смена координатора обновления PNT не принята.");
         return local with { State = next };
