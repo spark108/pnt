@@ -15,6 +15,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
 
     public int ControlPort {get;private set;}=controlPort;
     internal CoordinatorMigration? Migration { get; init; }
+    internal CoordinatorRolloutRuntime? Rollout { get; init; }
     StorageControl? storageControl;
     internal StorageControl? Storage
     {
@@ -79,6 +80,9 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
             ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
+        var updateWork = Rollout is { } rollout && Migration is { } migration && Storage is { } updateStorage
+            ? Task.Run(() => rollout.Run(migration, updateStorage, components, routing, stop.Token))
+            : Task.CompletedTask;
         var storageWork = Storage is { } storage ?
             Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
@@ -102,6 +106,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
             await FinishMaintenance(maintenanceWork);
+            await updateWork;
             await tapWork;
             await proxyWork;
             await storageWork;
@@ -147,7 +152,8 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
-            StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or CoordinatorMigration.UpdateLocalRequest)
+            StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
+            CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
@@ -159,6 +165,20 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 var error = Migration?.RunningInAudit(request.Name, Storage) == true ? null :
                     "Служба PNT не подтвердила работу хранилища в режиме аудита.";
                 await Peer.Send(peer.Stream, new Message(CoordinatorMigration.VerifyRequest, Error: error), stop.Token);
+            }
+            else if (request.Type == CoordinatorRolloutRuntime.ResolveRequest)
+            {
+                string? error = null;
+                try
+                {
+                    if (Storage is not { } storage || !storage.HasLocalAuthority(request.Secret))
+                        throw new UnauthorizedAccessException("Подтверждение устранённого конфликта требует прав администратора PNT.");
+                    if (Rollout is null || Migration is null || string.IsNullOrWhiteSpace(request.Target))
+                        throw new IOException("Тикет обновления или узел не указан.");
+                    await Rollout.Resolve(request.Target, Migration, storage, components, routing, stop.Token);
+                }
+                catch (Exception e) when (!stop.IsCancellationRequested) { error = e.GetBaseException().Message; }
+                await Peer.Send(peer.Stream, new Message(request.Type, Error: error), stop.Token);
             }
             else if (request.Type == CoordinatorMigration.UpdateLocalRequest)
             {
@@ -265,6 +285,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         switch (request.Type)
         {
+            case CoordinatorRolloutRuntime.Request:
+                await Peer.Send(stream, Rollout is { } rollout
+                    ? await rollout.Receive(request, Migration?.Current, Storage, components, stop.Token)
+                    : new Message("error", Error: "Штатное обновление координатором недоступно.", RequestId: request.RequestId), stop.Token);
+                break;
             case CoordinatorMigration.UpdateRequest:
                 await Peer.Send(stream, Migration?.ReceiveUpdate(request) ??
                     new Message("error", Error: "Координатор PNT не назначен.", RequestId: request.RequestId), stop.Token);
@@ -389,7 +414,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or
+                "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or
+                ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
+                ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
+                CoordinatorRolloutRuntime.Request))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }

@@ -100,6 +100,8 @@ Require((await Invoke("cluster","status")).Code!=0&&executed is null,"Legacy clu
 await Invoke("node","status","--require-cluster");Require(executed!.SequenceEqual(new[]{"node","status","--require-cluster"}),"Cluster status check flag lost");
 await Invoke("node","maintenance","start");Require(executed!.SequenceEqual(new[]{"cluster","maintenance","start"}),"Maintenance worker command failed");
 await Invoke("node","update","applied","id");Require(executed!.SequenceEqual(new[]{"cluster","update","applied","id"}),"Update worker command failed");
+await Invoke("node","update","resolve","member");
+Require(executed is ["cluster","update","resolve","member"],"Administrative update recovery lost its target.");
 await Invoke("node","coordinator","status","--json");
 Require(executed is ["node","coordinator","status","--json"],"Coordinator status lost the JSON option.");
 await Invoke("node","coordinator","export","member","assignment.json");

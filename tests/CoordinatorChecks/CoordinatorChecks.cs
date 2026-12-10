@@ -19,6 +19,7 @@ static class CoordinatorChecks
         {
             await Check(temporary.FullName);
             await CheckMigration(temporary.FullName);
+            CheckRollout(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }
     }
@@ -194,7 +195,8 @@ static class CoordinatorChecks
         var ready = CoordinatorState.Complete(leading, leader, config.Revision).Configuration;
         var coordinator = new CoordinatorMigration(leading, leader);
         coordinator.Start();
-        var coordinatorService = new Service(leading, leader, 0) { Migration = coordinator };
+        var rolloutRuntime = new CoordinatorRolloutRuntime(leading, leader);
+        var coordinatorService = new Service(leading, leader, 0) { Migration = coordinator, Rollout = rolloutRuntime };
         using var followerKey = follower.GetECDsaPrivateKey()!;
         var intent = new CoordinatorUpdateIntent(Guid.NewGuid(), followerId, ready.Cluster, ready.Revision, leaderId);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-v1", Intent = intent }, App.Json);
@@ -216,6 +218,30 @@ static class CoordinatorChecks
             var repeated = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(signed));
             Require(repeated.StoreData?.Deserialize<SignedCoordinatorUpdateReceipt>(App.Json)?.Operation == reply!.Operation,
                 "A retried network request yielded another operation");
+
+            var command = new CoordinatorRolloutCommand(Guid.NewGuid(), ready.Cluster, ready.Revision, followerId, leaderId,
+                intent.Request, App.Now, "platform");
+            var forged = new SignedCoordinatorRolloutCommand(command, follower.RawData, CoordinatorMigration.Sign(
+                JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-command-v1", Command = command }, App.Json),
+                follower));
+            var denied = await ProbeThroughLoopback(coordinatorService, follower, leader,
+                new Message(CoordinatorRolloutRuntime.Request, Id: followerId, Target: leaderId,
+                    StoreData: JsonSerializer.SerializeToElement(forged, App.Json)));
+            Require(denied.Error is not null && !rolloutRuntime.ReadOnly, "A follower was accepted as a rollout coordinator");
+
+            using var cache = new ComponentCache(leading, leader, Path.Combine(directory, "test-cache"));
+            using var localStorage = new StorageControl(leaderDirectory, leaderId, leader, installationDirectory: leaderDirectory,
+                auditReadOnly: () => rolloutRuntime.ReadOnly);
+            var target = CoordinatorRelease.Target();
+            var proper = command with { Coordinator = leaderId, Verb = "install", Release = release, Target = target,
+                Digest = new string('c', 64), Attempt = Guid.NewGuid(), AttemptNumber = 1 };
+            var installProof = new SignedCoordinatorRolloutCommand(proper, leader.RawData, CoordinatorMigration.Sign(
+                JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-command-v1", Command = proper }, App.Json),
+                leader));
+            var early = await rolloutRuntime.Receive(new Message(CoordinatorRolloutRuntime.Request, Id: leaderId, Target: leaderId,
+                StoreData: JsonSerializer.SerializeToElement(installProof, App.Json)), CoordinatorState.Load(leading), localStorage, cache, default);
+            Require(early.StoreData?.Deserialize<SignedCoordinatorRolloutObservation>(App.Json)?.Observation.Phase == "waiting" &&
+                !rolloutRuntime.ReadOnly, "Installation ran without a prepared local audit lease");
         }
         finally
         {
@@ -248,6 +274,156 @@ static class CoordinatorChecks
         var reply = await RouteTransport.ReadResult(peer, task.RequestId, TimeSpan.FromSeconds(8), budget.Token);
         await handled.WaitAsync(budget.Token);
         return reply;
+    }
+
+    static void CheckRollout(string directory)
+    {
+        using var leader = Certificate.Load(Path.Combine(directory, "rollout-leader.pfx"));
+        using var parent = Certificate.Load(Path.Combine(directory, "rollout-parent.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "rollout-child.pfx"));
+        var leaderId = Certificate.Id(leader);
+        var parentId = Certificate.Id(parent);
+        var childId = Certificate.Id(child);
+        foreach (var fail in new[] { false, true })
+        {
+            var path = Path.Combine(directory, $"rollout-{fail}.db");
+            CoordinatorRolloutPlan final;
+            using (var db = Create(path, leader, [leader, parent, child], parentId, childId))
+            {
+                var audit = CoordinatorState.Bootstrap(db, leader, Release);
+                CoordinatorState.Activate(db);
+                var ready = CoordinatorState.Complete(db, leader, audit.Configuration.Revision).Configuration;
+                var operation = CoordinatorUpdateState.Accept(db, leaderId, ready.Revision, Guid.NewGuid(), leaderId);
+                var nextRelease = new string('c', 40);
+                Require(CoordinatorRolloutState.PinRelease(db, leaderId, ready.Revision, operation.Id, nextRelease) == nextRelease &&
+                    CoordinatorRolloutState.PinRelease(db, leaderId, ready.Revision, operation.Id, Release) == nextRelease &&
+                    CoordinatorRolloutState.PinnedRelease(db, operation.Id) == nextRelease,
+                    "The release target followed a changed Git candidate");
+                var members = new[] { leaderId, childId, parentId }
+                    .Select(node => new CoordinatorRolloutMember(node, "linux-x64-debian12", new string('A', 64), true, true)).ToArray();
+                Reject<InvalidOperationException>(() => CoordinatorRolloutState.Begin(db, leaderId, ready.Revision, operation.Id, Release, members),
+                    "A plan accepted a release against its persisted pin");
+                Reject<ArgumentException>(() => CoordinatorRolloutState.Begin(db, leaderId, ready.Revision, operation.Id, nextRelease, members[..2]),
+                    "A plan accepted fewer participants than its signed roster");
+                var conflicting = members.ToArray();
+                conflicting[0] = conflicting[0] with { Sha256 = new string('b', 64) };
+                Reject<ArgumentException>(() => CoordinatorRolloutState.Begin(db, leaderId, ready.Revision, operation.Id, nextRelease, conflicting),
+                    "A plan accepted different package digests for the same platform");
+                var plan = CoordinatorRolloutState.Begin(db, leaderId, ready.Revision, operation.Id, nextRelease, members);
+                Require(plan.Members.Select(member => member.Node).SequenceEqual([parentId, childId, leaderId]) &&
+                    plan.Members.All(member => !member.AuditReady && !member.Staged && member.Sha256 == new string('a', 64)),
+                    "The plan failed to freeze packages and parent-first order with the coordinator last");
+                Require(CoordinatorRolloutState.GrantNext(plan) == plan &&
+                    CoordinatorRolloutState.MarkPrepared(plan, parentId, false, true) == plan &&
+                    CoordinatorUpdateState.Load(db)?.Phase == CoordinatorRolloutState.Preparing,
+                    "An initial stage skipped the audit barrier");
+                var stale = plan;
+                void Save(CoordinatorRolloutPlan next)
+                {
+                    Require(CoordinatorRolloutState.Save(db, leaderId, plan, next), "A valid plan transition was rejected");
+                    plan = next;
+                }
+                Save(CoordinatorRolloutState.MarkPrepared(plan, parentId, true, true));
+                Require(!CoordinatorRolloutState.Save(db, leaderId, stale, CoordinatorRolloutState.MarkPrepared(stale, childId, true, true)),
+                    "A stale compare-and-set overwrote another readiness receipt");
+                Save(CoordinatorRolloutState.MarkPrepared(plan, childId, true, true));
+                Save(CoordinatorRolloutState.MarkPrepared(plan, leaderId, true, true));
+                Require(plan.Phase == CoordinatorRolloutState.Installing && CoordinatorRolloutState.Complete(plan) == plan,
+                    "The plan left installing before recorded results");
+                if (!fail)
+                {
+                    var scheduler = new CoordinatorRolloutRuntime(db, leader);
+                    var schedule = typeof(CoordinatorRolloutRuntime).GetMethod("InstallNext", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var installs = new List<Guid?>();
+                    Task<CoordinatorRolloutObservation> Install(CoordinatorRolloutMember member)
+                    {
+                        installs.Add(member.Grant);
+                        return Task.FromResult(new CoordinatorRolloutObservation("unconfirmed", null));
+                    }
+                    Task Step(CoordinatorRolloutPlan current, bool reachable)
+                    {
+                        Task<CoordinatorRolloutObservation> Check(CoordinatorRolloutMember member) =>
+                            Task.FromResult(reachable || member.Node != childId
+                                ? new CoordinatorRolloutObservation("prepared", Release, Audit: true, Prepared: true)
+                                : new CoordinatorRolloutObservation("unconfirmed", null));
+                        Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> install = Install, check = Check;
+                        return (Task)schedule.Invoke(scheduler, [current, install, check, CancellationToken.None])!;
+                    }
+                    Step(plan, reachable: false).GetAwaiter().GetResult();
+                    Require(installs.Count == 0 && CoordinatorRolloutState.Load(db)!.Members.All(member => member.Grant is null),
+                        "Scheduler granted a restart after losing the previously prepared participant");
+                    Step(plan, reachable: true).GetAwaiter().GetResult();
+                    plan = CoordinatorRolloutState.Load(db)!;
+                    Step(plan, reachable: false).GetAwaiter().GetResult();
+                    Require(installs.Count == 2 && installs[0] is not null && installs[1] == installs[0] &&
+                        CoordinatorRolloutState.Load(db)!.Members.Count(member => member.Status == CoordinatorRolloutState.Running) == 1,
+                        "An unknown installer result did not preserve its original grant");
+                }
+                Guid? previousGrant = null;
+                for (var attempt = 0; attempt < (fail ? CoordinatorRolloutState.MaxAttempts : 1); attempt++)
+                {
+                    if (!plan.Members.Any(member => member.Status == CoordinatorRolloutState.Running))
+                        Save(CoordinatorRolloutState.GrantNext(plan));
+                    var persisted = CoordinatorRolloutState.Load(db)!;
+                    var active = persisted.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
+                    Require(active.Node == parentId && active.Grant != previousGrant && active.FailedAttempts == attempt &&
+                        CoordinatorRolloutState.GrantNext(persisted) == persisted &&
+                        CoordinatorRolloutState.RecordFailure(persisted, parentId, previousGrant ?? Guid.Empty, "Late failure") == persisted,
+                        "Unknown outcome or delayed result moved the installation queue");
+                    previousGrant = active.Grant;
+                    Save(fail ? CoordinatorRolloutState.RecordFailure(plan, parentId, active.Grant!.Value, "Verified rollback")
+                        : CoordinatorRolloutState.RecordSuccess(plan, parentId, active.Grant!.Value));
+                }
+                foreach (var node in new[] { childId, leaderId })
+                {
+                    var skip = fail && node == childId;
+                    for (var attempt = 0; attempt < (skip ? CoordinatorRolloutState.MaxAttempts : 1); attempt++)
+                    {
+                        Save(CoordinatorRolloutState.GrantNext(plan));
+                        var active = plan.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
+                        Require(active.Node == node, "The next participant was granted out of order");
+                        Save(skip ? CoordinatorRolloutState.RecordFailure(plan, node, active.Grant!.Value, "Verified rollback")
+                            : CoordinatorRolloutState.RecordSuccess(plan, node, active.Grant!.Value));
+                    }
+                }
+                Require(plan.Phase == CoordinatorRolloutState.Completing && CoordinatorRolloutState.ResolveSkip(plan, parentId) == plan,
+                    "Final mode was released or a skip was resolved outside administrator audit");
+                Save(CoordinatorRolloutState.Complete(plan));
+                final = plan;
+                Require(CoordinatorRolloutState.Complete(plan) == plan &&
+                    CoordinatorUpdateState.Load(db)?.Phase == (fail ? CoordinatorRolloutState.AuditAdministrator : CoordinatorRolloutState.Ready),
+                    "The terminal rollout phase did not project to the update request");
+                var next = CoordinatorUpdateState.Accept(db, leaderId, ready.Revision, Guid.NewGuid(), leaderId);
+                Require(fail ? next.Id == operation.Id && next.Phase == CoordinatorRolloutState.AuditAdministrator &&
+                        final.Members[0] is { Status: CoordinatorRolloutState.Skipped, Error: "Verified rollback" }
+                    : next.Id != operation.Id && next.Created > operation.Created && next.Phase == CoordinatorUpdateState.Requested,
+                    "A completed plan did not enforce the next-request policy");
+                if (fail)
+                {
+                    var skipped = plan.Members[0];
+                    var unresolved = plan;
+                    Require(CoordinatorRolloutState.ResolveSkip(plan, leaderId) == plan, "An already updated node could be resolved");
+                    Save(CoordinatorRolloutState.ResolveSkip(plan, parentId));
+                    Require(plan.Phase == CoordinatorRolloutState.AuditAdministrator &&
+                        plan.Members[0] == skipped with { Status = CoordinatorRolloutState.Updated, Error = null } &&
+                        CoordinatorRolloutState.ResolveSkip(plan, parentId) == plan &&
+                        !CoordinatorRolloutState.Save(db, leaderId, unresolved, CoordinatorRolloutState.ResolveSkip(unresolved, childId)),
+                        "Recovery changed attempt evidence, removed audit prematurely or accepted a stale CAS");
+                    Save(CoordinatorRolloutState.ResolveSkip(plan, childId));
+                    Require(plan.Phase == CoordinatorRolloutState.Completing && plan.Members.All(member => member.Status == CoordinatorRolloutState.Updated),
+                        "Resolving the last conflict did not return the plan to finalization");
+                    Save(CoordinatorRolloutState.Complete(plan));
+                    Require(CoordinatorUpdateState.Load(db)?.Phase == CoordinatorRolloutState.Ready,
+                        "Confirmed administrative recovery did not restore normal update request handling");
+                    final = plan;
+                }
+            }
+            using var reloaded = new Store(path);
+            var persistedFinal = CoordinatorRolloutState.Load(reloaded)!;
+            Require(persistedFinal.Id == final.Id && persistedFinal.Phase == final.Phase &&
+                persistedFinal.Members.SequenceEqual(final.Members), "Terminal results did not survive reopening the database");
+        }
+        Console.WriteLine("PASS: rollout target pin, audit barrier, exclusive grant, safe retries and administrator recovery");
     }
 
     static Store Create(string path, X509Certificate2 local, X509Certificate2[] peers, string parent, string child)

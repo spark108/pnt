@@ -167,10 +167,11 @@ static class App
             LocalAccess.AllowGroupRead(identityPath);
             var migration = new CoordinatorMigration(local, identity);
             migration.Start();
+            var rollout = new CoordinatorRolloutRuntime(local, identity);
             using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
-                installationDirectory: InstallationDirectory, auditReadOnly: () => migration.ReadOnly,
+                installationDirectory: InstallationDirectory, auditReadOnly: () => migration.ReadOnly || rollout.ReadOnly,
                 auditSystemWrites: () => migration.SystemWrites);
-            var service = new Service(local, identity) { Storage = storage, Migration = migration };
+            var service = new Service(local, identity) { Storage = storage, Migration = migration, Rollout = rollout };
             if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(service, diagnostics);
             else await service.Run();
             return 0;
@@ -189,13 +190,15 @@ static class App
         {
             case ["node", "coordinator", "status", .. var statusOptions]:
                 var coordinator = CoordinatorState.Load(db)?.Configuration;
+                if (coordinator is not null && CoordinatorRolloutRuntime.LocalMode(db) is { } mode)
+                    coordinator = coordinator with { Mode = mode };
                 if (statusOptions.Contains("--json"))
                     Console.WriteLine(JsonSerializer.Serialize(coordinator, Json));
                 else if (coordinator is null)
                     Console.WriteLine("Переход на координаторов ещё не начат.");
                 else
                 {
-                    Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия выпуска: {coordinator.Release}.");
+                    Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия холодного перехода: {coordinator.Release}.");
                     CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
                         .OrderByDescending(member => member.Priority).Select(member => new CliCell[]
                         {
@@ -316,7 +319,21 @@ static class App
                     if (coordinated.Coordinator != me)
                         Console.WriteLine($"Состояние заявок хранится у координатора {coordinated.Coordinator}.");
                     else if (CoordinatorUpdateState.Load(db) is { } pending)
+                    {
                         Console.WriteLine($"Заявка {pending.Id:N}. Узел: {pending.RequestedBy}. Состояние: {pending.Phase}.");
+                        if (CoordinatorRolloutRuntime.Progress(db) is { } progress && progress.Operation == pending.Id)
+                            Console.WriteLine(progress.Detail);
+                        if (CoordinatorRolloutState.Load(db) is { } activePlan && activePlan.Id == pending.Id)
+                        {
+                            Console.WriteLine($"Целевая ревизия {activePlan.Release}");
+                            CliOutput.Table(["ID", "Платформа", "Аудит", "Пакет", "Состояние", "Отказы"], activePlan.Members.Select(
+                                member => new CliCell[] { member.Node, member.Target, member.AuditReady ? "да" : "—",
+                                    member.Staged ? "готов" : "—", member.Status, member.FailedAttempts.ToString() }));
+                        }
+                        if (CoordinatorRolloutRuntime.Ticket(db) is { } ticket && ticket.Operation == pending.Id)
+                            foreach (var conflict in ticket.Conflicts)
+                                Console.WriteLine($"Тикет {ticket.Operation:N}. Узел {conflict.Node}: {conflict.Error}");
+                    }
                     else Console.WriteLine("У координатора нет принятой заявки на обновление.");
                     break;
                 }
@@ -332,6 +349,12 @@ static class App
                             ? "подтверждён" : "ожидает";
                     return new CliCell[] { position.ToString(), member?.Name ?? nodeId, member?.SoftwareRevision ?? "—", state };
                 }));
+                break;
+            case ["cluster", "update", "resolve", var repaired]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorRolloutRuntime.ResolveRequest,
+                    Secret: StorageControl.ReadLocalAuthority(Dir), Target: repaired), TimeSpan.FromSeconds(35));
+                Console.WriteLine("Узел подтвердил целевую ревизию. Восстановление записано в план обновления.");
                 break;
             case ["cluster", "update", "applied", var updateId]:
                 if (updateId.Length != 32 || !updateId.All(Uri.IsHexDigit)) throw new Exception("Некорректный ID события обновления.");

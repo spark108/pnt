@@ -191,7 +191,9 @@ static class CommandLine
         Group("node maintenance", "Статус обслуживания текущего узла.");
         Leaf("node update announce", "Объявить коммит обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
         Leaf("node update applied", "Подтвердить применение обновления.", [("id", "ID события.")], dispatch:"cluster update applied");
-        Leaf("node update status", "Показать порядок волны и установленные версии.", dispatch:"cluster update status");
+        Leaf("node update status", "Показать ход обновления и состояния узлов.", dispatch:"cluster update status");
+        Leaf("node update resolve", "Подтвердить восстановление узла, который был пропущен при обновлении.",
+            [("node", "ID или имя восстановленного узла.")], dispatch:"cluster update resolve");
         Group("node coordinator", "Координатор и состояние холодного перехода.");
         Leaf("node coordinator status", "Показать режим, координатора и приоритеты узлов.", flags:["--json"]);
         Leaf("node coordinator export", "Сохранить подписанное назначение для обновляемого узла.",

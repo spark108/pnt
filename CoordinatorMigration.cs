@@ -155,7 +155,7 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
             throw new IOException("Служба PNT не вернула идентификатор заявки.");
     }
 
-    static async Task<Message> Request(X509Certificate2 identity, Message message, TimeSpan timeout, CancellationToken token = default)
+    internal static async Task<Message> Request(X509Certificate2 identity, Message message, TimeSpan timeout, CancellationToken token = default)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(timeout);
@@ -304,13 +304,13 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
     static byte[] UpdateReceiptData(CoordinatorUpdateIntent intent, CoordinatorUpdateOperation operation) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-receipt-v1", Intent = intent, Operation = operation }, App.Json);
 
-    static byte[] Sign(byte[] data, X509Certificate2 certificate)
+    internal static byte[] Sign(byte[] data, X509Certificate2 certificate)
     {
         using var key = certificate.GetECDsaPrivateKey() ?? throw new CryptographicException("Сертификат PNT не поддерживает подпись.");
         return key.SignData(data, HashAlgorithmName.SHA256);
     }
 
-    static bool Verify(byte[] data, string node, string fingerprint, byte[]? certificate, byte[]? signature)
+    internal static bool Verify(byte[] data, string node, string fingerprint, byte[]? certificate, byte[]? signature)
     {
         if (certificate is not { Length: > 0 and <= 4096 } || signature is not { Length: > 0 and <= 128 }) return false;
         try
