@@ -6,11 +6,14 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 
 namespace Pnt;
 
 static class FtpChecks
 {
+    sealed record LegacyJournalOperation(StorageJournalChange Change, byte[] Proof);
+
     static void Assert(bool value,string text){if(!value)throw new Exception(text);}
     static async Task Denied(Func<Task> action,string text){try{await action();}catch(IOException){return;}throw new Exception(text);}
     static string Portable(string path)=>OperatingSystem.IsWindows()?"/"+path.Replace(":","").Replace('\\','/'):path;
@@ -167,6 +170,76 @@ static class FtpChecks
             var a=otherStorage.UseFiles(files=>files.Stat("general","/relay.bin").Heads.Select(head=>head.Id).Order().ToArray(),stop.Token);
             var b=storage.UseFiles(files=>files.Stat("general","/relay.bin").Heads.Select(head=>head.Id).Order().ToArray(),stop.Token);
             Assert(a.Length==2 && a.SequenceEqual(b),"Concurrent versions did not converge");
+
+            const string deleteEdit = "/delete-edit.bin";
+            const string ordinaryDelete = "/ordinary-delete.bin";
+            var shared = await storage.UseFilesAsync(files => files.Write("general", deleteEdit,
+                new MemoryStream([1]), null, stop.Token), stop.Token);
+            var deletedWithoutEdit = await storage.UseFilesAsync(files => files.Write("general", ordinaryDelete,
+                new MemoryStream([2]), null, stop.Token), stop.Token);
+            await Synchronize(caller, otherStorage, ids[2], true);
+            await otherStorage.UseFilesAsync(files => files.Write("general", ordinaryDelete,
+                new MemoryStream([4]), deletedWithoutEdit.Id, stop.Token), stop.Token);
+            await Synchronize(reverse, storage, ids[0], true);
+            StorageJournalCursor Latest(StorageControl core, string author) => core.UseFiles(files => files.SnapshotFrontier(area)
+                .Single(cursor => cursor.Author == author), stop.Token);
+            StorageJournalOperation LastOperation(StorageControl core, StorageJournalCursor cursor) => core.UseFiles(files =>
+                files.SnapshotPage(area, cursor with { Sequence = cursor.Sequence - 1 }).Records.Single(), stop.Token);
+            storage.UseFiles(files =>
+            {
+                for (var index = 0; index < 4; index++) files.Mkdir("general", "/deletion-clock-" + index);
+                files.Remove("general", deleteEdit, false);
+                return true;
+            }, stop.Token);
+            var edited = await otherStorage.UseFilesAsync(files => files.Write("general", deleteEdit,
+                new MemoryStream([3, 5, 8]), shared.Id, stop.Token), stop.Token);
+            var deletion = LastOperation(storage, Latest(storage, ids[2]));
+            var edit = LastOperation(otherStorage, Latest(otherStorage, ids[0]));
+            Assert(deletion.Change.Entry?.Id == shared.File && edit.Change.Version?.Id == edited.Id &&
+                edit.Change.Clock < deletion.Change.Clock && deletion.Deletion is not null,
+                "Expected a lower-clock edit than the concurrent signed deletion");
+            var legacyDeletion = JsonSerializer.Deserialize<LegacyJournalOperation>(JsonSerializer.Serialize(deletion, App.Json), App.Json)!;
+            var oldMember = stores[0].Resolve(ids[2])!;
+            var oldKey = certs[2].RawData;
+            Assert(StorageJournal.Verify(new(legacyDeletion.Change, legacyDeletion.Proof), oldMember, oldKey),
+                "A reader that ignores the deletion sidecar cannot verify the legacy operation");
+            await Synchronize(caller, otherStorage, ids[2], true);
+            await Synchronize(reverse, storage, ids[0], true);
+
+            storage.UseFiles(files => { files.Remove("general", ordinaryDelete, false); return true; }, stop.Token);
+            var observed = LastOperation(storage, Latest(storage, ids[2]));
+            var forged = observed with { Deletion = observed.Deletion! with { Seen = [] } };
+            Assert(StorageJournal.Verify(forged, oldMember, oldKey) && !StorageJournal.VerifyDeletion(forged, oldKey),
+                "A forged causal context affected legacy verification or verified on its own");
+            var imported = otherStorage.UseFiles(files => files.Import(area, ids[2], ids[2], [forged], oldKey), stop.Token);
+            Assert(imported == 1 && LastOperation(otherStorage, observed.Change.Cursor).Deletion is null,
+                "A forged causal context was retained with the valid deletion");
+            var replay = otherStorage.UseFiles(files => files.Import(area, ids[2], ids[2], [observed, observed], oldKey), stop.Token);
+            Assert(replay == 0 && LastOperation(otherStorage, observed.Change.Cursor).Deletion is { Seen.Length: > 0 },
+                "An authenticated replay could not enrich a legacy deletion, or duplicated the base record");
+            foreach (var core in new[] { storage, otherStorage })
+            {
+                var report = core.UseFiles(files => files.ReviewConflicts(), stop.Token);
+                Assert(report.Files.Single(item => item.File == shared.File) is
+                    { Kind: "deleted-and-edited", Versions: [var kept] } && kept == edited.Id &&
+                    report.Files.All(item => item.File != deletedWithoutEdit.File),
+                    "The signed journal did not distinguish an edit racing a deletion from a plain deletion");
+                Assert(core.UseFiles(files => files.Versions("general", deleteEdit, deleted: true), stop.Token).Any(item => item.Id == edited.Id),
+                    "The edit was lost from tombstoned history");
+            }
+            using (var response = new MemoryStream())
+            {
+                await storage.Serve(response, new Message(StorageControl.Request, Secret: StorageControl.ReadLocalAuthority(storagePath),
+                    StoreData: System.Text.Json.JsonSerializer.SerializeToElement(new[] { "status" }, App.Json)), stop.Token);
+                response.Position = 0;
+                var status = (await Peer.Read(response))?.StoreData?.Deserialize<StorageStatus>(App.Json);
+                Assert(status?.Conflicts?.Files.Any(item => item.File == shared.File) == true,
+                    "Storage status RPC lost a retained edit from the conflict review");
+            }
+            var recoveredEdit = await storage.UseFilesAsync(files => files.RestoreDistributed("general", edited.Id,
+                "/recover-delete-edit.bin", reverse, stop.Token), stop.Token);
+            Assert(recoveredEdit.Size == 3, "The concurrent edit could not be recovered by version ID");
+            Console.WriteLine("PASS: routed lower-clock edit appears in Storage status, remains recoverable and uses legacy-compatible signed causality.");
 
             storage.UseFiles(files=>{files.Mkdir("general","/one");files.Mkdir("general","/two");return true;},stop.Token);
             await Synchronize(caller,otherStorage,ids[2],true);

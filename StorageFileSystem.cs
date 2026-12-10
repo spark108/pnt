@@ -347,7 +347,7 @@ internal sealed partial class StorageFileSystem
         if (!recursive && entry.Directory && meta.Children(entry.Id).Length != 0) throw new StorageDirectoryNotEmptyException();
         var removed = identity is not null ? meta.Subtree(entry) : [];
         meta.Delete(entry, recursive);
-        foreach (var item in removed) meta.RecordEntry(item with { Deleted = true }, identity);
+        meta.RecordDeletion(entry.Area, removed, identity);
     }
 
     internal StorageVersion[] Versions(string area, string path, bool deleted)

@@ -378,7 +378,7 @@ internal sealed partial class StorageControl : IDisposable
 
     static object Execute(StorageBlockStore store, StorageFileSystem files, string[] args, CancellationToken token)
     {
-        if (args is ["status"]) return store.Status() with { Areas = files.AreaStatus() };
+        if (args is ["status"]) return store.Status() with { Areas = files.AreaStatus(), Conflicts = files.ReviewConflicts() };
         if (args is ["volume", "list"]) return store.Status();
         if (args is ["volume", "balance"]) return store.BalanceMode();
         if (args is ["volume", "balance", var balance]) return files.UserMutation(() => store.SetBalanceMode(balance));
@@ -629,6 +629,19 @@ internal sealed partial class StorageControl : IDisposable
                         return new CliCell[] { area.Name, area.Blocks.ToString(), saved.ToString(), displayPercent,
                             area.UnderReplicatedBlocks.ToString() };
                     }));
+            }
+            if (args is ["status"] && status.Conflicts is { Files.Length: > 0 } conflicts)
+            {
+                Console.WriteLine();
+                CliOutput.Table(["Область", "Файл", "ID файла", "Конфликт", "Версии"], conflicts.Files.Select(file =>
+                {
+                    var reason = file.Kind == "deleted-and-edited" ? "Удаление и изменение" :
+                        file.SameContent ? "Одинаковое содержимое" : "Различающиеся версии";
+                    var versions = string.Join(", ", file.Versions);
+                    if (file.HeadCount > file.Versions.Length) versions += $" и ещё {file.HeadCount - file.Versions.Length}";
+                    return new CliCell[] { file.Area, file.Name, file.File.ToString("D"), reason, versions };
+                }));
+                if (conflicts.More) Console.WriteLine("Показаны первые 128 конфликтов PNT Storage.");
             }
         }
         else if (args is ["volume", "balance", ..])

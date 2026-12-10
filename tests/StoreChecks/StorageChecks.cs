@@ -655,6 +655,15 @@ static class StorageChecks
         var ftp = new FtpStorage(core, network);
         const string path = "/audit.bin";
         var published = await core.UseFilesAsync(files => files.Write("general", path, new MemoryStream([1, 2, 3]), null, token), token);
+        var extra = core.UseFiles(files => files.CreateArea("audit-projects", "balanced"), token);
+        core.UseFiles(files => files.SetPriority("general", path, StoragePriority.High), token);
+        var checkpoint = core.CoordinatorCheckpoint(token);
+        var checkpointAreas = System.Text.Json.JsonSerializer.Deserialize<StorageCoordinatorArea[]>(checkpoint, App.Json);
+        Require(checkpointAreas is { Length: 2 } && checkpoint == core.CoordinatorCheckpoint(token) &&
+            checkpointAreas.All(item => item.Area != StorageMetadata.SystemArea) &&
+            checkpointAreas.Single(item => item.Area == StorageMetadata.General) is { Journal.Length: > 0, Priorities.Length: > 0 } &&
+            checkpointAreas.Single(item => item.Area == extra.Id) is { Journal.Length: 0, Priorities.Length: 0 },
+            "Coordinator checkpoint mixed areas, omitted a journal or changed across identical reads.");
         var opened = core.UseFiles(files => files.Open("general", path), token);
         using var mounted = new StorageMountedFile(core, network, "general", opened, token);
         mounted.Resize(1);
@@ -838,6 +847,14 @@ static class StorageChecks
         var concurrent = await Task.WhenAll(a, b);
         Require(files.Stat("projects", path).Heads.Length == 2 && concurrent.All(version => version.Parents.SequenceEqual([original.Id])),
             "Concurrent file versions were collapsed.");
+        Require(files.ReviewConflicts().Files.Single(file => file.File == original.File) is
+            { Kind: "divergent-versions", HeadCount: 2, SameContent: false }, "Different concurrent contents were not identified.");
+        const string equalFile = "/Reports/Equal.bin";
+        var equalBase = await files.Write("projects", equalFile, new MemoryStream([1]), null, default);
+        var equalFirst = await files.Write("projects", equalFile, new MemoryStream([8, 5, 8]), equalBase.Id, default);
+        var equalOther = await files.Write("projects", equalFile, new MemoryStream([8, 5, 8]), equalBase.Id, default);
+        Require(equalFirst.Hash != equalOther.Hash && files.ReviewConflicts().Files.Single(file => file.File == equalBase.File) is
+            { HeadCount: 2, SameContent: true }, "Equivalent bytes with distinct signed manifests were mistaken for different contents.");
         Reject(() => files.Open("projects", path));
         Require(Read(pinned, payload.Length - 1, 1).SequenceEqual(new byte[] { 99 }), "Pinned version changed after publishing newer data.");
         var resolved = files.Resolve("projects", path, concurrent[0].Id, default);

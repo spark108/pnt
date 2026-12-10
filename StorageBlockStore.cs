@@ -9,7 +9,7 @@ internal record StorageVolumeStatus(Guid Id, string Node, string Path, string Di
     bool Default = false, int? Remaining = null, string? StateReason = null);
 internal record StorageStatus(StorageVolumeStatus[] Volumes, long Capacity, long Free, long MetadataReserve,
     string? DefaultVolumeError = null, StorageAreaStatus[]? Areas = null,
-    long? FreeAfterReserve = null, bool PressureDisabled = false);
+    long? FreeAfterReserve = null, bool PressureDisabled = false, StorageConflictReport? Conflicts = null);
 internal record StorageReceipt(StorageBlockId Block, Guid Volume, int Size, bool Reused);
 internal record StorageScrub(Guid Volume, int Verified, int Recovered, int Missing, int Damaged, long Quarantined);
 internal record StorageDrain(Guid Volume, int Moved, int Remaining, string? Error);

@@ -13,6 +13,10 @@ internal sealed partial class StorageMetadata
           clock INTEGER NOT NULL, body TEXT NOT NULL, proof BLOB NOT NULL,
           PRIMARY KEY(area,author,epoch,sequence)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS vfs_journal_clock ON vfs_journal(area,clock);
+        CREATE TABLE IF NOT EXISTS vfs_journal_deletions(
+          area TEXT NOT NULL, author TEXT NOT NULL, epoch TEXT NOT NULL, sequence INTEGER NOT NULL, context TEXT NOT NULL,
+          PRIMARY KEY(area,author,epoch,sequence),
+          FOREIGN KEY(area,author,epoch,sequence) REFERENCES vfs_journal(area,author,epoch,sequence) ON DELETE CASCADE) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS vfs_peer_sync(
           node TEXT NOT NULL, area TEXT NOT NULL REFERENCES vfs_areas(id) ON DELETE CASCADE,
           PRIMARY KEY(node,area)) WITHOUT ROWID;
@@ -69,10 +73,11 @@ internal sealed partial class StorageMetadata
     internal StorageJournalPage JournalPage(Guid area, StorageJournalCursor cursor)
     {
         var records = Read("""
-            SELECT body,proof FROM vfs_journal WHERE area=$area AND author=$author AND epoch=$epoch AND sequence>$after
-            ORDER BY sequence LIMIT $limit
+            SELECT j.body,j.proof,d.context FROM vfs_journal j LEFT JOIN vfs_journal_deletions d USING(area,author,epoch,sequence)
+            WHERE j.area=$area AND j.author=$author AND j.epoch=$epoch AND j.sequence>$after ORDER BY j.sequence LIMIT $limit
             """, row => new StorageJournalOperation(JsonSerializer.Deserialize<StorageJournalChange>(row.GetString(0), App.Json)!,
-                (byte[])row.GetValue(1)), ("$area", Id(area)), ("$author", cursor.Author), ("$epoch", Id(cursor.Epoch)),
+                (byte[])row.GetValue(1), row.IsDBNull(2) ? null : JsonSerializer.Deserialize<StorageJournalDeletion>(row.GetString(2), App.Json)),
+            ("$area", Id(area)), ("$author", cursor.Author), ("$epoch", Id(cursor.Epoch)),
             ("$after", cursor.Sequence), ("$limit", StorageJournal.Page)).ToArray();
         var keys = new Dictionary<string, byte[]>();
         if (records.Length != 0)
@@ -97,14 +102,16 @@ internal sealed partial class StorageMetadata
     }
 
     StorageJournalChange Append(Guid area, X509Certificate2 certificate, StorageEntry? entry = null,
-        StorageVersion? version = null, Guid? partsVersion = null, StorageExtent[]? parts = null)
+        StorageVersion? version = null, Guid? partsVersion = null, StorageExtent[]? parts = null, StorageJournalCursor[]? seen = null)
     {
         var author = Certificate.Id(certificate);
         var cursor = new StorageJournalCursor(author, JournalEpoch(author), 0);
         using var clock = Query("SELECT coalesce(max(clock),0) FROM vfs_journal WHERE area=$area", ("$area", Id(area)));
         var change = new StorageJournalChange(area, cursor with { Sequence = checked(Frontier(area, cursor) + 1) },
             checked((long)clock.ExecuteScalar()! + 1), entry, version, partsVersion, parts);
-        JournalInsert(StorageJournal.Sign(change, certificate), certificate.RawData);
+        var operation = StorageJournal.Sign(change, certificate, seen);
+        JournalInsert(operation, certificate.RawData);
+        if (operation.Deletion is not null) InsertDeletionContext(operation);
         return change;
     }
 
@@ -117,11 +124,29 @@ internal sealed partial class StorageMetadata
         return Guid.ParseExact((string)epochCommand.ExecuteScalar()!, "N");
     }
 
-    internal void RecordEntry(StorageEntry entry, X509Certificate2? certificate)
+    internal void RecordEntry(StorageEntry entry, X509Certificate2? certificate, StorageJournalCursor[]? seen = null)
     {
         if (certificate is null || entry.Parent is null || entry.Area == SystemArea) return;
-        var change = Append(entry.Area, certificate, entry: entry);
+        var change = Append(entry.Area, certificate, entry: entry, seen: seen);
         SetIntent(entry, change);
+    }
+
+    internal void RecordDeletion(Guid area, StorageEntry[] entries, X509Certificate2? certificate)
+    {
+        if (certificate is null || area == SystemArea || entries.Length == 0) return;
+        var streams = entries.Any(entry => !entry.Directory) ? Streams(area) : [];
+        var seen = streams.Length <= StorageJournal.DeletionStreamLimit ? streams : null;
+        foreach (var entry in entries)
+            RecordEntry(entry with { Deleted = true }, certificate, entry.Directory ? null : seen);
+    }
+
+    void InsertDeletionContext(StorageJournalOperation operation)
+    {
+        var change = operation.Change;
+        var cursor = change.Cursor;
+        Execute("INSERT OR IGNORE INTO vfs_journal_deletions(area,author,epoch,sequence,context) VALUES($area,$author,$epoch,$seq,$context)",
+            ("$area", Id(change.Area)), ("$author", cursor.Author), ("$epoch", Id(cursor.Epoch)), ("$seq", cursor.Sequence),
+            ("$context", JsonSerializer.Serialize(operation.Deletion, App.Json)));
     }
 
     internal void BootstrapJournal(X509Certificate2? identity)
@@ -191,6 +216,7 @@ internal sealed partial class StorageMetadata
                     ("$area", Id(area)), ("$author", cursor.Author), ("$epoch", Id(cursor.Epoch)), ("$seq", cursor.Sequence));
                 if ((string?)existing.ExecuteScalar() != JsonSerializer.Serialize(change, App.Json))
                     throw new InvalidDataException("Различные операции используют одну позицию журнала Storage.");
+                if (StorageJournal.VerifyDeletion(record, key)) InsertDeletionContext(record);
                 continue;
             }
             if (cursor.Sequence != sequence + 1) throw new InvalidDataException("Пропуск в журнале Storage.");
@@ -213,6 +239,7 @@ internal sealed partial class StorageMetadata
                 default: throw new InvalidDataException("Неизвестный формат операции журнала Storage.");
             }
             JournalInsert(record, key);
+            if (StorageJournal.VerifyDeletion(record, key)) InsertDeletionContext(record);
             imported++;
         }
         if (treeChanged) ReconcileTree(area);
