@@ -1,4 +1,5 @@
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 
 namespace Pnt;
 
@@ -56,14 +57,25 @@ static class NodeManagement
         }
 
         LocalAccess.DemandAdministrator();
-        var changed = (scope, args) switch
+        var edit = (scope, args) switch
         {
-            ("parent", ["set", var parent, .. var child]) => db.ChangeNodePlacement(Resolve(child.FirstOrDefault()).Id, Resolve(parent).Id),
-            ("parent", ["clear", .. var child]) => db.ChangeNodePlacement(Resolve(child.FirstOrDefault()).Id, null),
-            ("children", ["add", var child, .. var parent]) => db.ChangeNodePlacement(Resolve(child).Id, Resolve(parent.FirstOrDefault()).Id),
-            ("children", ["remove", var child, .. var parent]) => db.ChangeNodePlacement(Resolve(child).Id, null, Resolve(parent.FirstOrDefault()).Id),
+            ("parent", ["set", var parent, .. var child]) => new CoordinatorParentEdit(Resolve(child.FirstOrDefault()).Id, Resolve(parent).Id, null),
+            ("parent", ["clear", .. var child]) => new CoordinatorParentEdit(Resolve(child.FirstOrDefault()).Id, null, null),
+            ("children", ["add", var child, .. var parent]) => new CoordinatorParentEdit(Resolve(child).Id, Resolve(parent.FirstOrDefault()).Id, null),
+            ("children", ["remove", var child, .. var parent]) => new CoordinatorParentEdit(Resolve(child).Id, null, Resolve(parent.FirstOrDefault()).Id),
             _ => throw new ArgumentException("Укажите pnt node parent или pnt node children.")
         };
+        var mode = CoordinatorState.Load(db)?.Configuration.Mode;
+        if (mode == CoordinatorState.Audit) throw new IOException("Изменение связей размещения приостановлено на время холодного перехода PNT.");
+        bool changed;
+        if (mode == CoordinatorState.Ready)
+        {
+            var request = new Message(CoordinatorTopology.LocalPlacementRequest, Secret: StorageControl.ReadLocalAuthority(App.Dir),
+                StoreData: JsonSerializer.SerializeToElement(edit, App.Json));
+            var reply = await CoordinatorMigration.Request(cert, request, TimeSpan.FromSeconds(35));
+            changed = reply.StoreData?.Deserialize<bool>(App.Json) ?? throw new IOException("Координатор не подтвердил связь размещения.");
+        }
+        else changed = db.ChangeNodePlacement(edit.Child, edit.Parent, edit.ExpectedParent);
         if (changed) Console.WriteLine("Связь размещения сохранена. Узлов получило обновление: " + await App.Broadcast(db, cert) + ".");
         else Console.WriteLine("Связь размещения уже в требуемом состоянии.");
     }

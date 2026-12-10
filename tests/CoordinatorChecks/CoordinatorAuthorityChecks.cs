@@ -1,0 +1,247 @@
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace Pnt;
+
+static partial class CoordinatorChecks
+{
+    static void CheckAuthority(string directory)
+    {
+        using var first = Certificate.Load(Path.Combine(directory, "authority-first.pfx"));
+        using var second = Certificate.Load(Path.Combine(directory, "authority-second.pfx"));
+        using var third = Certificate.Load(Path.Combine(directory, "authority-third.pfx"));
+        using var last = Certificate.Load(Path.Combine(directory, "authority-last.pfx"));
+        var firstId = Certificate.Id(first);
+        var secondId = Certificate.Id(second);
+        var thirdId = Certificate.Id(third);
+        var lastId = Certificate.Id(last);
+        X509Certificate2[] peers = [first, second, third, last];
+        using var leader = Create(Path.Combine(directory, "authority-first.db"), first, peers, firstId, lastId);
+        using var successor = Create(Path.Combine(directory, "authority-second.db"), second, peers, firstId, lastId);
+        using var future = Create(Path.Combine(directory, "authority-third.db"), third, peers, firstId, lastId);
+        using var catchup = Create(Path.Combine(directory, "authority-last.db"), last, peers, firstId, lastId);
+        var audit = CoordinatorState.Bootstrap(leader, first, Release);
+        CoordinatorState.Activate(leader);
+        foreach (var member in new[] { successor, future, catchup })
+        {
+            CoordinatorState.Import(member, audit, firstId);
+            CoordinatorState.Activate(member);
+        }
+        var ready = CoordinatorState.Complete(leader, first, audit.Configuration.Revision);
+        Require(!JsonSerializer.Serialize(ready, App.Json).Contains("\"authority\"", StringComparison.Ordinal),
+            "Cold signatures and assignment serialization unexpectedly changed");
+        Require(CoordinatorState.Accept(successor, ready) && CoordinatorState.Accept(future, ready), "Ready authority was not pinned");
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.Transfer(successor, second, ready.Configuration.Revision, thirdId),
+            "A lower-priority member could appoint itself or someone else");
+        Reject<InvalidOperationException>(() => CoordinatorState.Transfer(leader, first, Guid.NewGuid(), secondId),
+            "A stale transfer request could replace authority");
+        var transferred = CoordinatorState.Transfer(leader, first, ready.Configuration.Revision, secondId);
+        Require(transferred.Configuration.Coordinator == secondId && transferred.Configuration.Members.SequenceEqual(ready.Configuration.Members) &&
+            transferred.Configuration.Previous == ready.Configuration.Revision && transferred.Configuration.Sequence == 3 &&
+            CoordinatorState.Load(leader)?.Configuration.Coordinator == secondId,
+            "A handoff changed priorities or failed to durably revoke the previous local role");
+        Reject<UnauthorizedAccessException>(() => CoordinatorUpdateState.Accept(leader, firstId, transferred.Configuration.Revision, Guid.NewGuid(), firstId),
+            "The previous coordinator could still accept global work");
+        var impostor = Sign(transferred.Configuration, second) with { Authority = transferred.Authority };
+        Require(!CoordinatorState.Accept(successor, impostor), "A self-signed successor was accepted");
+        Require(CoordinatorState.Accept(successor, transferred) && !CoordinatorState.Accept(successor, transferred),
+            "A valid award of authority was ignored or could be replayed");
+        var latest = CoordinatorState.Transfer(successor, second, transferred.Configuration.Revision, thirdId);
+        Require(latest.Configuration.Sequence == 4 && latest.Configuration.Coordinator == thirdId &&
+            latest.Authority is { Steps: [{ Coordinator: var intermediate }] } && intermediate == secondId,
+            "The next handoff lost its predecessor chain");
+        var broken = latest with
+        {
+            Authority = latest.Authority! with { Steps = [latest.Authority.Steps[0] with { Revision = Guid.NewGuid() }] }
+        };
+        Require(!CoordinatorState.Accept(future, broken) && CoordinatorState.Accept(future, latest) &&
+            !CoordinatorState.Accept(future, transferred) && CoordinatorState.Accept(catchup, latest),
+            "A damaged chain was accepted or an offline node could not catch up through signed history");
+        Require(CoordinatorUpdateState.Accept(future, thirdId, latest.Configuration.Revision, Guid.NewGuid(), thirdId).Phase ==
+            CoordinatorUpdateState.Requested, "The new authority could not accept an update request");
+        Reject<InvalidOperationException>(() => CoordinatorState.Transfer(future, third, latest.Configuration.Revision, firstId),
+            "An active plan could lose its coordinator");
+        Console.WriteLine("PASS: signed coordinator transfer, prior authority fencing, chain catch-up and active update interlock");
+        CheckSignedParents(directory);
+    }
+
+    static void CheckSignedParents(string directory)
+    {
+        using var leader = Certificate.Load(Path.Combine(directory, "place-leader.pfx"));
+        using var previousParent = Certificate.Load(Path.Combine(directory, "place-parent.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "place-child.pfx"));
+        using var follower = Certificate.Load(Path.Combine(directory, "place-follower.pfx"));
+        var leaderId = Certificate.Id(leader);
+        var parentId = Certificate.Id(previousParent);
+        var childId = Certificate.Id(child);
+        var followerId = Certificate.Id(follower);
+        X509Certificate2[] peers = [leader, previousParent, child, follower];
+        using var coordinator = Create(Path.Combine(directory, "place-leader.db"), leader, peers, parentId, childId);
+        using var member = Create(Path.Combine(directory, "place-follower.db"), follower, peers, parentId, childId);
+        var audit = CoordinatorState.Bootstrap(coordinator, leader, Release);
+        CoordinatorState.Activate(coordinator);
+        CoordinatorState.Import(member, audit, leaderId);
+        CoordinatorState.Activate(member);
+        Require(member.NodePlacements().Single(link => link.Child == childId).Parent == parentId, "Audit did not use its frozen placement");
+        Reject<UnauthorizedAccessException>(() => member.ChangeNodePlacement(childId, leaderId), "The audit topology could be rewritten locally");
+        var ready = CoordinatorState.Complete(coordinator, leader, audit.Configuration.Revision);
+        var revision = ready.Configuration.Revision;
+        Require(CoordinatorState.PlaceParent(coordinator, leader, revision, childId, parentId).Configuration.Revision == revision,
+            "Reapplying the same parent advanced authority history");
+        Reject<ArgumentException>(() => CoordinatorState.PlaceParent(coordinator, leader, revision, parentId, childId),
+            "The previous child could become its ancestor and form a cycle");
+        Reject<ArgumentException>(() => CoordinatorState.PlaceParent(coordinator, leader, revision, leaderId, parentId),
+            "The acting coordinator could become a child");
+        var moved = CoordinatorState.PlaceParent(coordinator, leader, revision, childId, leaderId);
+        Require(moved.Authority?.ParentMove == new CoordinatorParentMove(childId, leaderId) &&
+            moved.Configuration.Coordinator == leaderId &&
+            moved.Configuration.Members.Select(node => node.Priority).SequenceEqual(ready.Configuration.Members.Select(node => node.Priority)),
+            "A placement change was not recorded independently of ranking and authority");
+        var tampered = moved with { Authority = moved.Authority! with { ParentMove = new(childId, null) } };
+        Require(!CoordinatorState.Accept(member, tampered) && CoordinatorState.Accept(member, moved) &&
+            NodePlacement.FailureDomains(member.NodePlacements())[childId] == leaderId,
+            "An offline member accepted a tampered move or failed to catch up from audit");
+        Reject<UnauthorizedAccessException>(() => member.ChangeNodePlacement(childId, parentId),
+            "Legacy placement command changed the ready topology");
+        member.MergeState(new Message("sync", parentId, NodePlacements: [new NodePlacement(childId, parentId, App.Now + 10_000)]))
+            .GetAwaiter().GetResult();
+        Require(member.NodePlacements().Single(link => link.Child == childId).Parent == leaderId,
+            "A newer raw placement overrode the signed table");
+        var detached = CoordinatorState.PlaceParent(coordinator, leader, moved.Configuration.Revision, childId, null);
+        var handoff = CoordinatorState.Transfer(coordinator, leader, detached.Configuration.Revision, followerId);
+        Require(CoordinatorState.Accept(member, handoff) && !CoordinatorState.Accept(member, moved) &&
+            member.NodePlacements().All(link => link.Child != childId) &&
+            handoff.Authority?.Steps.Any(step => step.ParentMove == new CoordinatorParentMove(childId, null)) == true,
+            "Authority history could not replay signed detachment or revert to raw placement");
+        var current = handoff.Configuration;
+        Reject<ArgumentException>(() => CoordinatorState.PlaceParent(member, follower, current.Revision, followerId, leaderId),
+            "A coordinator with a higher-ranked potential parent could become dependent");
+        var dependent = current with
+        {
+            Revision = Guid.NewGuid(), Previous = current.Revision, Sequence = current.Sequence + 1,
+            Members = current.Members.Select(node => node.Node == followerId ? node with { Parent = leaderId } : node).ToArray()
+        };
+        var parentMove = new CoordinatorParentMove(followerId, leaderId);
+        var data = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Purpose = "pnt-coordinator-placement-v1", Configuration = dependent, ParentMove = parentMove
+        }, App.Json);
+        var claimed = new SignedCoordinatorConfiguration(dependent, follower.RawData, CoordinatorMigration.Sign(data, follower),
+            handoff.Authority! with
+            {
+                ParentMove = parentMove,
+                Steps = [.. handoff.Authority.Steps, new(current.Coordinator, current.Revision, handoff.Certificate, handoff.Signature)]
+            });
+        Require(!CoordinatorState.Accept(member, claimed), "Valid cryptography bypassed the acting coordinator's placement constraint");
+        Console.WriteLine("PASS: authenticated parent moves, protected audit placement, signed geometry and replay checks");
+    }
+
+    static void CheckCoordinatorPriorities(string directory)
+    {
+        using var first = Certificate.Load(Path.Combine(directory, "rank-first.pfx"));
+        using var parent = Certificate.Load(Path.Combine(directory, "rank-parent.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "rank-child.pfx"));
+        using var other = Certificate.Load(Path.Combine(directory, "rank-other.pfx"));
+        using var last = Certificate.Load(Path.Combine(directory, "rank-last.pfx"));
+        var firstId = Certificate.Id(first);
+        var parentId = Certificate.Id(parent);
+        var childId = Certificate.Id(child);
+        var otherId = Certificate.Id(other);
+        var lastId = Certificate.Id(last);
+        X509Certificate2[] peers = [first, parent, child, other, last];
+        using var leader = Create(Path.Combine(directory, "rank-first.db"), first, peers, parentId, childId);
+        using var follower = Create(Path.Combine(directory, "rank-last.db"), last, peers, parentId, childId);
+        var prepared = CoordinatorState.Bootstrap(leader, first, Release);
+        var byNode = prepared.Configuration.Members.ToDictionary(member => member.Node);
+        string[] layout = [firstId, parentId, childId, otherId, lastId];
+        // Model occupied adjacent priorities to exercise shifting beyond the initial maximum.
+        var dense = Sign(prepared.Configuration with
+        {
+            Members = layout.Select((node, index) => byNode[node] with { Priority = 1000 - index }).ToArray()
+        }, first);
+        Require(CoordinatorState.RollbackUnstarted(leader, Release), "Could not arrange a dense test baseline");
+        CoordinatorState.Import(leader, dense, firstId);
+        CoordinatorState.Import(follower, dense, firstId);
+        CoordinatorState.Activate(leader);
+        CoordinatorState.Activate(follower);
+        var ready = CoordinatorState.Complete(leader, first, dense.Configuration.Revision);
+        var previous = ready.Configuration.Revision;
+        Reject<ArgumentException>(() => CoordinatorState.Place(leader, first, previous, parentId, childId, otherId),
+            "Ranking allowed a parent to move below its child");
+        Reject<ArgumentException>(() => CoordinatorState.Place(leader, first, previous, lastId, firstId, childId),
+            "Ranking allowed nonadjacent anchors");
+        var reordered = CoordinatorState.Place(leader, first, previous, lastId, firstId, parentId);
+        var ranks = reordered.Configuration.Members;
+        Require(reordered.Configuration.Coordinator == firstId && ranks.Select(member => member.Node)
+                .SequenceEqual([firstId, lastId, parentId, childId, otherId]) &&
+            ranks.Select(member => member.Priority).SequenceEqual([1001, 1000, 999, 998, 997]),
+            "Ranking lost a priority, changed authority or moved unrelated members");
+        Require(CoordinatorState.Place(leader, first, reordered.Configuration.Revision, lastId, firstId, parentId)
+            .Configuration.Revision == reordered.Configuration.Revision, "A rank no-op advanced authority history");
+        var forged = reordered with { Authority = reordered.Authority! with { Move = new(lastId, childId, otherId) } };
+        Require(!CoordinatorState.Accept(follower, forged), "A changed rank payload could replay a signed table");
+        var transfer = CoordinatorState.Transfer(leader, first, reordered.Configuration.Revision, lastId);
+        Require(CoordinatorState.Accept(follower, transfer) && CoordinatorState.Load(follower)?.Configuration is { } adopted &&
+            adopted.Coordinator == lastId && adopted.Members.SequenceEqual(ranks) && transfer.Authority?.Steps[0].Move is not null,
+            "A later handoff discarded the signed priority change or could not catch up from audit");
+        Console.WriteLine("PASS: signed rank placement, minimal priority shift, hierarchy and mixed authority history");
+    }
+
+    static void CheckPartitionAuthority(string directory)
+    {
+        using var owner = Certificate.Load(Path.Combine(directory, "partition-owner.pfx"));
+        using var parent = Certificate.Load(Path.Combine(directory, "partition-parent.pfx"));
+        using var child = Certificate.Load(Path.Combine(directory, "partition-child.pfx"));
+        var ownerId = Certificate.Id(owner);
+        var parentId = Certificate.Id(parent);
+        var childId = Certificate.Id(child);
+        X509Certificate2[] peers = [owner, parent, child];
+        using var global = Create(Path.Combine(directory, "partition-owner.db"), owner, peers, parentId, childId);
+        using var isolated = Create(Path.Combine(directory, "partition-child.db"), child, peers, parentId, childId);
+        var audit = CoordinatorState.Bootstrap(global, owner, Release);
+        CoordinatorState.Activate(global);
+        CoordinatorState.Import(isolated, audit, ownerId);
+        CoordinatorState.Activate(isolated);
+        Require(CoordinatorPartitionState.Observe(isolated, child, [childId]) is null, "An audit participant elected local authority");
+        var ready = CoordinatorState.Complete(global, owner, audit.Configuration.Revision);
+        Require(CoordinatorState.Accept(isolated, ready), "The participant did not adopt signed baseline");
+        Require(CoordinatorPartitionState.Observe(isolated, child, [childId, ownerId]) is null,
+            "A reachable authority was displaced");
+        var original = CoordinatorPartitionState.Observe(isolated, child, [childId], "inventory-before-split")!;
+        var revision = ready.Configuration.Revision;
+        Require(original.Observation.Candidate == childId && original.Observation.Revision == revision &&
+            CoordinatorPartitionState.Verify(global, original) && !CoordinatorPartitionState.Clear(isolated, original.Observation.Id),
+            "A one-node segment did not acquire a verified local role, or its active snapshot could be discarded");
+        Reject<UnauthorizedAccessException>(() => CoordinatorUpdateState.Accept(isolated, childId, revision, Guid.NewGuid(), childId),
+            "A partition election conferred global update authority");
+        var extended = CoordinatorPartitionState.Observe(isolated, child, [parentId, childId], "later-inventory")!;
+        Require(extended.Observation.Candidate == parentId && extended.Observation.Id == original.Observation.Id &&
+            extended.Observation.Started == original.Observation.Started && extended.Observation.StorageSnapshot == "inventory-before-split" &&
+            CoordinatorPartitionState.Load(isolated)?.Observation.Candidate == parentId && CoordinatorPartitionState.Verify(global, extended),
+            "A returning parent did not take local precedence or the pre-split journal point changed");
+        Require(!CoordinatorPartitionState.Verify(global, extended with { Observation = extended.Observation with { Candidate = childId } }) &&
+            CoordinatorState.Load(isolated)?.Configuration.Revision == revision,
+            "A forged local chair was accepted or partition observation mutated global authority");
+        Require(CoordinatorPartitionState.Observe(isolated, child, [childId, parentId, ownerId]) is null &&
+            CoordinatorPartitionState.Load(isolated) is null &&
+            CoordinatorPartitionState.Snapshot(isolated)?.Observation.Id == original.Observation.Id &&
+            !CoordinatorPartitionState.Clear(isolated, Guid.NewGuid()),
+            "Reconnection did not stop local authority and retain a snapshot until explicit reconciliation");
+        var transfer = CoordinatorState.Transfer(global, owner, revision, parentId);
+        var nextRevision = transfer.Configuration.Revision;
+        Require(CoordinatorState.Accept(isolated, transfer) &&
+            CoordinatorPartitionState.Observe(isolated, child, [childId], expectedRevision: revision) is null,
+            "Stale reachability evidence promoted a partition under different authority");
+        var fresh = CoordinatorPartitionState.Observe(isolated, child, [childId], "second-inventory", nextRevision)!;
+        Require(fresh.Observation.Revision == nextRevision && fresh.Observation.Id != original.Observation.Id &&
+            fresh.Observation.StorageSnapshot == "second-inventory" &&
+            CoordinatorPartitionState.Snapshot(isolated)?.Observation.Id == original.Observation.Id,
+            "A new outage displaced an unacknowledged snapshot or preserved the obsolete authority");
+        CoordinatorPartitionState.Observe(isolated, child, [childId, parentId], expectedRevision: nextRevision);
+        Require(!CoordinatorPartitionState.Clear(isolated, fresh.Observation.Id) &&
+            CoordinatorPartitionState.Clear(isolated, original.Observation.Id) &&
+            CoordinatorPartitionState.Clear(isolated, fresh.Observation.Id),
+            "Signed outage snapshots were not acknowledged independently in order");
+        Console.WriteLine("PASS: quorum-free scoped election, parent precedence and durable pre-split snapshot");
+    }
+}

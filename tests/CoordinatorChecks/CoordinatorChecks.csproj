@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="../../*.cs"/>
     <Compile Include="CoordinatorChecks.cs"/>
+    <Compile Include="CoordinatorAuthorityChecks.cs"/>
     <EmbeddedResource Include="../../web/index.html" Link="web/index.html"/>
     <FrameworkReference Include="Microsoft.AspNetCore.App"/>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14"/>

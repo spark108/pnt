@@ -53,11 +53,42 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         bool Apply()
         {
             if (!CoordinatorState.Accept(db, incoming)) return false;
-            Volatile.Write(ref current, CoordinatorState.Load(db));
+            Publish(incoming);
             return true;
         }
         if (storage is null) Apply();
         else storage.ChangeAuditState(Apply);
+    }
+
+    internal SignedCoordinatorConfiguration Transfer(Guid expectedRevision, string target)
+    {
+        var next = CoordinatorState.Transfer(db, identity, expectedRevision, target);
+        Publish(next);
+        return next;
+    }
+
+    internal SignedCoordinatorConfiguration Place(Guid expectedRevision, CoordinatorPriorityMove move)
+    {
+        var next = CoordinatorState.Place(db, identity, expectedRevision, move.Node, move.After, move.Before);
+        Publish(next);
+        return next;
+    }
+
+    internal SignedCoordinatorConfiguration PlaceParent(Guid expectedRevision, string child, string? parent)
+    {
+        var next = CoordinatorState.PlaceParent(db, identity, expectedRevision, child, parent);
+        Publish(next);
+        return next;
+    }
+
+    void Publish(SignedCoordinatorConfiguration next)
+    {
+        while (true)
+        {
+            var saved = Current;
+            if (saved?.Configuration.Sequence >= next.Configuration.Sequence ||
+                ReferenceEquals(Interlocked.CompareExchange(ref current, next, saved), saved)) return;
+        }
     }
 
     internal static int Bootstrap(string directory, X509Certificate2 identity, string[] args)
@@ -253,7 +284,7 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
             storage.ChangeAuditState(() =>
             {
                 var result = CoordinatorState.Complete(db, identity, state.Revision);
-                Volatile.Write(ref current, result);
+                Publish(result);
                 return result;
             });
             if (CoordinatorColdMigration.Load(db) is null)

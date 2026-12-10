@@ -77,7 +77,7 @@ internal sealed class CoordinatorColdMigration(Store db, X509Certificate2 identi
                     {
                         if (plan.Phase == "complete") await Cleanup(plan, token);
                         else if (state is { Mode: CoordinatorState.Ready } && state.Release == plan.Release &&
-                            state.Previous == plan.Revision)
+                            (current!.Authority?.Root.Configuration.Previous ?? state.Previous) == plan.Revision)
                             Save(plan, plan with { Phase = "complete", Detail = null });
                         else if (state is { Mode: CoordinatorState.Audit } && state.Coordinator == self &&
                             migration.SystemWrites && state.Revision == plan.Revision)

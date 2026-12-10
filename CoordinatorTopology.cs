@@ -1,0 +1,161 @@
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace Pnt;
+
+internal sealed record CoordinatorPresence(string Cluster, Guid Revision, string Node, string Coordinator, string Challenge);
+internal sealed record SignedCoordinatorPresence(CoordinatorPresence Presence, byte[] Certificate, byte[] Signature);
+
+internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 identity)
+{
+    internal const string TransferRequest = "local-coordinator-transfer";
+    internal const string PresenceRequest = "coordinator-presence";
+    internal const string HandoffRequest = "coordinator-handoff";
+    const string PresenceReply = "coordinator-presence-result";
+    static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(12);
+    readonly string self = Certificate.Id(identity);
+
+    internal Message Probe(Message request, CoordinatorMigration migration)
+    {
+        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
+            request.Target != self || request.Name != current.Revision.ToString("N") ||
+            request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower) ||
+            !current.Members.Any(member => member.Node == request.Id))
+            return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Ревизия координатора не подтверждена.");
+
+        var presence = new CoordinatorPresence(current.Cluster, current.Revision, self, current.Coordinator, challenge);
+        var proof = new SignedCoordinatorPresence(presence, identity.RawData,
+            CoordinatorMigration.Sign(PresenceBytes(presence), identity));
+        return new Message(PresenceReply, Id: self, RequestId: request.RequestId,
+            StoreData: JsonSerializer.SerializeToElement(proof, App.Json));
+    }
+
+    internal Message ReceiveHandoff(Message request, CoordinatorMigration migration, StorageControl? storage)
+    {
+        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
+            request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null } } proof ||
+            request.Target != self || next.Coordinator != self || next.Cluster != current.Cluster ||
+            next.Previous != current.Revision || request.Id != current.Coordinator ||
+            request.Name != next.Revision.ToString("N") ||
+            request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower))
+            return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Передача полномочий не подтверждена.");
+        migration.Accept(proof, storage);
+        return Probe(request, migration);
+    }
+
+    internal async Task<(string Node, bool Confirmed)> Transfer(string target, CoordinatorMigration migration, RouteTransport routing,
+        CancellationToken token)
+    {
+        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
+            current.Coordinator != self || !migration.SystemWrites)
+            throw new UnauthorizedAccessException("Полномочия передаёт действующий координатор.");
+        var node = db.Resolve(target) ?? throw new IOException("Узел не найден.");
+        var member = current.Members.FirstOrDefault(entry => entry.Node == node.Id && entry.Fingerprint == node.Cert);
+        if (node.Id == self || member is null || member.Parent is not null)
+            throw new ArgumentException("Для передачи полномочий выберите другой родительский или независимый узел.");
+        if (!await Confirm(current, member, routing, token))
+            throw new IOException("Преемник не подтвердил доступность и текущую ревизию координатора.");
+        var next = migration.Transfer(current.Revision, member.Node);
+        var confirmed = await Confirm(next.Configuration, member, routing, token, next) ||
+            await Confirm(next.Configuration, member, routing, token);
+        return (member.Node, confirmed);
+    }
+
+    internal async Task<bool> Confirm(CoordinatorConfiguration state, CoordinatorMember member, RouteTransport routing,
+        CancellationToken token, SignedCoordinatorConfiguration? handoff = null)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(ProbeTimeout);
+        try
+        {
+            var challenge = Guid.NewGuid().ToString("N");
+            using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
+            var request = await RouteTransport.SendTask(peer, new Message(handoff is null ? PresenceRequest : HandoffRequest,
+                Id: self, Target: member.Node, Name: state.Revision.ToString("N"), Secret: challenge,
+                Coordinator: handoff)).WaitAsync(budget.Token);
+            var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), budget.Token);
+            var expected = new CoordinatorPresence(state.Cluster, state.Revision, member.Node, state.Coordinator, challenge);
+            return reply.Type == PresenceReply && reply.Id == member.Node && reply.Error is null &&
+                reply.StoreData?.Deserialize<SignedCoordinatorPresence>(App.Json) is { } proof &&
+                proof.Presence == expected && CoordinatorMigration.Verify(PresenceBytes(expected), member.Node,
+                    member.Fingerprint, proof.Certificate, proof.Signature);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is IOException or System.Net.Sockets.SocketException or
+            AuthenticationException or OperationCanceledException or TimeoutException or JsonException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    internal async Task Run(CoordinatorMigration migration, StorageControl? storage, RouteTransport routing, CancellationToken token)
+    {
+        Guid? baseline = null;
+        var failed = 0;
+        string[] last = [];
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    if (migration.Current?.Configuration is { Mode: CoordinatorState.Ready } state)
+                    {
+                        if (baseline != state.Revision)
+                        {
+                            baseline = state.Revision;
+                            failed = 0;
+                            last = [];
+                        }
+                        var coordinator = state.Members.Single(member => member.Node == state.Coordinator);
+                        if (state.Coordinator == self || await Confirm(state, coordinator, routing, token))
+                        {
+                            if (failed != 0 || CoordinatorPartitionState.Load(db) is not null)
+                                CoordinatorPartitionState.Observe(db, identity, new[] { self, state.Coordinator }.Distinct().ToArray(),
+                                    expectedRevision: state.Revision);
+                            failed = 0;
+                            last = [];
+                            await ReportPartition(state, coordinator, routing, token);
+                        }
+                        else if (++failed >= 3)
+                        {
+                            var reachable = await Survey(state, routing, token);
+                            if (last.SequenceEqual(reachable) && migration.Current?.Configuration.Revision == state.Revision)
+                            {
+                                var snapshot = CoordinatorPartitionState.Load(db)?.Observation.Revision != state.Revision && storage?.IsConfigured == true
+                                    ? storage.CoordinatorCheckpoint(token) : null;
+                                CoordinatorPartitionState.Observe(db, identity, reachable, snapshot, state.Revision);
+                            }
+                            last = reachable;
+                        }
+                    }
+                }
+                catch (Exception error) when (!token.IsCancellationRequested)
+                { Console.Error.WriteLine("pnt: определение координатора части: " + error.GetBaseException().Message); }
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    async Task<string[]> Survey(CoordinatorConfiguration state, RouteTransport routing, CancellationToken token)
+    {
+        // An incomplete round does not count as a failed connection to every untested node.
+        const int parallelism = 8;
+        var rounds = (state.Members.Length - 1 + parallelism - 1) / parallelism;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(ProbeTimeout * rounds + TimeSpan.FromSeconds(10));
+        using var parallel = new SemaphoreSlim(parallelism);
+        var observations = await Task.WhenAll(state.Members.Where(member => member.Node != self).Select(async member =>
+        {
+            await parallel.WaitAsync(budget.Token);
+            try { return (member.Node, Available: await Confirm(state, member, routing, budget.Token)); }
+            finally { parallel.Release(); }
+        }));
+        return observations.Where(result => result.Available).Select(result => result.Node).Append(self)
+            .Order(StringComparer.Ordinal).ToArray();
+    }
+
+    static byte[] PresenceBytes(CoordinatorPresence presence) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-presence-v1", Presence = presence }, App.Json);
+}
