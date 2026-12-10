@@ -100,6 +100,12 @@ Require((await Invoke("cluster","status")).Code!=0&&executed is null,"Legacy clu
 await Invoke("node","status","--require-cluster");Require(executed!.SequenceEqual(new[]{"node","status","--require-cluster"}),"Cluster status check flag lost");
 await Invoke("node","maintenance","start");Require(executed!.SequenceEqual(new[]{"cluster","maintenance","start"}),"Maintenance worker command failed");
 await Invoke("node","update","applied","id");Require(executed!.SequenceEqual(new[]{"cluster","update","applied","id"}),"Update worker command failed");
+await Invoke("node","coordinator","status","--json");
+Require(executed is ["node","coordinator","status","--json"],"Coordinator status lost the JSON option.");
+await Invoke("node","coordinator","export","member","assignment.json");
+Require(executed is ["node","coordinator","export","member","assignment.json"],"Coordinator export lost the target or filename.");
+await Invoke("node","coordinator","complete");
+Require(executed is ["node","coordinator","complete"],"Coordinator completion lost its dispatch.");
 var inviteHelp=await Invoke("node","invite","--help");Require(!inviteHelp.Output.Contains("accept")&&inviteHelp.Output.Contains("create"),"Member help offered joining by invite");
 foreach(var (input,expected) in new (string[],string[])[]{
  (["node","list"],["nodes"]),(["node","list","other"],["nodes","other"]),

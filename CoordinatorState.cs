@@ -1,0 +1,272 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace Pnt;
+
+internal sealed record CoordinatorMember(string Node, string Fingerprint, int Priority, string? Parent);
+internal sealed record CoordinatorConfiguration(int Protocol, string Cluster, string Coordinator, string Release,
+    Guid Revision, Guid? Previous, long Sequence, string Mode, CoordinatorMember[] Members);
+internal sealed record SignedCoordinatorConfiguration(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature);
+
+internal static class CoordinatorState
+{
+    internal const string Audit = "audit";
+    internal const string Ready = "ready";
+    internal const int InitialPriority = 1000;
+    internal const string Key = "coordinator:state";
+    const int Protocol = 1;
+    const int PreferredStep = 10;
+
+    sealed record LocalState(SignedCoordinatorConfiguration State, bool Activated);
+
+    internal static SignedCoordinatorConfiguration? Load(Store db) => Read(db.Get(Key))?.State;
+
+    internal static bool WasActivated(Store db) => Read(db.Get(Key))?.Activated == true;
+
+    internal static bool Activate(Store db)
+    {
+        var activated = false;
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            if (Read(old) is not { } local) return null;
+            activated = true;
+            if (local.Activated) return null;
+            RequireLocalMember(db, local.State.Configuration);
+            return Serialize(local with { Activated = true });
+        });
+        return activated;
+    }
+
+    internal static bool RollbackUnstarted(Store db, string release) =>
+        db.ChangeCoordinatorMetadata(old => Read(old) is { Activated: false } local &&
+            string.Equals(local.State.Configuration.Release, release, StringComparison.OrdinalIgnoreCase) ? "null" : null);
+
+    internal static SignedCoordinatorConfiguration Bootstrap(Store db, X509Certificate2 identity, string release)
+    {
+        if (!UpdateRollout.Revision(release)) throw new ArgumentException("Укажите полный SHA Git холодного обновления PNT.");
+        release = release.ToLowerInvariant();
+        var coordinator = Certificate.Id(identity);
+        SignedCoordinatorConfiguration? result = null;
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            var (cluster, self, members) = LocalMembership(db);
+            if (self.Id != coordinator || self.Cert != Certificate.Fingerprint(identity))
+                throw new UnauthorizedAccessException("Идентичность первого координатора не совпадает с локальным узлом.");
+            if (Read(old) is { } local)
+            {
+                var saved = local.State.Configuration;
+                if (saved.Cluster != cluster || saved.Coordinator != coordinator || saved.Release != release || saved.Mode != Audit)
+                    throw new InvalidOperationException("На узле уже сохранена другая конфигурация координатора PNT.");
+                result = local.State;
+                return null;
+            }
+            RequireNoLegacyWave(db);
+            var parents = NodePlacement.Parents(members, db.NodePlacements());
+            if (parents.ContainsKey(coordinator))
+                throw new InvalidOperationException("Для холодного обновления выберите узел без родителя в кластере PNT.");
+            if (members.Length > InitialPriority)
+                throw new InvalidOperationException("Начальный приоритет 1000 меньше числа узлов кластера PNT.");
+            var ranked = Rank(coordinator, members, parents);
+            var configuration = new CoordinatorConfiguration(Protocol, cluster, coordinator, release,
+                Guid.NewGuid(), null, 1, Audit, ranked);
+            result = Sign(configuration, identity);
+            return Serialize(new LocalState(result, false));
+        });
+        return result!;
+    }
+
+    internal static SignedCoordinatorConfiguration Import(Store db, SignedCoordinatorConfiguration incoming, string expectedCoordinator)
+    {
+        if (!Verify(incoming) || incoming.Configuration is not { Sequence: 1, Mode: Audit } configuration ||
+            configuration.Coordinator != expectedCoordinator)
+            throw new UnauthorizedAccessException("Подпись или назначение первого координатора PNT не подтверждены.");
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            RequireLocalMember(db, configuration);
+            if (Read(old) is { } local)
+            {
+                if (!SameConfiguration(local.State.Configuration, configuration))
+                    throw new InvalidOperationException("На узле уже сохранена другая конфигурация координатора PNT.");
+                return null;
+            }
+            RequireNoLegacyWave(db);
+            return Serialize(new LocalState(incoming, false));
+        });
+        return incoming;
+    }
+
+    // Gossip can advance an explicitly pinned authority. It cannot appoint the first coordinator.
+    internal static bool Accept(Store db, SignedCoordinatorConfiguration incoming)
+    {
+        if (!Verify(incoming) || incoming.Configuration.Mode != Ready) return false;
+        return db.ChangeCoordinatorMetadata(old =>
+        {
+            if (Read(old) is not { Activated: true } local ||
+                !IsCompletion(local.State.Configuration, incoming.Configuration) ||
+                !MatchesLocal(db, incoming.Configuration)) return null;
+            return Serialize(local with { State = incoming });
+        });
+    }
+
+    internal static SignedCoordinatorConfiguration Complete(Store db, X509Certificate2 identity, Guid expectedRevision)
+    {
+        SignedCoordinatorConfiguration? result = null;
+        var signer = Certificate.Id(identity);
+        db.ChangeCoordinatorMetadata(old =>
+        {
+            if (Read(old) is not { Activated: true } local)
+                throw new InvalidOperationException("Холодное обновление PNT ещё не запущено.");
+            var current = local.State.Configuration;
+            var (_, self, _) = RequireLocalMember(db, current);
+            if (signer != current.Coordinator || signer != self.Id || self.Cert != Certificate.Fingerprint(identity))
+                throw new UnauthorizedAccessException("Завершить холодное обновление может только действующий координатор PNT.");
+            if (current is { Mode: Ready } && current.Previous == expectedRevision)
+            {
+                result = local.State;
+                return null;
+            }
+            if (current is not { Mode: Audit } || current.Revision != expectedRevision)
+                throw new InvalidOperationException("Ревизия холодного обновления PNT изменилась.");
+            var ready = current with {
+                Mode = Ready, Revision = Guid.NewGuid(), Previous = current.Revision, Sequence = current.Sequence + 1
+            };
+            result = Sign(ready, identity);
+            return Serialize(local with { State = result });
+        });
+        return result!;
+    }
+
+    static CoordinatorMember[] Rank(string coordinator, Node[] members, IReadOnlyDictionary<string, string> parents)
+    {
+        var byId = members.ToDictionary(node => node.Id, StringComparer.Ordinal);
+        var ordered = new List<string> { coordinator };
+        var placed = new HashSet<string>(StringComparer.Ordinal) { coordinator };
+        var ancestors = new Stack<string>();
+        foreach (var member in byId.Keys.Order(StringComparer.Ordinal))
+        {
+            for (string? id = member; id is not null && placed.Add(id); id = parents.GetValueOrDefault(id))
+                ancestors.Push(id);
+            while (ancestors.TryPop(out var next)) ordered.Add(next);
+        }
+        var step = members.Length == 1 ? PreferredStep : Math.Min(PreferredStep, (InitialPriority - 1) / (members.Length - 1));
+        return ordered.Select((id, index) => new CoordinatorMember(id, byId[id].Cert,
+            InitialPriority - index * step, parents.GetValueOrDefault(id))).ToArray();
+    }
+
+    static (string Cluster, Node Self, Node[] Members) LocalMembership(Store db)
+    {
+        var cluster = db.Get("cluster");
+        var self = db.Self();
+        var members = db.Nodes().Where(node => !node.Removed).ToArray();
+        if (!Hex(cluster, 32) || self is not { Removed: false } || db.Get("left") == "1" ||
+            !members.Any(member => member.Id == self.Id && member.Cert == self.Cert))
+            throw new InvalidOperationException("Для холодного обновления узел должен состоять в активном кластере PNT.");
+        return (cluster!, self, members);
+    }
+
+    static void RequireNoLegacyWave(Store db)
+    {
+        if (db.Update() is { Wave: not null } notice &&
+            UpdateRollout.Pending(notice, db.Nodes().ToDictionary(node => node.Id, StringComparer.Ordinal)))
+            throw new InvalidOperationException("Холодное обновление недоступно, пока идёт ранее объявленное волновое обновление PNT.");
+    }
+
+    static (string Cluster, Node Self, Node[] Members) RequireLocalMember(Store db, CoordinatorConfiguration configuration)
+    {
+        var membership = LocalMembership(db);
+        if (!Matches(configuration, membership, db.NodePlacements()))
+            throw new InvalidOperationException("Состав, идентичности или размещение узлов не совпадают с подписанной таблицей PNT.");
+        return membership;
+    }
+
+    static bool MatchesLocal(Store db, CoordinatorConfiguration configuration)
+    {
+        try { return Matches(configuration, LocalMembership(db), db.NodePlacements()); }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    static bool Matches(CoordinatorConfiguration configuration, (string Cluster, Node Self, Node[] Members) membership,
+        NodePlacement[] placements)
+    {
+        if (configuration.Cluster != membership.Cluster || membership.Members.Length != configuration.Members.Length)
+            return false;
+        var parents = NodePlacement.Parents(membership.Members, placements);
+        var localMembers = membership.Members.ToDictionary(node => node.Id, StringComparer.Ordinal);
+        return configuration.Members.All(member => localMembers.TryGetValue(member.Node, out var local) &&
+            local.Cert == member.Fingerprint && member.Parent == parents.GetValueOrDefault(member.Node));
+    }
+
+    static bool IsCompletion(CoordinatorConfiguration current, CoordinatorConfiguration incoming) =>
+        current is { Mode: Audit, Sequence: 1 } && incoming is { Mode: Ready, Sequence: 2 } &&
+        incoming.Previous == current.Revision && incoming.Revision != current.Revision &&
+        incoming.Cluster == current.Cluster && incoming.Coordinator == current.Coordinator &&
+        incoming.Release == current.Release && incoming.Members.SequenceEqual(current.Members);
+
+    static bool SameConfiguration(CoordinatorConfiguration left, CoordinatorConfiguration right) =>
+        left.Members.SequenceEqual(right.Members) && left with { Members = right.Members } == right;
+
+    static bool Hex(string? value, int length) => value is not null && value.Length == length && value.All(char.IsAsciiHexDigit);
+    static bool ValidNode(string? value) => value is { Length: 16 } && value.All(char.IsAsciiHexDigitLower);
+
+    static bool Valid(CoordinatorConfiguration value)
+    {
+        if (value.Protocol != Protocol || !Hex(value.Cluster, 32) || value.Revision == Guid.Empty ||
+            !UpdateRollout.Revision(value.Release) || value.Release.Any(char.IsAsciiLetterUpper) ||
+            value.Members is not { Length: > 0 and <= InitialPriority } ||
+            value is not ({ Mode: Audit, Sequence: 1, Previous: null } or { Mode: Ready, Sequence: 2, Previous: not null }) ||
+            value.Previous == Guid.Empty || value.Previous == value.Revision) return false;
+        var byId = new Dictionary<string, CoordinatorMember>(StringComparer.Ordinal);
+        var priorities = new HashSet<int>();
+        foreach (var member in value.Members)
+            if (member is null || !ValidNode(member.Node) || !Hex(member.Fingerprint, 64) ||
+                member.Priority is <= 0 or > InitialPriority || !priorities.Add(member.Priority) ||
+                !byId.TryAdd(member.Node, member)) return false;
+        if (!ValidNode(value.Coordinator) ||
+            !byId.TryGetValue(value.Coordinator, out var coordinator) || coordinator is not { Priority: InitialPriority, Parent: null })
+            return false;
+        return value.Members.All(member => member.Parent is null ||
+            byId.TryGetValue(member.Parent, out var parent) && parent.Priority > member.Priority);
+    }
+
+    static byte[] SignedBytes(CoordinatorConfiguration configuration) => JsonSerializer.SerializeToUtf8Bytes(configuration, App.Json);
+    static SignedCoordinatorConfiguration Sign(CoordinatorConfiguration configuration, X509Certificate2 identity)
+    {
+        if (!Valid(configuration)) throw new InvalidDataException("Недопустимая конфигурация координатора PNT.");
+        using var sign = identity.GetECDsaPrivateKey() ??
+            throw new UnauthorizedAccessException("Нет ключа подписи координатора PNT.");
+        return new(configuration, identity.RawData, sign.SignData(SignedBytes(configuration), HashAlgorithmName.SHA256));
+    }
+
+    static bool Verify(SignedCoordinatorConfiguration? value)
+    {
+        if (value is not { Configuration: { } configuration, Certificate.Length: > 0 and <= 4096,
+                Signature.Length: > 0 and <= 256 } || !Valid(configuration)) return false;
+        try
+        {
+            using var cert = X509CertificateLoader.LoadCertificate(value.Certificate);
+            var coordinator = configuration.Members.First(member => member.Node == configuration.Coordinator);
+            if (Certificate.Id(cert) != coordinator.Node || Certificate.Fingerprint(cert) != coordinator.Fingerprint)
+                return false;
+            using var sign = cert.GetECDsaPublicKey();
+            return sign?.VerifyData(SignedBytes(configuration), value.Signature, HashAlgorithmName.SHA256) == true;
+        }
+        catch (CryptographicException) { return false; }
+    }
+
+    static string Serialize(LocalState value) => JsonSerializer.Serialize(value, App.Json);
+
+    static LocalState? Read(string? value)
+    {
+        if (value is null or "null") return null;
+        var local = JsonSerializer.Deserialize<LocalState>(value, App.Json);
+        if (local is null || !Verify(local.State))
+            throw new InvalidDataException("Сохранённая конфигурация координатора PNT повреждена.");
+        return local;
+    }
+}
+
+sealed partial class Store
+{
+    internal bool ChangeCoordinatorMetadata(Func<string?, string?> change) => ChangeMeta(CoordinatorState.Key, change);
+}

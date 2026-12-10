@@ -1,17 +1,15 @@
 using System.Runtime.Versioning;
-using System.Security.Cryptography.X509Certificates;
 using System.ServiceProcess;
 
 namespace Pnt;
 
 [SupportedOSPlatform("windows")]
-sealed class WindowsServiceHost(Store db,X509Certificate2 cert,StorageControl storage,StorageServiceDiagnostics diagnostics) : ServiceBase
+sealed class WindowsServiceHost(Service service,StorageServiceDiagnostics diagnostics) : ServiceBase
 {
-    readonly Service service = new(db,cert){Storage=storage};
     Task? running;
     ServiceLog? log;
-    public static void Run(Store db,X509Certificate2 cert,StorageControl storage,StorageServiceDiagnostics diagnostics)
-        => ServiceBase.Run(new WindowsServiceHost(db,cert,storage,diagnostics){ServiceName="PNT",AutoLog=true,CanShutdown=true});
+    public static void Run(Service service,StorageServiceDiagnostics diagnostics)
+        => ServiceBase.Run(new WindowsServiceHost(service,diagnostics){ServiceName="PNT",AutoLog=true,CanShutdown=true});
     protected override void OnStart(string[] args)
     {
         try

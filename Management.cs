@@ -34,7 +34,7 @@ static class Management
         var commit=remote.Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
         if(commit is null||!System.Text.RegularExpressions.Regex.IsMatch(commit,"^[0-9a-fA-F]{40}$"))throw new IOException("Ветка обновления не найдена на GitHub: "+branch);
         Console.WriteLine("Установлена: "+installed);Console.WriteLine("GitHub ("+branch+"): "+commit);
-        Console.WriteLine(string.Equals(installed,commit,StringComparison.OrdinalIgnoreCase)?"Установлена последняя версия PNT.":"Доступна новая версия PNT. Для установки: pnt update");
+        Console.WriteLine(string.Equals(installed,commit,StringComparison.OrdinalIgnoreCase)?"Установлена последняя версия PNT.":"Доступна новая версия PNT. Для отправки заявки координатору: pnt update");
         return 0;
     }
 

@@ -192,6 +192,11 @@ static class CommandLine
         Leaf("node update announce", "Объявить коммит обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
         Leaf("node update applied", "Подтвердить применение обновления.", [("id", "ID события.")], dispatch:"cluster update applied");
         Leaf("node update status", "Показать порядок волны и установленные версии.", dispatch:"cluster update status");
+        Group("node coordinator", "Координатор и состояние холодного перехода.");
+        Leaf("node coordinator status", "Показать режим, координатора и приоритеты узлов.", flags:["--json"]);
+        Leaf("node coordinator export", "Сохранить подписанное назначение для обновляемого узла.",
+            [("node", "ID или имя узла."), ("file", "Путь для сохранения назначения.")]);
+        Leaf("node coordinator complete", "Проверить участников и завершить холодный переход.");
         Leaf("node maintenance start", "Объявить обслуживание.", dispatch:"cluster maintenance start");
         Leaf("node maintenance done", "Завершить обслуживание.", dispatch:"cluster maintenance done");
         Group("forward", "Проброс TCP-портов через сеть PNT.");
@@ -384,7 +389,7 @@ static class CommandLine
         Leaf("install", "Установить PNT локально или на удалённом сервере.", options:
             [("-r", "SSH-адрес удалённого сервера, например root@192.0.2.1.", false),
              ("--package", "Путь к готовому комплекту для удалённой установки.", false)]);
-        Leaf("update", "Обновить PNT и объявить обновление кластеру.", flags: ["--check"]);
+        Leaf("update", "Отправить координатору заявку на обновление PNT.", flags: ["--check"]);
         Leaf("serve", "Запустить фоновую службу узла.");
         Leaf("web enable", "Включить веб-интерфейс на порту 8016. Пароль запрашивается отдельно.");
         Leaf("web disable", "Отключить веб-интерфейс и сбросить пароль.");

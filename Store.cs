@@ -224,6 +224,8 @@ sealed partial class Store : IDisposable
     }
     public void Set(string key, string value)
     {
+        if (key.StartsWith("coordinator:", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Состояние координатора изменяется только ядром PNT.");
         if (remote is not null) { remote.Call(nameof(Set), key, value); return; }
         Write(c =>
         {
@@ -264,6 +266,8 @@ sealed partial class Store : IDisposable
     public UpdateNotice AnnounceUpdate(string commit, UpdateWave? wave = null)
     {
         if (remote is not null) return remote.Call<UpdateNotice>(nameof(AnnounceUpdate), commit, wave);
+        if (CoordinatorState.Load(this) is not null)
+            throw new InvalidOperationException("Старое волновое обновление отключено в кластере с координатором.");
         if (commit.Length != 40 || !commit.All(Uri.IsHexDigit)) throw new ArgumentException("Ожидается SHA-1 коммита Git.");
         return Write(c =>
         {

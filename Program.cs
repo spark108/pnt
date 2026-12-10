@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
@@ -28,7 +29,8 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     string? Host = null, double? PingMs = null, bool Interactive = false,
     string? RequestId = null, long Deadline = 0, string[][]? Routes = null, PingReport[]? Links = null,
     NodeInterface[]? Interfaces = null, string? OutAddress = null, string? OutInterface = null, string? Platform = null, bool BehindNat = false,
-    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null, NodePlacement[]? NodePlacements=null);
+    VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null, NodePlacement[]? NodePlacements=null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorConfiguration? Coordinator = null);
 
 static class App
 {
@@ -62,6 +64,12 @@ static class App
         try
         {
             if (a is ["_release-kit", .. var kitArgs]) return ComponentRelease.KitTool(kitArgs);
+            if (a is ["_coordinator-bootstrap", .. var bootstrap])
+            {
+                LocalAccess.DemandAdministrator();
+                using var certificate = LoadServiceCertificate();
+                return CoordinatorMigration.Bootstrap(Dir, certificate, bootstrap);
+            }
             if (a is ["_prepare-windows-runtime", var workspace] && OperatingSystem.IsWindows())
             {
                 LocalAccess.DemandAdministrator();
@@ -114,7 +122,15 @@ static class App
             if(a is ["_vpn-server-setup",var selection])return await VpnServerInstaller.Setup(selection);
 
             if(a is ["update","--check"])return await Management.CheckUpdate();
-            if(a is ["install"] or ["update"])return await Management.Local(a[0]);
+            if (a is ["update"])
+            {
+                LocalAccess.DemandAdministrator();
+                using var updateIdentity = LoadServiceCertificate();
+                var request = await CoordinatorMigration.RequestUpdate(updateIdentity);
+                Console.WriteLine($"Координатор принял заявку на обновление {request.Id:N}. Состояние: {request.Phase}.");
+                return 0;
+            }
+            if(a is ["install"])return await Management.Local(a[0]);
             if (a is ["storage", .. var storageArgs])
             {
                 LocalAccess.DemandAdministrator();
@@ -148,10 +164,14 @@ static class App
             var identityPath = Path.Combine(Dir, "node.pfx");
             using var identity = Certificate.Load(identityPath);
             LocalAccess.AllowGroupRead(identityPath);
+            var migration = new CoordinatorMigration(local, identity);
+            migration.Start();
             using var storage = new StorageControl(Dir, Certificate.Id(identity), identity, automaticMount: true,
-                installationDirectory: InstallationDirectory);
-            if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(local, identity, storage, diagnostics);
-            else await new Service(local, identity) { Storage = storage }.Run();
+                installationDirectory: InstallationDirectory, auditReadOnly: () => migration.ReadOnly,
+                auditSystemWrites: () => migration.SystemWrites);
+            var service = new Service(local, identity) { Storage = storage, Migration = migration };
+            if (OperatingSystem.IsWindows() && windowsService) WindowsServiceHost.Run(service, diagnostics);
+            else await service.Run();
             return 0;
         }
         catch (Exception error)
@@ -166,6 +186,32 @@ static class App
         var me = Certificate.Id(cert);
         switch (a)
         {
+            case ["node", "coordinator", "status", .. var statusOptions]:
+                var coordinator = CoordinatorState.Load(db)?.Configuration;
+                if (statusOptions.Contains("--json"))
+                    Console.WriteLine(JsonSerializer.Serialize(coordinator, Json));
+                else if (coordinator is null)
+                    Console.WriteLine("Переход на координаторов ещё не начат.");
+                else
+                {
+                    Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия выпуска: {coordinator.Release}.");
+                    CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
+                        .OrderByDescending(member => member.Priority).Select(member => new CliCell[]
+                        {
+                            member.Node, db.Resolve(member.Node)?.Name ?? "—", member.Priority.ToString(), member.Parent ?? "—"
+                        }));
+                }
+                break;
+            case ["node", "coordinator", "export", var recipient, var assignment]:
+                LocalAccess.DemandAdministrator();
+                CoordinatorMigration.Export(db, cert, recipient, assignment);
+                Console.WriteLine("Назначение узла сохранено.");
+                break;
+            case ["node", "coordinator", "complete"]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.RequestFinish(cert);
+                Console.WriteLine("Все узлы подтвердили холодный переход. Кластер переведён в режим ready.");
+                break;
             case ["vpn", .. var vpnArgs]: await VpnControl.Command(db,cert,vpnArgs);break;
             case ["tap", .. var tapArgs]: await TapControl.Command(db,cert,tapArgs);break;
             case ["proxy", .. var proxyArgs]: await ProxyControl.Command(db,cert,proxyArgs);break;
@@ -264,6 +310,15 @@ static class App
                 if (legacy > 0) Console.WriteLine($"Узлов без поддержки волн: {legacy}. Их нужно обновить по одному вручную.");
                 break;
             case ["cluster", "update", "status"]:
+                if (CoordinatorState.Load(db)?.Configuration is { } coordinated)
+                {
+                    if (coordinated.Coordinator != me)
+                        Console.WriteLine($"Состояние заявок хранится у координатора {coordinated.Coordinator}.");
+                    else if (CoordinatorUpdateState.Load(db) is { } pending)
+                        Console.WriteLine($"Заявка {pending.Id:N}. Узел: {pending.RequestedBy}. Состояние: {pending.Phase}.");
+                    else Console.WriteLine("У координатора нет принятой заявки на обновление.");
+                    break;
+                }
                 if (db.Update() is not { Wave: { } currentWave } activeWave)
                 { Console.WriteLine("Активной волны обновления нет."); break; }
                 Console.WriteLine($"Целевая версия {activeWave.Commit}");
@@ -469,8 +524,12 @@ static class App
     internal static async Task<string> Broadcast(Store db, X509Certificate2 cert, VpnServer[]? vpnServers = null)
     {
         var self = db.Self()!;
-        var message = UpdateRollout.Advertise(new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
-            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(), NodePlacements: db.NodePlacements()), db.Update());
+        var state = CoordinatorState.Load(db);
+        var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
+            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Cesium: db.Cesium(), Ftp: db.Ftp(),
+            Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(),
+            NodePlacements: db.NodePlacements(), Coordinator: state);
+        if (state is null) message = UpdateRollout.Advertise(message, db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);
         var results = await Task.WhenAll(peers.Select(async node =>

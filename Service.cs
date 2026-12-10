@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Net.Quic;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 
 namespace Pnt;
 
@@ -13,6 +14,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         : this(db, cert, new ProxyService(db, cert), controlPort) { }
 
     public int ControlPort {get;private set;}=controlPort;
+    internal CoordinatorMigration? Migration { get; init; }
     StorageControl? storageControl;
     internal StorageControl? Storage
     {
@@ -144,13 +146,50 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         using var peer = await Peer.Accept(socket, cert);
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or StorageControl.DistributionRequest)
+        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
+            StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or CoordinatorMigration.UpdateLocalRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == CoordinatorMigration.VerifyRequest)
+            {
+                var error = Migration?.RunningInAudit(request.Name, Storage) == true ? null :
+                    "Служба PNT не подтвердила работу хранилища в режиме аудита.";
+                await Peer.Send(peer.Stream, new Message(CoordinatorMigration.VerifyRequest, Error: error), stop.Token);
+            }
+            else if (request.Type == CoordinatorMigration.UpdateLocalRequest)
+            {
+                Message reply;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true)
+                        throw new UnauthorizedAccessException("Заявка на обновление требует локальных прав администратора PNT.");
+                    if (Migration is null) throw new IOException("Координатор PNT не назначен.");
+                    var operation = await Migration.SubmitUpdate(routing, stop.Token);
+                    reply = new Message(request.Type, StoreData: JsonSerializer.SerializeToElement(operation, App.Json));
+                }
+                catch (Exception e) when (!stop.IsCancellationRequested)
+                {
+                    reply = new Message(request.Type, Error: e.GetBaseException().Message);
+                }
+                await Peer.Send(peer.Stream, reply, stop.Token);
+            }
+            else if (request.Type == CoordinatorMigration.FinishRequest)
+            {
+                string? error = null;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true)
+                        throw new UnauthorizedAccessException("Завершение перехода требует локальных прав администратора PNT.");
+                    if (Migration is null) throw new IOException("Холодный переход не настроен.");
+                    await Migration.Finish(Storage, routing, stop.Token);
+                }
+                catch (Exception e) when (!stop.IsCancellationRequested) { error = e.GetBaseException().Message; }
+                await Peer.Send(peer.Stream, new Message(CoordinatorMigration.FinishRequest, Error: error), stop.Token);
+            }
             else if (request.Type == StorageControl.DistributionRequest)
             {
                 if (Storage is { } distribution) await distribution.ServeDistribution(peer.Stream, request, components, stop.Token);
@@ -167,8 +206,15 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                 await RestartTap(peer.Stream);
             return;
         }
-        if(request.Type=="enroll"){await Enrollment.Receive(db,cert,peer,request,stop.Token);return;}
-        if (request.Type == "join") { await Join(peer, request); return; }
+        if (request.Type is "enroll" or "join")
+        {
+            if (Migration?.ReadOnly == true)
+                await Peer.Send(peer.Stream, new Message("error", Error: "Холодный переход PNT. Приём узлов временно приостановлен."));
+            else if (request.Type == "enroll")
+                await Enrollment.Receive(db, cert, peer, request, stop.Token);
+            else await Join(peer, request);
+            return;
+        }
         if(request.Type=="vpn-client") {await VpnControl.ClientRequest(db,cert,peer,request,stop.Token,tap);return;}
         var known = db.Nodes().FirstOrDefault(x => x.Id == request.Id && x.Cert == peer.RemoteFingerprint);
         if (known?.Removed == true && request.Type == "sync")
@@ -219,6 +265,14 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         switch (request.Type)
         {
+            case CoordinatorMigration.UpdateRequest:
+                await Peer.Send(stream, Migration?.ReceiveUpdate(request) ??
+                    new Message("error", Error: "Координатор PNT не назначен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorMigration.ProbeRequest:
+                await Peer.Send(stream, Migration?.Probe(request, Storage) ??
+                    new Message("error", Error: "Холодный переход не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
             case "tap-status":
                 await Peer.Send(stream, new Message("tap-status", id, RequestId: request.RequestId,
                     TapStatuses: db.TapStatus(id) is { } state ? [state] : [])); break;
@@ -335,7 +389,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint or StorageNetwork.Request))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }
@@ -367,12 +421,22 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         await Peer.Send(peer.Stream, UpdateRollout.Advertise(new Message("welcome", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), KeyHash: db.Get("key_hash"), Web: db.Web(),Cesium:db.Cesium(),Ftp:db.Ftp(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),ProxyGroups:db.ProxyGroupSnapshot()), db.Update()));
     }
 
-    Message Sync() => UpdateRollout.Advertise(new("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Links: db.Links().ToArray(),VpnServers:db.VpnServers().ToArray(),VpnClients:db.VpnClients().ToArray(),Cesium:db.Cesium(),Traffic:db.Traffic().ToArray(),Ftp:db.Ftp(),VpnDevices:db.VpnDeviceSnapshot(),Tap:db.TapConfig(),TapAddresses:db.TapPool(),TapStatuses:db.TapStatuses(),ProxyGroups:db.ProxyGroupSnapshot(),NodePlacements:db.NodePlacements()), db.Update());
+    Message Sync()
+    {
+        var state = Migration?.Current;
+        var sync = new Message("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(),
+            Web: db.Web(), Links: db.Links().ToArray(), VpnServers: db.VpnServers().ToArray(), VpnClients: db.VpnClients().ToArray(),
+            Cesium: db.Cesium(), Traffic: db.Traffic().ToArray(), Ftp: db.Ftp(), VpnDevices: db.VpnDeviceSnapshot(),
+            Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: db.ProxyGroupSnapshot(),
+            NodePlacements: db.NodePlacements(), Coordinator: state);
+        return state is null ? UpdateRollout.Advertise(sync, db.Update()) : sync;
+    }
 
     async Task Merge(Message m)
     {
         await db.MergeState(m, stop.Token);
-        if (UpdateRollout.From(m) is { } update) db.PutUpdate(update);
+        if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
+        if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
         if (m.Web is not null) db.PutWeb(m.Web);
         db.MergeTap(m);
         if (db.MergeProxyGroups(m.ProxyGroups))
@@ -497,6 +561,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
 
     void LaunchPendingUpdate()
     {
+        if (Migration?.Current is not null) return;
         var update = db.Update();
         if (update?.Wave is null || db.Get("update_applied") == update.Id ||
             UpdateRollout.PrecedesLocalUpdate(update, ComponentRelease.Installed, Path.Combine(App.ConfigDir, "local-update")) ||
