@@ -162,7 +162,9 @@ prepare_cached_runtime() {
             --no-install-recommends --no-remove install -y "$@" &&
             runtime_installed; then return 0; fi
     fi
-    [ "$COLD" -eq 0 ] || die 'The cold update kit cannot install all runtime dependencies offline.'
+    if [ "$COLD" -eq 1 ] || [ "${PNT_COORDINATED_UPDATE:-0}" = 1 ]; then
+        die 'The update kit cannot install all runtime dependencies offline.'
+    fi
     install_dependencies runtime
 }
 
@@ -697,6 +699,10 @@ worker() {
         PACKAGE_FILE=$4; EVENT_ID=''; CURRENT_WORKER=''
         if [ "${5:-}" = --local-only ]; then LOCAL_ONLY=1; fi
     fi
+    if [ "${PNT_COORDINATED_UPDATE:-0}" = 1 ]; then
+        [ "$ACTION" = update ] && [ "$LOCAL_ONLY" -eq 1 ] && [ -n "$PACKAGE_FILE" ] ||
+            die 'The coordinated update requires a staged package.'
+    fi
     if [ "$ACTION" = update ] && [ "$EVENT_ID" = --cold ]; then
         COLD=1; COLD_REVISION=${4:-}; COLD_CONFIG=${5:-}
         PACKAGE_FILE=${6:-}; COLD_DIGEST=${7:-}
@@ -879,7 +885,10 @@ launch_operation() {
     install -d -m 700 "$OPERATIONS"
     op_id=$(date +%s)-$$
     printf 'Запущена фоновая операция: %s\n' "$action"
+    coordinated_option=''
+    if [ "${PNT_COORDINATED_UPDATE:-0}" = 1 ]; then coordinated_option=--setenv=PNT_COORDINATED_UPDATE=1; fi
     if ! systemd-run --unit="pnt-operation-$op_id" --collect --property=Type=exec --setenv="PNT_INVOKER=$(invoker)" \
+        ${coordinated_option:+"$coordinated_option"} \
         /bin/sh "$SCRIPT_DIR/pnt.sh" _worker "$action" "$op_id" "$@" >/dev/null; then
         if [ "$action" = remote ]; then ssh -S "$2" -O exit "$1" >/dev/null 2>&1 || true; fi
         die 'Could not launch background worker.'

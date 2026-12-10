@@ -70,10 +70,11 @@ static class App
                 using var certificate = LoadServiceCertificate();
                 return CoordinatorMigration.Bootstrap(Dir, certificate, bootstrap);
             }
-            if (a is ["_prepare-windows-runtime", var workspace] && OperatingSystem.IsWindows())
+            if (a is ["_prepare-windows-runtime", var workspace, .. var runtimeOptions] &&
+                runtimeOptions is [] or ["--offline"] && OperatingSystem.IsWindows())
             {
                 LocalAccess.DemandAdministrator();
-                await WindowsRuntime.Prepare(workspace);
+                await WindowsRuntime.Prepare(workspace, offline: runtimeOptions.Length != 0);
                 return 0;
             }
             if (a is ["_install-storage-shell"] && OperatingSystem.IsWindows())

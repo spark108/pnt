@@ -24,6 +24,10 @@ $candidate=@'
 [IO.File]::AppendAllText($env:PNT_COLD_FIXTURE_TRACE,(($args -join ' ')+"`n"))
 switch($args[0]){
     '_prepare-access' {exit 0}
+    '_prepare-windows-runtime' {
+        if($args[2] -eq '--offline'){exit 11}
+        exit 12
+    }
     '_coordinator-bootstrap' {
         switch($args[1]){
             'import' {
@@ -43,10 +47,12 @@ exit 10
 '@
 $testRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $originalProgramData=$env:ProgramData
-foreach($failure in @('none','running','digest','import','verify')){
+$originalCoordinated=$env:PNT_COORDINATED_UPDATE
+foreach($failure in @('none','running','digest','import','verify','runtime')){
     $fixture=Join-Path $testRoot ('pnt-windows-cold-'+[guid]::NewGuid().ToString('N'))
     try{
         $env:ProgramData=Join-Path $fixture 'program-data'
+        $env:PNT_COORDINATED_UPDATE=if($failure -eq 'runtime'){'1'}else{'0'}
         $env:PNT_COLD_FIXTURE_TRACE=Join-Path $fixture 'trace'
         $env:PNT_COLD_FIXTURE_STATUS=Join-Path $fixture 'status'
         $env:PNT_COLD_FIXTURE_FAILURE=$failure
@@ -70,8 +76,9 @@ foreach($failure in @('none','running','digest','import','verify')){
         $digest=if($failure -eq 'digest'){'0'*64}else{(Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash}
         $assignment=Join-Path $fixture 'coordinator config.json'
         [IO.File]::WriteAllText($assignment,'assignment')
-        & (Join-Path $deploy 'pnt.ps1') -Action update -Worker -Operation ('a'*32) -LocalOnly `
-            -ComponentPackage $package -ComponentSha256 $digest -CoordinatorConfig $assignment | Out-Null
+        $options=@{Action='update';Worker=$true;Operation=('a'*32);LocalOnly=$true;ComponentPackage=$package;ComponentSha256=$digest}
+        if($failure -ne 'runtime'){$options.CoordinatorConfig=$assignment}
+        & (Join-Path $deploy 'pnt.ps1') @options | Out-Null
         $result=$LASTEXITCODE
         $events=[IO.File]::ReadAllLines($env:PNT_COLD_FIXTURE_TRACE)
         $backups=@(Get-ChildItem -LiteralPath $installed -Filter 'app-backup-*' -Directory)
@@ -80,6 +87,11 @@ foreach($failure in @('none','running','digest','import','verify')){
             if($result -ne 0 -or $import.Count -ne 1 -or [Array]::IndexOf($events,$import[0]) -ge [Array]::IndexOf($events,'start') -or
                 [Array]::IndexOf($events,'start') -ge [Array]::IndexOf($events,('_coordinator-bootstrap verify '+('b'*40))) -or $backups){
                 throw 'Windows coordinator update did not import before launch and verify afterward.'
+            }
+        }elseif($failure -eq 'runtime'){
+            if($result -eq 0 -or $events.Count -ne 1 -or $events[0] -notlike '_prepare-windows-runtime * --offline' -or
+                [IO.File]::ReadAllText($original) -ne 'exit 99' -or $backups){
+                throw 'Windows coordinator update must check local runtime before changing the installed application.'
             }
         }elseif($failure -in @('running','digest')){
             if($result -eq 0 -or $events -or [IO.File]::ReadAllText($original) -ne 'exit 99' -or $backups){
@@ -95,6 +107,7 @@ foreach($failure in @('none','running','digest','import','verify')){
         }
     }finally{
         $env:ProgramData=$originalProgramData
+        $env:PNT_COORDINATED_UPDATE=$originalCoordinated
         if([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($fixture)).TrimEnd('\') -eq $testRoot.TrimEnd('\')){
             Remove-Item -LiteralPath $fixture -Recurse -Force
         }

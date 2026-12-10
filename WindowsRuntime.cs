@@ -13,10 +13,16 @@ internal static class WindowsRuntime
 {
     static readonly Version MinimumWinFsp = new(2, 2, 26323);
 
-    internal static async Task Prepare(string workspace)
+    internal static async Task Prepare(string workspace, bool offline = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var token = deadline.Token;
+        if (offline)
+        {
+            if (!WinFspReady()) throw new IOException("Для обновления без сети заранее установите совместимый WinFsp.");
+            await WindowsTapInstaller.PrepareDriver(null, token, offline: true);
+            return;
+        }
         using var identity = GetIdentity();
         using var members = Connect(identity);
         // A new installer may prepare drivers while the previous core is still running.

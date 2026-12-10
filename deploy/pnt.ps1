@@ -129,6 +129,10 @@ try {
     }
     if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run from an Administrator terminal.'}
     $cold=[bool]$CoordinatorConfig
+    $coordinated=$env:PNT_COORDINATED_UPDATE -eq '1'
+    if($coordinated -and ($Action -ne 'update' -or !$LocalOnly -or !$ComponentPackage -or $cold -or $EventId -or $SourcesReady)){
+        throw 'The coordinated update requires a staged package.'
+    }
     if($cold -and ($Action -ne 'update' -or !$LocalOnly -or !$ComponentPackage -or $EventId -or $SourcesReady)){
         throw 'CoordinatorConfig requires a local-only update with a release package and its SHA-256.'
     }
@@ -297,10 +301,12 @@ try {
         }
         # Previously published packages also serve as recovery packages for older nodes.
         $kitWorker=if($kit){Join-Path $kit 'deploy\pnt.ps1'}else{$null}
-        if((-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
+        if($coordinated -or (-not $kit) -or ($kitWorker -and (Test-Path -LiteralPath $kitWorker) -and
             (Select-String -LiteralPath $kitWorker -SimpleMatch "'_prepare-windows-runtime'" -Quiet))){
             Begin-Stage 'Preparing WinFsp and TAP-Windows6' 64
-            Native (Join-Path $build 'pnt.exe') -Arguments @('_prepare-windows-runtime',$temp)
+            $runtimeArguments=@('_prepare-windows-runtime',$temp)
+            if($coordinated){$runtimeArguments+='--offline'}
+            Native (Join-Path $build 'pnt.exe') -Arguments $runtimeArguments
             Stage 'Windows drivers ready'
         }
         if($cold){Assert-PntColdServiceStopped}

@@ -220,6 +220,29 @@ esac
             with self.subTest(failure=failure):
                 self.run_worker(failure=failure)
 
+    def test_coordinated_runtime_cannot_fall_back_to_online_install(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        runtime = re.search(r"(?ms)^prepare_cached_runtime\(\) \{.*?^\}", source).group()
+        script = """
+set -eu
+COLD=0
+KIT_DIR=/this-pnt-test-kit-does-not-exist
+runtime_packages() { :; }
+runtime_installed() { return 1; }
+install_dependencies() { echo online-fallback; }
+die() { echo "$1"; exit 1; }
+""" + runtime + "\nprepare_cached_runtime"
+        for coordinated in ("0", "1"):
+            with self.subTest(coordinated=coordinated):
+                result = subprocess.run([SHELL, "-c", script], capture_output=True, text=True, timeout=10,
+                                        env=dict(os.environ, PNT_COORDINATED_UPDATE=coordinated))
+                if coordinated == "1":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("online-fallback", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn("online-fallback", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
