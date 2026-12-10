@@ -5,7 +5,7 @@ namespace Pnt;
 internal enum StorageVolumeMode { ReadWrite, ReadOnly, Draining, Offline, Error }
 
 internal sealed record StorageVolume(Guid Id, string Path, string Disk, string Location, long Limit, long Reserve, int Priority,
-    StorageVolumeMode Mode, long SystemReserve = 0);
+    StorageVolumeMode Mode, long SystemReserve = 0, bool DetachRequested = false);
 internal readonly record struct StorageBlockId(Guid Domain, string Hash);
 internal sealed record StorageBlockLocation(StorageBlockId Block, Guid Volume, int Length, long Allocated);
 internal sealed record StorageCachedReplica(StorageBlockLocation Block, string Source, Guid Version);
@@ -38,6 +38,15 @@ internal sealed class StorageIndex : IDisposable
                   volume TEXT PRIMARY KEY REFERENCES local_volumes(id) ON DELETE CASCADE, bytes INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS local_default_volume(
                   singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+                CREATE TABLE IF NOT EXISTS local_default_volume_identity(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                  volume TEXT NOT NULL REFERENCES local_volumes(id));
+                CREATE TABLE IF NOT EXISTS local_volume_detach(
+                  volume TEXT PRIMARY KEY REFERENCES local_volumes(id) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS local_volume_pressure(
+                  singleton INTEGER PRIMARY KEY CHECK(singleton=1), node INTEGER NOT NULL, disks TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS local_block_pins(
+                  domain TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(domain,hash));
                 CREATE TABLE IF NOT EXISTS local_pool_reserve(
                   singleton INTEGER PRIMARY KEY CHECK(singleton=1), percent INTEGER NOT NULL CHECK(percent BETWEEN 0 AND 100));
                 CREATE TABLE IF NOT EXISTS local_volume_balance(
@@ -94,26 +103,37 @@ internal sealed class StorageIndex : IDisposable
     internal StorageVolume[] Volumes()
     {
         using var command = Command("""
-            SELECT v.id,v.path,v.disk,v.location,v.quota,v.reserve,v.priority,v.mode,coalesce(s.bytes,0)
-            FROM local_volumes v LEFT JOIN local_system_reserves s ON s.volume=v.id ORDER BY v.path
+            SELECT v.id,v.path,v.disk,v.location,v.quota,v.reserve,v.priority,v.mode,coalesce(s.bytes,0),d.volume IS NOT NULL
+            FROM local_volumes v LEFT JOIN local_system_reserves s ON s.volume=v.id
+            LEFT JOIN local_volume_detach d ON d.volume=v.id ORDER BY v.path
             """);
         using var rows = command.ExecuteReader();
         var volumes = new List<StorageVolume>();
         while (rows.Read())
             volumes.Add(new(Guid.ParseExact(rows.GetString(0), "N"), rows.GetString(1), rows.GetString(2), rows.GetString(3),
-                rows.GetInt64(4), rows.GetInt64(5), rows.GetInt32(6), (StorageVolumeMode)rows.GetInt32(7), rows.GetInt64(8)));
+                rows.GetInt64(4), rows.GetInt64(5), rows.GetInt32(6), (StorageVolumeMode)rows.GetInt32(7), rows.GetInt64(8), rows.GetBoolean(9)));
         return volumes.ToArray();
     }
 
-    internal bool DefaultVolumeInitialized()
+    internal Guid DefaultVolume()
+    {
+        using var command = Command("SELECT volume FROM local_default_volume_identity WHERE singleton=1");
+        return command.ExecuteScalar() is string id ? Guid.ParseExact(id, "N") : Guid.Empty;
+    }
+
+    internal bool HasLegacyDefaultVolume()
     {
         using var command = Command("SELECT 1 FROM local_default_volume WHERE singleton=1");
         return command.ExecuteScalar() is not null;
     }
 
-    internal void RememberDefaultVolume(SqliteTransaction? transaction = null)
+    internal void RememberDefaultVolume(Guid id, SqliteTransaction? transaction = null)
     {
-        using var command = Command("INSERT OR IGNORE INTO local_default_volume(singleton) VALUES(1)");
+        using var command = Command("""
+            INSERT OR IGNORE INTO local_default_volume(singleton) VALUES(1);
+            INSERT INTO local_default_volume_identity(singleton,volume) VALUES(1,$volume)
+            ON CONFLICT(singleton) DO UPDATE SET volume=excluded.volume;
+            """, ("$volume", id.ToString("N")));
         command.Transaction = transaction;
         command.ExecuteNonQuery();
     }
@@ -132,8 +152,52 @@ internal sealed class StorageIndex : IDisposable
             ("$system", volume.SystemReserve));
         command.Transaction = transaction;
         command.ExecuteNonQuery();
-        if (initializeDefault) RememberDefaultVolume(transaction);
+        using var detach = Command(volume.DetachRequested
+            ? "INSERT OR IGNORE INTO local_volume_detach(volume) VALUES($id)"
+            : "DELETE FROM local_volume_detach WHERE volume=$id", ("$id", volume.Id.ToString("N")));
+        detach.Transaction = transaction;
+        detach.ExecuteNonQuery();
+        if (initializeDefault) RememberDefaultVolume(volume.Id, transaction);
         transaction.Commit();
+    }
+
+    internal StoragePressure PreviousPressure()
+    {
+        using var command = Command("SELECT node,disks FROM local_volume_pressure WHERE singleton=1");
+        using var row = command.ExecuteReader();
+        return row.Read()
+            ? new(row.GetBoolean(0), System.Text.Json.JsonSerializer.Deserialize<HashSet<string>>(row.GetString(1)) ?? [], null)
+            : new(false, [], null);
+    }
+
+    internal void RememberPressure(StoragePressure pressure)
+    {
+        using var command = Command("""
+            INSERT INTO local_volume_pressure(singleton,node,disks) VALUES(1,$node,$disks)
+            ON CONFLICT(singleton) DO UPDATE SET node=excluded.node,disks=excluded.disks;
+            """, ("$node", pressure.Node), ("$disks", System.Text.Json.JsonSerializer.Serialize(pressure.Disks)));
+        command.ExecuteNonQuery();
+    }
+
+    internal bool IsPinned(StorageBlockId block)
+    {
+        using var command = Command("SELECT 1 FROM local_block_pins WHERE domain=$domain AND hash=$hash",
+            ("$domain", block.Domain.ToString("N")), ("$hash", block.Hash));
+        return command.ExecuteScalar() is not null;
+    }
+
+    internal void Pin(StorageBlockId block)
+    {
+        using var command = Command("INSERT OR IGNORE INTO local_block_pins(domain,hash) VALUES($domain,$hash)",
+            ("$domain", block.Domain.ToString("N")), ("$hash", block.Hash));
+        command.ExecuteNonQuery();
+    }
+
+    internal int PendingBlocks(Guid volume, bool keepSystem)
+    {
+        using var command = Command("SELECT count(*) FROM local_blocks WHERE volume=$volume AND ($all OR domain<>$system)",
+            ("$volume", volume.ToString("N")), ("$all", !keepSystem), ("$system", StorageMetadata.SystemArea.ToString("N")));
+        return checked((int)(long)command.ExecuteScalar()!);
     }
 
     internal void RemoveVolume(Guid id)
@@ -163,6 +227,42 @@ internal sealed class StorageIndex : IDisposable
             result.Add(id, new(id, volume, rows.GetInt32(2), rows.GetInt64(3)));
         }
         return result;
+    }
+
+    internal StorageBlockLocation[] DrainLocations(Guid volume, bool keepSystem, StorageBlockId? after, int limit)
+    {
+        using var command = Command("""
+            SELECT domain,hash,length,allocated FROM local_blocks
+            WHERE volume=$volume AND ($all OR domain<>$system)
+              AND (domain>$afterDomain OR (domain=$afterDomain AND hash>$afterHash))
+            ORDER BY domain,hash LIMIT $limit
+            """, ("$volume", volume.ToString("N")), ("$all", !keepSystem), ("$system", StorageMetadata.SystemArea.ToString("N")),
+            ("$afterDomain", after?.Domain.ToString("N") ?? ""), ("$afterHash", after?.Hash ?? ""), ("$limit", limit));
+        using var rows = command.ExecuteReader();
+        var result = new List<StorageBlockLocation>();
+        while (rows.Read())
+            result.Add(new(new(Guid.ParseExact(rows.GetString(0), "N"), rows.GetString(1)), volume, rows.GetInt32(2), rows.GetInt64(3)));
+        return result.ToArray();
+    }
+
+    internal StorageBlockLocation[] ReclaimLocations(Guid[] volumes)
+    {
+        if (volumes.Length == 0) return [];
+        var bindings = volumes.Select((id, number) => ("$volume" + number, (object)id.ToString("N"))).ToArray();
+        var names = string.Join(',', bindings.Select(binding => binding.Item1));
+        using var command = Command($"""
+            SELECT b.domain,b.hash,b.volume,b.length,b.allocated FROM local_blocks b
+            LEFT JOIN local_replica_cache c USING(volume,domain,hash)
+            WHERE b.volume IN ({names})
+              AND NOT EXISTS(SELECT 1 FROM local_block_pins p WHERE p.domain=b.domain AND p.hash=b.hash)
+            ORDER BY c.source IS NULL,b.allocated DESC,b.hash LIMIT 1024
+            """, bindings);
+        using var rows = command.ExecuteReader();
+        var result = new List<StorageBlockLocation>();
+        while (rows.Read())
+            result.Add(new(new(Guid.ParseExact(rows.GetString(0), "N"), rows.GetString(1)),
+                Guid.ParseExact(rows.GetString(2), "N"), rows.GetInt32(3), rows.GetInt64(4)));
+        return result.ToArray();
     }
 
     internal long Allocated(Guid id)
@@ -236,11 +336,21 @@ internal sealed class StorageIndex : IDisposable
         command.ExecuteNonQuery();
     }
 
-    internal void RemoveBlock(StorageBlockLocation block)
+    internal void RemoveBlock(StorageBlockLocation block, bool transferPin = false)
     {
         using var command = Command("DELETE FROM local_blocks WHERE volume=$volume AND domain=$domain AND hash=$hash",
             ("$volume", block.Volume.ToString("N")), ("$domain", block.Block.Domain.ToString("N")), ("$hash", block.Block.Hash));
+        using var transaction = transferPin ? Begin() : null;
+        command.Transaction = transaction;
         command.ExecuteNonQuery();
+        if (transaction is null) return;
+        using var release = Command("""
+            DELETE FROM local_block_pins WHERE domain=$domain AND hash=$hash
+              AND NOT EXISTS(SELECT 1 FROM local_blocks WHERE domain=$domain AND hash=$hash)
+            """, ("$domain", block.Block.Domain.ToString("N")), ("$hash", block.Block.Hash));
+        release.Transaction = transaction;
+        release.ExecuteNonQuery();
+        transaction.Commit();
     }
 
     internal void Reconcile(Guid volume, IReadOnlyCollection<StorageBlockLocation> present)

@@ -281,6 +281,12 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
 
     internal async Task Serve(Stream stream, Message request, CancellationToken token)
     {
+        if (request.Type == DistributionHint)
+        {
+            AcceptDistributionHint(request);
+            await Peer.Send(stream, new Message(DistributionHint, RequestId: request.RequestId), token);
+            return;
+        }
         if (request.Type == Catalog && UsesStorage && storage is { IsConfigured: true } core)
         {
             var catalog = core.UseFiles(files => files.DistributionCatalog(), token).Where(component => Valid(component)).ToArray();

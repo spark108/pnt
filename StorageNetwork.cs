@@ -10,7 +10,8 @@ namespace Pnt;
 internal record StoragePeerCall(int Protocol, string Sender, string Target, string Kind, Guid Nonce, long Expires,
     Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null, int Length = 0);
 internal record StoragePeerEnvelope(StoragePeerCall Call, byte[] Certificate, byte[] Signature);
-internal record StoragePeerInfo(int Protocol, StorageArea[] Areas, StoragePoolSpace? Space = null, Guid[]? WritableAreas = null);
+internal record StoragePeerInfo(int Protocol, StorageArea[] Areas, StoragePoolSpace? Space = null, Guid[]? WritableAreas = null,
+    bool PriorityMetadata = false);
 internal record StoragePeerStatus(string Node, StoragePeerInfo? Storage, string? Error);
 
 internal sealed partial class StorageNetwork(Store members, X509Certificate2 identity)
@@ -81,7 +82,8 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         try
         {
             var call = Authenticate(message);
-            var limit = call.Kind is "block" or "placed-block" or "store-block" ? transfers : queries;
+            var limit = call.Kind is "block" or "placed-block" or "store-block" or "store-block-retained" or
+                "store-block-high" or "store-block-low" ? transfers : queries;
             if (!await limit.WaitAsync(0, token)) throw new IOException("Узел Storage занят.");
             slot = limit;
             switch (call.Kind)
@@ -94,7 +96,16 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     var page = core.UseFiles(files => files.JournalPage(call.Area, call.Sender, call.Cursor!), token);
                     await Send("storage-journal-page", page);
                     break;
-                case "store-block" when call.Hashes is [var offered] && call.Version != Guid.Empty &&
+                case "priority-streams" when call.Hashes.Length == 0 && call.Cursor is null:
+                    var priorities = core.UseFiles(files => files.PriorityStreams(call.Area, call.Sender), token);
+                    await Send("storage-priority-streams", priorities);
+                    break;
+                case "priority-page" when call.Hashes.Length == 0 && ValidCursor(call.Cursor):
+                    var priorityPage = core.UseFiles(files => files.PriorityPage(call.Area, call.Sender, call.Cursor!), token);
+                    await Send("storage-priority-page", priorityPage);
+                    break;
+                case "store-block" or "store-block-retained" or "store-block-high" or "store-block-low"
+                    when call.Hashes is [var offered] && call.Version != Guid.Empty &&
                     call.Length is > 0 and <= StorageChunker.Maximum && StorageBlockFile.Valid(new(call.Area, offered)):
                     core.UseFiles(files => { files.CanAcceptPlacement(call.Sender, call.Area); return true; }, token);
                     await Send("storage-block-ready", call.Length);
@@ -102,7 +113,14 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     await stream.ReadExactlyAsync(incoming, token);
                     if (StorageBlockFile.Identify(call.Area, incoming).Hash != offered)
                         throw new InvalidDataException("Полученный блок Storage повреждён.");
-                    var receipt = await core.UseFilesAsync(files => files.AcceptPlacement(call.Sender, call.Area, incoming, token, this), token);
+                    var priority = call.Kind switch
+                    {
+                        "store-block-high" => StoragePriority.High,
+                        "store-block-low" => StoragePriority.Low,
+                        _ => StoragePriority.Medium
+                    };
+                    var receipt = await core.UseFilesAsync(files => files.AcceptPlacement(call.Sender, call.Area, incoming, token, this,
+                        retained: call.Kind == "store-block-retained", priority: priority), token);
                     await Send("storage-block-saved", SignPlacement(call, receipt));
                     break;
                 case "hello" when call.Hashes.Length == 0:
@@ -111,7 +129,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     var writable = core.UseFiles(files => files.SyncTargets().Where(peer => peer.Node == call.Sender)
                         .Select(peer => peer.Area).ToArray(), token);
                     var space = writable.Length == 0 ? null : core.LocalPoolSpace(token);
-                    await Send("storage-hello", new StoragePeerInfo(Protocol, areas, space, writable));
+                    await Send("storage-hello", new StoragePeerInfo(Protocol, areas, space, writable, PriorityMetadata: true));
                     break;
                 case "locate" or "locate-stable" when call.Hashes.Length > 0:
                     var hashes = core.UseFiles(files =>
@@ -163,6 +181,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         var info = reply.Deserialize<StoragePeerInfo>(App.Json) ?? throw new IOException("Узел не вернул возможности Storage.");
         if (info.Space is { } space && (space.Capacity < 0 || space.Reserve < 0 || space.Free < 0 || space.Free > space.Capacity ||
             space.ReservePercent is < 0 or > 100)) throw new IOException("Некорректная ёмкость узла Storage.");
+        ObservePriorityCapability(target, info);
         return info;
     }
 

@@ -372,7 +372,24 @@ internal sealed partial class StorageControl : IDisposable
             catch (FileNotFoundException) { return new ImportDestination(false, false); }
         }
         if (args is ["policy", "show", var policyArea, .. var showPolicy])
-            return files.Policy(policyArea, Option(showPolicy, "--path") ?? "/");
+        {
+            var requestedPath = Option(showPolicy, "--path") ?? "/";
+            var policy = files.Policy(policyArea, requestedPath);
+            return new { policy.Mode, policy.Minimum, policy.Target, policy.Root, Priority = files.Priority(policyArea, requestedPath).ToString() };
+        }
+        if (args is ["policy", "priority", var priorityArea, var level, .. var priorityOptions])
+        {
+            var priority = level.ToLowerInvariant() switch
+            {
+                "high" => StoragePriority.High,
+                "medium" => StoragePriority.Medium,
+                "low" => StoragePriority.Low,
+                _ => throw new ArgumentException("Приоритет должен быть High, Medium или Low.")
+            };
+            var recursive = priorityOptions.Contains("--recursive", StringComparer.Ordinal);
+            var requestedPath = Option(priorityOptions.Where(option => option != "--recursive").ToArray(), "--path") ?? "/";
+            return new { Priority = files.SetPriority(priorityArea, requestedPath, priority, recursive).ToString() };
+        }
         if (args is ["policy", "set", var setArea, var storagePolicy, .. var setPolicy])
             return files.SetPolicy(setArea, Option(setPolicy, "--path") ?? "/", StoragePolicy.For(storagePolicy,
                 OptionInteger(setPolicy, "--minimum"), OptionInteger(setPolicy, "--target")));
@@ -529,10 +546,14 @@ internal sealed partial class StorageControl : IDisposable
         if (args is ["status"] or ["volume", "list"])
         {
             var status = payload.Deserialize<StorageStatus>(App.Json)!;
-            CliOutput.Table(["ID", "Каталог", "Состояние", "Занято", "Резерв", "Резерв system", "Доступно для записи", "Ошибка"],
-                status.Volumes.Select(volume => new CliCell[] { volume.Id.ToString("N"), volume.Path, volume.State.ToString(),
-                    volume.Used.ToString(), volume.Reserve.ToString(), volume.SystemReserve.ToString(), volume.Writable.ToString(), volume.Error ?? "" }));
+            CliOutput.Table(["ID", "Каталог", "Состояние", "Занято", "Резерв", "Резерв system", "Доступно для записи", "Осталось блоков", "Причина"],
+                status.Volumes.Select(volume => new CliCell[] { volume.Id.ToString("N"), volume.Path + (volume.Default ? " [по умолчанию]" : ""),
+                    VolumeState(volume.State), volume.Used.ToString(), volume.Reserve.ToString(), volume.SystemReserve.ToString(),
+                    volume.Writable.ToString(), volume.Remaining?.ToString() ?? "", volume.Error ?? VolumeReason(volume.StateReason) }));
             Console.WriteLine($"Физические тома: доступно {status.Free} / {status.Capacity} байт. Резерв метаданных: {status.MetadataReserve} байт.");
+            if (status.FreeAfterReserve is { } available)
+                Console.WriteLine($"На узле после резерва: {available} байт." +
+                    (status.PressureDisabled ? " Запись новых обычных блоков приостановлена." : ""));
             if (status.DefaultVolumeError is { } defaultError)
                 Console.Error.WriteLine("pnt: том Storage по умолчанию: " + defaultError);
             if (args is ["status"] && status.Areas is { Length: > 0 } areas)
@@ -566,6 +587,23 @@ internal sealed partial class StorageControl : IDisposable
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));
         return 0;
     }
+
+    static string VolumeState(StorageVolumeMode mode) => mode switch
+    {
+        StorageVolumeMode.ReadWrite => "Чтение и запись",
+        StorageVolumeMode.Draining => "Без новых блоков",
+        StorageVolumeMode.ReadOnly => "Только чтение",
+        StorageVolumeMode.Offline => "Отключён",
+        _ => "Нет доступа"
+    };
+
+    static string VolumeReason(string? reason) => reason switch
+    {
+        "manual" => "Отключение вручную",
+        "node-space" => "Мало места на узле",
+        "disk-space" => "Мало места на файловой системе",
+        _ => ""
+    };
 
     StorageMounts MountService() => mounts ?? throw new IOException("Служба монтирования PNT Storage недоступна.");
 

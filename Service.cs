@@ -24,6 +24,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
             {
                 ftp.Storage = new(value, storageNetwork);
                 components.BindStorage(value);
+                value.DistributionCommitted = components.EnqueuePublishedDistribution;
                 if (ComponentRelease.Installed is { } revision) web.Assets = new(components, revision);
             }
         }
@@ -76,9 +77,11 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
             ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
-        var storageWork = Storage is { } storage ? storageNetwork.RunSync(storage, stop.Token) : Task.CompletedTask;
+        var storageWork = Storage is { } storage ?
+            Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
-        var componentWork = Storage is null ? Task.CompletedTask : components.MaintainStorage(stop.Token);
+        var componentWork = Storage is null ? Task.CompletedTask :
+            Task.WhenAll(components.MaintainStorage(stop.Token), components.ReplicateSystemDistribution(stop.Token));
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
@@ -284,7 +287,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
-            case ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog when routed:
+            case ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint when routed:
                 await components.Serve(stream, request, stop.Token);
                 break;
             case StorageNetwork.Request when routed && Storage is { } storage:
@@ -332,7 +335,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
         var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now ||
-            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or StorageNetwork.Request))
+            task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint or StorageNetwork.Request))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
         }
@@ -494,6 +497,7 @@ sealed class Service(Store db, X509Certificate2 cert, ProxyService proxyService,
     {
         var update = db.Update();
         if (update?.Wave is null || db.Get("update_applied") == update.Id ||
+            UpdateRollout.PrecedesLocalUpdate(update, ComponentRelease.Installed, Path.Combine(App.ConfigDir, "local-update")) ||
             !UpdateRollout.CanStart(update, id, db.Nodes().ToArray(), updateContacts, App.Now)) return;
         if (db.Get("update_attempt_id") == update.Id && long.TryParse(db.Get("update_attempt_time"), out var last) && App.Now - last < 300_000) return;
         db.Set("update_attempt_id", update.Id);

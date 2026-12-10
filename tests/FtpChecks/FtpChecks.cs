@@ -55,9 +55,13 @@ static class FtpChecks
             var content=RandomNumberGenerator.GetBytes(19_500);
             var version=storage.UseFiles(files=>files.Write("general","/relay.bin",new MemoryStream(content),null,stop.Token)
                 .GetAwaiter().GetResult(),stop.Token);
-            var failed=await VolumeMode(storage,storagePath,sourceVolume,new StorageNetwork(stores[2],certs[2]));
-            Assert(failed?.Error is not null && storage.VolumeStatus(stop.Token).Volumes.Single().Mode==StorageVolumeMode.ReadWrite,
-                "Offline accepted a volume with a unique block and no destination");
+            var waiting=await VolumeMode(storage,storagePath,sourceVolume,new StorageNetwork(stores[2],certs[2]));
+            var waitingVolume=storage.VolumeStatus(stop.Token).Volumes.Single();
+            Assert(waiting?.Error is null && waitingVolume.State==StorageVolumeMode.Draining && waitingVolume.Remaining==1,
+                "A volume with a unique block and no destination must keep the block readable in draining mode");
+            var resumed=await VolumeMode(storage,storagePath,sourceVolume,new StorageNetwork(stores[2],certs[2]),"read-write");
+            Assert(resumed?.Error is null && storage.VolumeStatus(stop.Token).Volumes.Single().Mode==StorageVolumeMode.ReadWrite,
+                "A manual cancellation did not reopen the pending volume");
             var hash=Convert.ToHexStringLower(SHA256.HashData(content));
             var caller=new StorageNetwork(stores[0],certs[0]);
             await Denied(()=>caller.Probe(ids[2],stop.Token),"Unadmitted Storage peer accepted");
@@ -156,6 +160,24 @@ static class FtpChecks
             var tree=Tree(storage);
             Assert(tree.Length==1 && tree.SequenceEqual(Tree(otherStorage)),"Concurrent directory moves caused a cycle or divergence");
             Console.WriteLine("PASS: signed journal synchronization, duplicate transfer, remote range, concurrent versions and cycle-free merge.");
+
+            storage.UseFiles(files =>
+            {
+                files.Mkdir("general", "/priority-fixture");
+                files.SetPriority("general", "/priority-fixture", StoragePriority.High);
+                files.Mkdir("general", "/priority-fixture/subdirectory");
+                return true;
+            }, stop.Token);
+            await Synchronize(caller,otherStorage,ids[2],true);
+            Assert(caller.PriorityMetadataReady([new(ids[2], area)]) &&
+                otherStorage.UseFiles(files => files.Priority("general", "/priority-fixture/subdirectory"), stop.Token)==StoragePriority.High,
+                "A routed priority stream did not preserve the new directory's assigned priority");
+            otherStorage.UseFiles(files => files.SetPriority("general", "/priority-fixture", StoragePriority.Low, recursive: true), stop.Token);
+            await Synchronize(reverse,storage,ids[0],true);
+            Assert(storage.UseFiles(files => files.Priority("general", "/priority-fixture/subdirectory"), stop.Token)==StoragePriority.Low,
+                "A recursive priority change from another author did not propagate through the relay");
+            await Synchronize(caller,otherStorage,ids[2],false);
+            Console.WriteLine("PASS: routed priority inheritance, independent signed streams and recursive priority updates from another author.");
 
             using var snapshotResponse=new MemoryStream();
             var storageSecret=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(storagePath,"storage","authority.key")));
@@ -274,16 +296,21 @@ static class FtpChecks
             var detached=await VolumeMode(storage,storagePath,sourceVolume,reverse);
             Assert(detached?.Error is null && storage.VolumeStatus(stop.Token).Volumes.Single().Mode==StorageVolumeMode.Offline,
                 "Offline did not detach after remote placement: "+detached?.Error);
-            Assert((await caller.Download(ids[2],area,unique.Id,uniqueHash,stop.Token)).SequenceEqual(evacuated),
+            var physicalBlock=new StorageBlockId(area,uniqueHash);
+            Assert(!File.Exists(StorageBlockFile.Name(volume,physicalBlock)) &&
+                (await caller.Download(ids[2],area,unique.Id,uniqueHash,stop.Token)).SequenceEqual(evacuated),
                 "The migrated block was not readable through its original Storage node");
-            Console.WriteLine("PASS: volume detachment checks, refusal without a destination, remote migration and read after detachment.");
+            await Synchronize(caller,otherStorage,ids[2],true);
+            Assert(await reverse.HasBlock(ids[0],area,unique.Id,uniqueHash,stop.Token,stable:true),
+                "The transfer did not create a stable verified copy on the destination node");
+            Console.WriteLine("PASS: volume detachment waits without a destination, transfers, frees the source and preserves routed reads.");
 
-            async Task<Message?> VolumeMode(StorageControl core,string root,Guid id,StorageNetwork network)
+            async Task<Message?> VolumeMode(StorageControl core,string root,Guid id,StorageNetwork network,string mode="offline")
             {
                 using var response=new MemoryStream();
                 var authority=Convert.ToBase64String(await File.ReadAllBytesAsync(Path.Combine(root,"storage","authority.key")));
                 await core.Serve(response,new Message(StorageControl.Request,Secret:authority,
-                    StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","mode",id.ToString(),"offline"})),stop.Token,network);
+                    StoreData:System.Text.Json.JsonSerializer.SerializeToElement(new[]{"volume","mode",id.ToString(),mode})),stop.Token,network);
                 response.Position=0;
                 return await Peer.Read(response);
             }

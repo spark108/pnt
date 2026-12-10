@@ -22,24 +22,30 @@ internal sealed partial class StorageMetadata
 
     internal StorageAreaStatus[] AreaStatus(string self, Guid[] readableVolumes)
     {
-        var defaults = Areas().Select(area => new { area = Id(area.Id), target = StoragePolicy.Default(area).Target });
+        var defaults = Areas().Select(area =>
+        {
+            var policy = StoragePolicy.Default(area);
+            return new { area = Id(area.Id), target = policy.Target, minimum = policy.Minimum };
+        });
         var peers = SyncTargets().Where(peer => peer.Node != self).Select(peer => new { area = Id(peer.Area), node = peer.Node });
         return Read("""
             WITH RECURSIVE
             readable AS (SELECT value FROM json_each($volumes)),
             eligible AS (SELECT value->>'area', value->>'node' FROM json_each($peers)),
-            entry_targets(id,area,target) AS (
-              SELECT r.id,r.area,coalesce(p.target,d.value->>'target')
+            entry_targets(id,area,target,minimum) AS (
+              SELECT r.id,r.area,coalesce(p.target,d.value->>'target'),coalesce(p.minimum,d.value->>'minimum')
               FROM json_each($defaults) d JOIN vfs_entries r ON r.id=d.value->>'area'
               LEFT JOIN vfs_policies p ON p.entry=r.id
               UNION ALL
-              SELECT e.id,e.area,coalesce(p.target,t.target)
+              SELECT e.id,e.area,coalesce(p.target,t.target),coalesce(p.minimum,t.minimum)
               FROM entry_targets t JOIN vfs_entries e ON e.area=t.area AND e.parent=t.id
               LEFT JOIN vfs_policies p ON p.entry=e.id
             ),
             blocks AS (
-              SELECT t.area,p.hash,sum(p.length) AS logical_bytes,max(p.length) AS unique_bytes,max(t.target) AS target
+              SELECT t.area,p.hash,sum(p.length) AS logical_bytes,max(p.length) AS unique_bytes,
+                max(CASE level.priority WHEN 0 THEN t.minimum WHEN 2 THEN max(2,t.target) ELSE t.target END) AS target
               FROM entry_targets t JOIN vfs_versions v ON v.entry=t.id JOIN vfs_parts p ON p.version=v.id
+              LEFT JOIN vfs_entry_priorities level ON level.area=t.area AND level.entry=t.id
               GROUP BY t.area,p.hash
             ),
             totals AS (
@@ -144,24 +150,34 @@ internal sealed partial class StorageMetadata
         "SELECT node FROM vfs_remote_placements WHERE area=$area AND hash=$hash ORDER BY node", row => row.GetString(0),
         ("$area", Id(block.Domain)), ("$hash", block.Hash)).ToArray();
 
-    internal StorageReplicaItem[] ReplicaBatch(Guid area, Guid? file)
+    internal StorageReplicaItem[] ReplicaBatch(Guid area, Guid? file, StoragePriority priority)
     {
         return Read("""
             SELECT p.version,p.offset,p.length,p.hash,v.entry FROM vfs_parts p
             JOIN vfs_versions v ON v.id=p.version JOIN vfs_entries e ON e.id=v.entry
-            LEFT JOIN vfs_replication_cursors c ON c.area=e.area AND $file=''
-            WHERE e.area=$area AND ($file='' OR e.id=$file) AND (c.version IS NULL OR (p.version,p.offset)>(c.version,c.offset))
+            LEFT JOIN vfs_replication_cursors c ON c.area=$cursor AND $file=''
+            WHERE e.area=$area AND ($file='' OR e.id=$file)
+              AND (c.version IS NULL OR (p.version,p.offset)>(c.version,c.offset))
+              AND $priority = (SELECT max(coalesce(level.priority,1))
+                FROM vfs_parts refs JOIN vfs_versions ver ON ver.id=refs.version
+                JOIN vfs_entries entry ON entry.id=ver.entry
+                LEFT JOIN vfs_entry_priorities level ON level.area=entry.area AND level.entry=entry.id
+                WHERE refs.hash=p.hash AND entry.area=e.area)
             ORDER BY p.version,p.offset LIMIT 16
-            """, row => new StorageReplicaItem(Id(row, 0), new(row.GetInt64(1), row.GetInt32(2), row.GetString(3)), Id(row, 4)),
-            ("$area", Id(area)), ("$file", file is { } id ? Id(id) : "")).ToArray();
+            """, row => new StorageReplicaItem(Id(row, 0), new(row.GetInt64(1), row.GetInt32(2), row.GetString(3)), Id(row, 4), priority),
+            ("$area", Id(area)), ("$file", file is { } id ? Id(id) : ""), ("$priority", (int)priority),
+            ("$cursor", ReplicaCursorKey(area, priority))).ToArray();
     }
 
-    internal void ReplicaCursor(Guid area, StorageReplicaItem? item)
+    static string ReplicaCursorKey(Guid area, StoragePriority priority) => $"{Id(area)}:{(int)priority}";
+
+    internal void ReplicaCursor(Guid area, StoragePriority priority, StorageReplicaItem? item)
     {
-        if (item is null) Execute("DELETE FROM vfs_replication_cursors WHERE area=$area", ("$area", Id(area)));
+        var key = ReplicaCursorKey(area, priority);
+        if (item is null) Execute("DELETE FROM vfs_replication_cursors WHERE area=$area", ("$area", key));
         else Execute("""
             INSERT INTO vfs_replication_cursors(area,version,offset) VALUES($area,$version,$offset)
             ON CONFLICT(area) DO UPDATE SET version=excluded.version,offset=excluded.offset
-            """, ("$area", Id(area)), ("$version", Id(item.Version)), ("$offset", item.Extent.Offset));
+            """, ("$area", key), ("$version", Id(item.Version)), ("$offset", item.Extent.Offset));
     }
 }

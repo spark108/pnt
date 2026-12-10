@@ -108,6 +108,7 @@ static class StorageChecks
             return;
         }
         await CheckDefaultVolume(root);
+        await CheckPinnedEvacuation(root);
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         await CheckFileCoverage(root);
         await CheckAreaStatus(root);
@@ -293,23 +294,36 @@ static class StorageChecks
         }
         var manualPath = Directory.CreateDirectory(Path.Combine(root, "configured-volume")).FullName;
         Guid manualId;
+        var generalBlock = StorageBlockFile.Identify(StorageMetadata.General, new byte[] { 17, 9, 34 });
+        StorageBlockId systemBlock;
         using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
         {
-            try
-            {
-                await blocks.Detach(id, default);
-                throw new Exception("Storage detached the only copy without a target.");
-            }
-            catch (IOException) { }
-            Require(blocks.Status().Volumes.Single().Mode == StorageVolumeMode.ReadWrite,
-                "A failed detachment changed the source mode.");
+            systemBlock = blocks.Put(StorageMetadata.SystemArea, "default-system"u8).Block;
+            Require((await blocks.Detach(id, default)).Mode == StorageVolumeMode.Draining,
+                "Detachment with no destination must leave the source in no-new-blocks mode.");
+            var waiting = blocks.Status().Volumes.Single();
+            Require(waiting is { Default: true, State: StorageVolumeMode.Draining, Remaining: > 0 } &&
+                blocks.Read(generalBlock).Length == 3, "Detachment did not preserve an untransferred block.");
+            Reject(() => blocks.Put(StorageMetadata.General, "new-block-while-draining"u8));
+        }
+        using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
+        {
+            Require(blocks.Status().Volumes.Single().Remaining > 0,
+                "Restart forgot the incomplete detachment.");
             var manual = blocks.Add(manualPath, 20_000_000, 0, 0);
             manualId = manual.Id;
             blocks.SetBalanceMode("priority");
             Require(blocks.Put(StorageMetadata.General, [19, 25]).Volume == manual.Id,
                 "Priority mode did not keep the default volume behind a manually configured volume.");
-            Require((await blocks.Detach(id, default)).Mode == StorageVolumeMode.Offline,
-                "A verified migration did not detach the source.");
+            await blocks.ResumeVolumeDrains(default, (_, _, _, _) => throw new Exception("A matching local volume was skipped."));
+            Require(blocks.Status().Volumes.Single(volume => volume.Id == id).Mode == StorageVolumeMode.Offline &&
+                !File.Exists(StorageBlockFile.Name(path, generalBlock)) && File.Exists(StorageBlockFile.Name(manualPath, generalBlock)),
+                "A verified local migration did not free the detached volume.");
+            blocks.Configure(manualId, mode: StorageVolumeMode.ReadOnly);
+            Require(blocks.Put(StorageMetadata.SystemArea, "new-system-on-offline-default"u8).Volume == id &&
+                blocks.Read(systemBlock).AsSpan().SequenceEqual("default-system"u8),
+                "The default volume did not preserve system storage while offline.");
+            blocks.Configure(manualId, mode: StorageVolumeMode.ReadWrite);
         }
         using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
         {
@@ -321,23 +335,70 @@ static class StorageChecks
         }
         using (var blocks = new StorageBlockStore(metadata, mountRoot, node))
         {
-            // Reconnect the volume and verify that detaching it preserved the bytes.
             blocks.Configure(id, mode: StorageVolumeMode.ReadWrite);
+            Reject(() => blocks.Remove(id));
+            blocks.EnsureDefaultVolume(path);
+            blocks.PoolReserve(100);
+            var pressured = blocks.Status();
+            Require(pressured is { FreeAfterReserve: 0, PressureDisabled: true } &&
+                pressured.Volumes.All(volume => volume.Writable == 0), "The reserve threshold did not suspend every volume.");
+            Reject(() => blocks.Put(StorageMetadata.General, "only-system-can-write"u8));
+            Require(blocks.Put(StorageMetadata.SystemArea, "system-during-pool-pressure"u8).Volume == id,
+                "Pool pressure blocked system storage on the default volume.");
+            blocks.PoolReserve(10);
             var files = new StorageFileSystem(blocks, node, identity);
             var restored = files.Read(read, 0, null, default).Single().ToArray();
             Require(restored.SequenceEqual(new byte[] { 17, 9, 34 }), "Reattaching the default volume lost existing data.");
             Require(blocks.Status().Volumes.Single(volume => volume.Id == manualId).Mode == StorageVolumeMode.ReadWrite,
                 "The active destination volume changed mode.");
-            Require(blocks.Drain(id, default).Remaining == 0, "Default volume could not be drained.");
-            blocks.Remove(id);
+            Require((await blocks.Detach(id, default)).Mode == StorageVolumeMode.Offline, "Default volume could not be detached twice.");
         }
         using (var service = new StorageControl(data, node, identity, installationDirectory: installation))
         {
             service.Start(default);
-            Require(service.VolumeStatus(default).Volumes.All(volume => volume.Id != id),
-                "Restart recreated a removed default volume.");
+            Require(service.VolumeStatus(default).Volumes.Single(volume => volume.Default) is { Mode: StorageVolumeMode.Offline } volume &&
+                volume.Id == id, "Restart did not retain the disabled default volume and its identity.");
         }
-        Console.WriteLine("PASS: default Storage volume startup, write, detachment, restart, reattachment and permanent removal.");
+        Console.WriteLine("PASS: default Storage volume identity, pressure, resumable evacuation, system access and local balancing.");
+    }
+
+    static async Task CheckPinnedEvacuation(string root)
+    {
+        var sourcePath = Directory.CreateDirectory(Path.Combine(root, "pinned-source")).FullName;
+        var targetPath = Directory.CreateDirectory(Path.Combine(root, "pinned-target")).FullName;
+        var targetMetadata = Path.Combine(root, "pinned-target-metadata");
+        var targetMount = Path.Combine(root, "pinned-target-mount");
+        using var source = new StorageBlockStore(Path.Combine(root, "pinned-source-metadata"),
+            Path.Combine(root, "pinned-source-mount"), "0000000000000001", 0);
+        var sourceVolume = source.Add(sourcePath, long.MaxValue, 0, 0);
+        var receipt = source.Put(StorageMetadata.General, "a retained block"u8);
+        Require(source.PinPlacement(receipt.Block, receipt.Volume, default) && source.IsPlacementPinned(receipt.Block),
+            "The source could not persist a verified pin.");
+        var sourceCopy = source.Metadata(state => state.Locations(receipt.Block).Single());
+        Require(!source.TryEvict(sourceCopy, _ => true, default), "Space reclamation evicted a retained block.");
+        Require((await source.Detach(sourceVolume.Id, default, (_, _, _) => throw new IOException("Target unavailable"))).Mode
+            == StorageVolumeMode.Draining && File.Exists(StorageBlockFile.Name(sourcePath, receipt.Block)),
+            "Evacuation released its source before the receiver accepted a pin.");
+        using (var target = new StorageBlockStore(targetMetadata, targetMount, "0000000000000002", 0))
+        {
+            target.Add(targetPath, long.MaxValue, 0, 0);
+            await source.ResumeVolumeDrains(default, (_, block, bytes, token) =>
+            {
+                var saved = target.Put(block.Domain, bytes, token, stableOnly: true);
+                Require(saved.Block == block && target.PinPlacement(block, saved.Volume, token), "The receiver did not retain the block.");
+                return Task.CompletedTask;
+            });
+        }
+        Require(!File.Exists(StorageBlockFile.Name(sourcePath, receipt.Block)) && !source.IsPlacementPinned(receipt.Block),
+            "A confirmed evacuation neither released its source nor transferred custody.");
+        using var reopened = new StorageBlockStore(targetMetadata, targetMount, "0000000000000002", 0);
+        var targetCopy = reopened.Metadata(state => state.Locations(receipt.Block).Single());
+        Require(reopened.IsPlacementPinned(receipt.Block) && !reopened.TryEvict(targetCopy, _ => true, default) &&
+            reopened.Read(receipt.Block).AsSpan().SequenceEqual("a retained block"u8),
+            "Restart lost the receiver's durable pin or data.");
+        reopened.Configure(targetCopy.Volume, mode: StorageVolumeMode.ReadOnly);
+        Require(!reopened.PinPlacement(receipt.Block, targetCopy.Volume, default), "A hard read-only volume accepted new custody.");
+        Console.WriteLine("PASS: retained blocks survive failed evacuation, transfer custody and persist their receiver pin.");
     }
 
     static async Task CheckFileCoverage(string root)

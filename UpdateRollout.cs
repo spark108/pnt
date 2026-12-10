@@ -7,6 +7,19 @@ internal static class UpdateRollout
 {
     const long FreshFor = 30_000;
     internal static bool Revision(string? value) => value is { Length: 40 } && value.All(Uri.IsHexDigit);
+
+    internal static bool PrecedesLocalUpdate(UpdateNotice notice, string? installed, string marker)
+    {
+        if (!Revision(installed) || !File.Exists(marker)) return false;
+        try
+        {
+            using var input = new StreamReader(marker);
+            return input.BaseStream.Length <= 128 && input.ReadLine() == installed &&
+                long.TryParse(input.ReadLine(), out var localTime) && notice.Version <= localTime;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
     internal static bool Valid(UpdateWave? wave)
     {
         if (wave is null) return true;

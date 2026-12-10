@@ -45,7 +45,7 @@ sealed partial class ComponentCache
     {
         if (!Valid(component)) throw new InvalidDataException("Недействительная подпись дистрибутива PNT.");
         if (storage is { } core)
-            await core.UseFilesAsync(async files => { await files.StoreDistribution(component, input, token); return true; }, token);
+            await core.StoreDistribution(component, input, token);
         else await StorageControl.PutDistribution(App.Dir, certificate, component, input, token);
     }
 
@@ -170,7 +170,7 @@ sealed partial class ComponentCache
     internal async Task<bool> CloneDistribution(CancellationToken token)
     {
         if (storage is not { IsConfigured: true } core || db.Get("cluster") is null || db.Get("left") == "1" ||
-            db.Self()?.Removed != false || !core.VolumeStatus(token).Volumes.Any(volume => volume.State == StorageVolumeMode.ReadWrite)) return false;
+            db.Self()?.Removed != false || !CanWriteSystem(core, token)) return false;
         var members = db.Nodes().Where(member => !member.Removed).Select(member => member.Id).Order(StringComparer.Ordinal).ToArray();
         var peers = members.Where(member => member != self).ToArray();
         if (peers.Length == 0) return false;
@@ -189,7 +189,7 @@ sealed partial class ComponentCache
             OperationCanceledException or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or JsonException)
         { return false; }
         if (catalog is not { Length: > 0 and <= 24 }) return false;
-        foreach (var component in catalog)
+        foreach (var component in catalog.OrderByDescending(component => StorageFileSystem.SystemPriorityComponent(component.Name)))
         {
             if (!Valid(component) || ServedDistribution(component.Name, component.Sha256) is not null) continue;
             var replicas = members.OrderByDescending(member => ReplicaScore(component.Sha256, member), StringComparer.Ordinal).Take(2);
@@ -209,7 +209,7 @@ sealed partial class ComponentCache
         var source = previousDirectory ?? LegacyDirectory;
         if (!UsesStorage || storage is not { IsConfigured: true } core ||
             new DirectoryInfo(source) is not { Exists: true, LinkTarget: null } ||
-            !core.VolumeStatus(token).Volumes.Any(volume => volume.State == StorageVolumeMode.ReadWrite)) return 0;
+            !CanWriteSystem(core, token)) return 0;
         var named = new Dictionary<string, List<(string Path, CachedComponent Component)>>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(source, "*.json"))
         {
@@ -258,7 +258,7 @@ sealed partial class ComponentCache
     internal async Task<int> MirrorBootstrappingComponents(CancellationToken token)
     {
         if (storage is not { IsConfigured: true } core || !Directory.Exists(DirectoryPath) || !BootstrapOnly()) return 0;
-        if (!core.VolumeStatus(token).Volumes.Any(volume => volume.State == StorageVolumeMode.ReadWrite)) return 0;
+        if (!CanWriteSystem(core, token)) return 0;
         var count = 0;
         foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*.json"))
         {

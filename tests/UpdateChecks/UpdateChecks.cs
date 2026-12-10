@@ -35,6 +35,13 @@ static class UpdateChecks
         Assert(source.Update()?.Id == latest.Id && source.Get("update_applied") == latest.Id, "Announcement and local acknowledgement were not atomic.");
         try { source.AnnounceUpdate("invalid"); throw new Exception("Invalid commit accepted."); } catch (ArgumentException) { }
         Assert(source.Update()?.Id == latest.Id, "Invalid announcement changed state.");
+        var marker = Path.Combine(directory, "local-update");
+        var directRevision = new string('b', 40);
+        File.WriteAllLines(marker, [directRevision, latest.Version.ToString()]);
+        Assert(UpdateRollout.PrecedesLocalUpdate(latest, directRevision, marker) &&
+            !UpdateRollout.PrecedesLocalUpdate(latest with { Version = latest.Version + 1 }, directRevision, marker) &&
+            !UpdateRollout.PrecedesLocalUpdate(latest, commit, marker),
+            "Direct updates must skip old waves without suppressing a newer wave or applying the marker to a rollback.");
         CheckWaves(commit);
         CheckPlacementWave(directory, commit);
         CheckConsecutiveWaves(directory, commit);

@@ -33,6 +33,33 @@ internal sealed partial class StorageNetwork
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
+    internal async Task RunVolumeDrains(StorageControl core, CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            do
+            {
+                if (!core.IsConfigured) continue;
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromSeconds(12));
+                try
+                {
+                    await core.UseFilesAsync(async files =>
+                    {
+                        await files.ResumeVolumeDrains(this, budget.Token);
+                        return true;
+                    }, budget.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+                { Console.Error.WriteLine("pnt: Storage: " + error.Message); }
+            }
+            while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
     internal async Task<StorageSyncStatus[]> Sync(StorageControl core, string? node, CancellationToken token)
     {
         await syncing.WaitAsync(token);
@@ -76,11 +103,15 @@ internal sealed partial class StorageNetwork
                             received += core.UseFiles(files => files.Import(peer.Area, peer.Node, stream.Author, page.Records, key), token);
                         }
                     }
+                    received += await SyncPriorities(core, peer, admitted, token);
                     return new(peer, received, null);
                 }
                 catch (Exception error) when (Unavailable(error, token) || error is (InvalidDataException or CryptographicException or
                     UnauthorizedAccessException or ArgumentException or OverflowException or Microsoft.Data.Sqlite.SqliteException))
-                { return new(peer, received, error.Message); }
+                {
+                    prioritySynchronized.TryRemove(peer, out _);
+                    return new(peer, received, error.Message);
+                }
                 finally { parallel.Release(); }
             }
         }

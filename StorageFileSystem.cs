@@ -23,7 +23,14 @@ internal sealed partial class StorageFileSystem
         this.identity = identity;
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
-        Change(meta => { meta.Initialize(); meta.InitializeSystemDirectories(); meta.BootstrapJournal(identity); return true; });
+        Change(meta =>
+        {
+            meta.Initialize();
+            meta.InitializeSystemDirectories();
+            meta.MarkPublishedDistributionPriorities();
+            meta.BootstrapJournal(identity);
+            return true;
+        });
     }
 
     T ReadMetadata<T>(Func<StorageMetadata, T> operation) => blocks.Metadata(index => operation(new StorageMetadata(index, members: generalMembers)));
@@ -261,6 +268,7 @@ internal sealed partial class StorageFileSystem
         var target = Target(meta, area.Id, path);
         if (meta.Child(target.Parent.Id, target.Name) is not null) throw new IOException("Путь PNT Storage уже занят.");
         var entry = meta.Insert(area.Id, target.Parent.Id, target.Name, true);
+        meta.RecordCreatedPriority(entry, identity);
         meta.RecordEntry(entry, identity);
         meta.ReconcileIfShared(area.Id, identity);
         return meta.Entry(entry.Id);
@@ -442,14 +450,15 @@ internal sealed partial class StorageFileSystem
     internal Task<StorageVersion> WriteMounted(string name, Guid file, Guid basis, Stream data, StorageNetwork network,
         CancellationToken token) => WriteCore(name, "", data, basis, token, network, null, false, file);
 
-    internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token)
+    internal Task<StorageVersion> StoreBootstrapComponent(string path, CachedComponent component, Stream data, CancellationToken token,
+        StorageNetwork? network = null)
     {
         var parts = StoragePath.Parse(path);
         if (!ValidBootstrapPath(parts, component) ||
             !StorageBlockFile.Valid(new(StorageMetadata.SystemArea, component.Sha256)) ||
             component.Size is <= 0 or > ComponentCache.MaxSize)
             throw new ArgumentException("Недопустимый системный компонент PNT Storage.");
-        return WriteCore("system", path, data, null, token, null, component, createOnly: false);
+        return WriteCore("system", path, data, null, token, network, component, createOnly: false);
     }
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
@@ -458,6 +467,7 @@ internal sealed partial class StorageFileSystem
     {
         var privileged = component is not null || systemOwned;
         var minimum = 1;
+        var priority = StoragePriority.Medium;
         StorageSyncTarget[] peers = [];
         var draft = Change(meta =>
         {
@@ -477,6 +487,8 @@ internal sealed partial class StorageFileSystem
             if (createOnly && current is not null) throw new StoragePathOccupiedException();
             if (file is not null && Select(meta, FileEntry(current!).Id, null).Id != basis) throw new StorageWriteConflictException();
             minimum = privileged ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
+            priority = component is not null && SystemPriorityComponent(component.Name) ? StoragePriority.System :
+                meta.Priority(area.Id, current?.Id ?? target.Parent.Id);
             if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
             else if (basis is not null) throw new FileNotFoundException("Файл для базовой версии не найден.");
@@ -496,7 +508,7 @@ internal sealed partial class StorageFileSystem
                 size = checked(size + bytes.Length);
                 if (component is not null && size > component.Size) throw new IOException("Размер компонента PNT превышает подписанный.");
                 digest?.AppendData(bytes);
-                await Place(draft, block, bytes, peers, minimum, network, token, placement);
+                await Place(draft, block, bytes, peers, minimum, network, token, placement, priority);
                 placement.Advance(bytes.Length);
                 batch.Add(new(size - bytes.Length, bytes.Length, block.Hash));
                 if (batch.Count < 32) continue;
@@ -523,7 +535,10 @@ internal sealed partial class StorageFileSystem
                     draft.Base is { } parent ? [parent] : []);
                 if (component is not null && (path.StartsWith(DistributionRoot, StringComparison.Ordinal) ||
                     WebBundle.IsName(component.Name) && path.StartsWith(WebBundle.StorageRoot, StringComparison.Ordinal)))
+                {
                     meta.RecordDistribution(path, component);
+                    if (SystemPriorityComponent(component.Name)) meta.MarkSystemPriority(entry);
+                }
                 meta.RecordVersion(draft.Area, version, identity);
                 return version;
             });
@@ -540,6 +555,7 @@ internal sealed partial class StorageFileSystem
     StorageEntry NewFile(StorageMetadata meta, Guid area, Guid parent, string name)
     {
         var entry = meta.Insert(area, parent, name, false);
+        meta.RecordCreatedPriority(entry, identity);
         meta.RecordEntry(entry, identity);
         meta.ReconcileIfShared(area, identity);
         return meta.Entry(entry.Id);

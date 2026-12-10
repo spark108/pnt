@@ -87,6 +87,7 @@ static class StoreChecks
                 VpnClients = [client with { Version = now + 1000 }] });
             Assert(db.Nodes().Single(n => n.Id == B).Removed && db.Rules().Single().Removed && db.VpnClients().Single().Removed, "Stale resurrection defeated tombstones");
             await CheckLocalAccess(directory, db);
+            await StoragePriorityChecks.Run(directory);
             await StorageChecks.Run(directory);
             Console.WriteLine("PASS: one-commit sync, unchanged gossip performs no writes, concurrent freshness, immutable identities, validation, rollback, cancellation, tombstones and pooled file cleanup");
         }

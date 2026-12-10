@@ -28,11 +28,17 @@ internal sealed partial class StorageNetwork
     }
 
     internal async Task<StoragePlacementProof> PlaceBlock(string target, Guid area, Guid draft, StorageBlockId block, byte[] bytes,
-        CancellationToken token)
+        CancellationToken token, bool retained = false, StoragePriority priority = StoragePriority.Medium)
     {
         using var budget = Budget(token);
         using var connection = await routes.Connect(target, cancellation: budget.Token);
-        var call = NewCall(target, "store-block", area, draft, [block.Hash]) with { Length = bytes.Length };
+        var kind = retained ? "store-block-retained" : prioritySupport.TryGetValue(target, out var info) && info.Supported ? priority switch
+        {
+            StoragePriority.High => "store-block-high",
+            StoragePriority.Low => "store-block-low",
+            _ => "store-block"
+        } : "store-block";
+        var call = NewCall(target, kind, area, draft, [block.Hash]) with { Length = bytes.Length };
         var task = await SendCall(connection, call, budget.Token);
         var ready = await ReadReply(connection, task, target, "storage-block-ready", budget.Token);
         if (!ready.TryGetInt32(out var size) || size != bytes.Length) throw new IOException("Узел не подтвердил размер блока Storage.");

@@ -100,16 +100,21 @@ internal sealed partial class StorageMetadata
         StorageVersion? version = null, Guid? partsVersion = null, StorageExtent[]? parts = null)
     {
         var author = Certificate.Id(certificate);
-        using var epochCommand = Query("""
-            INSERT OR IGNORE INTO vfs_journal_identity(author,epoch) VALUES($author,$new);
-            SELECT epoch FROM vfs_journal_identity WHERE author=$author;
-            """, ("$author", author), ("$new", Id(Guid.NewGuid())));
-        var cursor = new StorageJournalCursor(author, Guid.ParseExact((string)epochCommand.ExecuteScalar()!, "N"), 0);
+        var cursor = new StorageJournalCursor(author, JournalEpoch(author), 0);
         using var clock = Query("SELECT coalesce(max(clock),0) FROM vfs_journal WHERE area=$area", ("$area", Id(area)));
         var change = new StorageJournalChange(area, cursor with { Sequence = checked(Frontier(area, cursor) + 1) },
             checked((long)clock.ExecuteScalar()! + 1), entry, version, partsVersion, parts);
         JournalInsert(StorageJournal.Sign(change, certificate), certificate.RawData);
         return change;
+    }
+
+    Guid JournalEpoch(string author)
+    {
+        using var epochCommand = Query("""
+            INSERT OR IGNORE INTO vfs_journal_identity(author,epoch) VALUES($author,$new);
+            SELECT epoch FROM vfs_journal_identity WHERE author=$author;
+            """, ("$author", author), ("$new", Id(Guid.NewGuid())));
+        return Guid.ParseExact((string)epochCommand.ExecuteScalar()!, "N");
     }
 
     internal void RecordEntry(StorageEntry entry, X509Certificate2? certificate)

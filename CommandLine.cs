@@ -211,7 +211,7 @@ static class CommandLine
             [("storage_id", "ID области."), ("size", "Новая квота в байтах, KiB, MiB или GiB.")],
             [("--reserve", "Новый резерв свободного места на томе.", false),
              ("--system-reserve", "Место, зарезервированное для области system.", false)]);
-        Leaf("storage volume mode", "Изменить режим тома. Offline переносит уникальные блоки перед отключением.",
+        Leaf("storage volume mode", "Изменить режим тома. Offline запускает перенос блоков на доступные тома и узлы.",
             [("storage_id", "ID области."), ("mode", "read-write, read-only или offline.")]);
         Leaf("storage volume remove", "Исключить пустую физическую область.",
             [("storage_id", "ID области.")], flags: ["--confirm"]);
@@ -253,6 +253,9 @@ static class CommandLine
         Group("storage policy", "Политика размещения области, каталога или файла.");
         var policyPath = ("--path", "Путь в области. По умолчанию корень.", false);
         Leaf("storage policy show", "Показать действующую политику.", [("area", "Имя области.")], [policyPath]);
+        Leaf("storage policy priority", "Задать приоритет репликации файла или папки.",
+            [("area", "Имя области."), ("priority", "High, Medium или Low.")], [policyPath],
+            ["--recursive"]);
         Leaf("storage policy set", "Настроить минимум и цель размещения.", [("area", "Имя области."), ("policy", "Имя политики.")],
             [policyPath, ("--minimum", "Минимум независимых копий.", false), ("--target", "Цель фонового восстановления.", false)]);
         Leaf("storage policy clear", "Вернуть наследование политики.", [("area", "Имя области.")],

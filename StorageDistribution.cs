@@ -67,7 +67,7 @@ internal sealed partial class StorageFileSystem
     static bool ValidBootstrapPath(string[] parts, CachedComponent component) =>
         string.Equals("/" + string.Join('/', parts), DistributionPath(component), StringComparison.Ordinal);
 
-    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token)
+    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token, StorageNetwork? network = null)
     {
         var name = component.Name;
         if (Distribution(name, component.Sha256) is { } existing && Open("system", existing.Path).Version.Size == component.Size)
@@ -84,7 +84,7 @@ internal sealed partial class StorageFileSystem
             if (await input.ReadAsync(buffer.AsMemory(0, 1), token) != 0) throw new IOException("Дистрибутив превышает подписанный размер.");
             return;
         }
-        await StoreBootstrapComponent(DistributionPath(component), component, input, token);
+        await StoreBootstrapComponent(DistributionPath(component), component, input, token, network);
     }
 
     internal async Task CopyDistribution(StorageDistributionEntry entry, Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,
@@ -99,6 +99,18 @@ internal sealed partial class StorageFileSystem
 internal sealed partial class StorageControl
 {
     internal const string DistributionRequest = "storage-distribution";
+    internal Action<CachedComponent>? DistributionCommitted { get; set; }
+
+    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token)
+    {
+        var added = await UseFilesAsync(async files =>
+        {
+            var existing = files.Distribution(component.Name, component.Sha256) is not null;
+            await files.StoreDistribution(component, input, token, clusterNetwork);
+            return !existing;
+        }, token);
+        if (added) DistributionCommitted?.Invoke(component);
+    }
 
     internal async Task ServeDistribution(Stream stream, Message request, ComponentCache components, CancellationToken token)
     {
@@ -114,7 +126,7 @@ internal sealed partial class StorageControl
                 if (!components.Valid(component)) throw new InvalidDataException("Недействительная подпись дистрибутива PNT.");
                 await Peer.Send(stream, new Message(Ready), token);
                 using var upload = new StorageFrames(stream);
-                await UseFilesAsync(async files => { await files.StoreDistribution(component, upload, token); return true; }, token);
+                await StoreDistribution(component, upload, token);
                 result = new Message(Result);
             }
             else if (call.Operation == "get" && (call.Name is not null || call.Hash is not null))
