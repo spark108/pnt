@@ -355,7 +355,11 @@ internal sealed partial class StorageFileSystem
         var parts = StoragePath.Parse(path);
         if (IsSystem(area) && SystemMountTarget(parts) is { } target)
             return Versions(target.Area, target.Path, deleted);
-        return ReadMetadata(meta => meta.Versions(FileEntry(ResolveStored(meta, meta.Area(area), parts, deleted)).Id));
+        return ReadMetadata(meta =>
+        {
+            var view = meta.Area(area);
+            return meta.VersionHistory(view.Id, FileEntry(ResolveStored(meta, view, parts, deleted)).Id);
+        });
     }
 
     static StorageVersion Select(StorageMetadata meta, Guid file, Guid? version)
@@ -392,7 +396,10 @@ internal sealed partial class StorageFileSystem
         {
             var area = meta.Area(name);
             var entry = FileEntry(ResolveStored(meta, area, parts));
-            var value = Select(meta, entry.Id, version);
+            var value = version is { } selected ? meta.Version(selected) : Select(meta, entry.Id, null);
+            if (value.File != entry.Id)
+                value = meta.VersionHistory(area.Id, entry.Id).FirstOrDefault(previous => previous.Id == value.Id) ??
+                    throw new FileNotFoundException("Версия относится к другому файлу.");
             meta.Verify(area.Id, value);
             return new StorageRead(area.Id, value);
         });
@@ -650,21 +657,111 @@ internal sealed partial class StorageFileSystem
         return version;
     });
 
-    internal StorageVersion Resolve(string name, string path, Guid chosen, CancellationToken token)
+    sealed record Resolution(StorageArea Area, StorageEntry File, StorageEntry Parent, string Name, StorageVersion Source,
+        Guid[] Heads, StoragePolicy Policy, int Minimum, StoragePriority Priority);
+
+    internal StorageVersion Resolve(string name, string path, Guid? chosen, CancellationToken token) =>
+        ResolveDistributed(name, path, chosen, null, token).GetAwaiter().GetResult();
+
+    internal async Task<StorageVersion> ResolveDistributed(string name, string path, Guid? chosen, StorageNetwork? network,
+        CancellationToken token)
     {
-        var read = Open(name, path, chosen);
-        Verify(read, token);
-        return Change(meta =>
+        token.ThrowIfCancellationRequested();
+        var parts = StoragePath.Parse(path);
+        var (resolution, draft, peers) = Change(meta =>
         {
-            var area = Writable(meta, name);
-            var entry = FileEntry(meta.Resolve(area.Id, StoragePath.Parse(path)));
-            RequireLocalPlacement(meta.Policy(area, entry.Id));
-            var heads = meta.Versions(entry.Id).Where(value => value.Head).Select(value => value.Id).Order().ToArray();
-            if (heads.Length < 2 || !heads.Contains(chosen))
-                throw new IOException("Выберите одну из текущих конфликтующих версий.");
-            var version = meta.PublishCopy(entry, Select(meta, entry.Id, chosen), node, heads);
-            meta.RecordVersion(area.Id, version, identity);
-            return version;
+            var plan = FindResolution(meta, name, parts, chosen);
+            meta.Verify(plan.Area.Id, plan.Source);
+            var targets = network is null ? [] : meta.SyncTargets().Where(peer => peer.Area == plan.Area.Id && peer.Node != node).ToArray();
+            if (targets.Length + 1 < plan.Minimum)
+                throw new IOException($"Политика требует устойчивого размещения на {plan.Minimum} узлах.");
+            var pending = new StorageDraft(Guid.NewGuid(), plan.Area.Id, plan.Parent.Id, plan.File.Id, plan.Name, plan.Source.Id);
+            meta.Start(pending);
+            return (plan, pending, targets);
         });
+        try
+        {
+            using var placement = blocks.BeginFile(Stream.Null, resolution.Source.Size);
+            var batch = new List<StorageExtent>(32);
+            var read = new StorageRead(resolution.Area.Id, resolution.Source);
+            long offset = 0;
+            await foreach (var part in ReadDistributed(read, 0, null, network, token))
+            {
+                var bytes = part.ToArray();
+                var block = StorageBlockFile.Identify(draft.Area, bytes);
+                await Place(draft, block, bytes, peers, resolution.Minimum, network, token, placement, resolution.Priority, WriteAccess.User);
+                placement.Advance(bytes.Length);
+                batch.Add(new(offset, bytes.Length, block.Hash));
+                offset = checked(offset + bytes.Length);
+                if (batch.Count < 32) continue;
+                Change(meta => { meta.Stage(draft.Id, batch); return true; });
+                batch.Clear();
+            }
+            token.ThrowIfCancellationRequested();
+            return Change(meta =>
+            {
+                var latest = FindResolution(meta, name, parts, chosen);
+                if (latest.File.Id != resolution.File.Id || latest.File.Deleted != resolution.File.Deleted ||
+                    latest.Parent.Id != resolution.Parent.Id || latest.Source.Id != resolution.Source.Id ||
+                    !latest.Heads.SequenceEqual(resolution.Heads)) throw new StorageWriteConflictException();
+                if (latest.Minimum > resolution.Minimum)
+                    throw new IOException("Политика изменилась во время разрешения конфликта. Повторите операцию.");
+                var entry = latest.File;
+                if (entry.Deleted)
+                {
+                    // Deletions remain permanent for the old entry ID, including on older peers.
+                    entry = NewFile(meta, draft.Area, latest.Parent.Id, latest.Name);
+                    if (meta.Priority(draft.Area, entry.Id) != latest.Priority)
+                        meta.SetPriority(entry, latest.Priority, recursive: false, identity);
+                    if (latest.Policy.Root == latest.File.Id)
+                        meta.PolicySet(entry.Id, latest.Policy);
+                }
+                meta.Stage(draft.Id, batch);
+                var version = meta.Publish(entry.Id, draft.Area, draft.Id, resolution.Source.Size, node, latest.Heads);
+                meta.RecordVersion(draft.Area, version, identity);
+                return version;
+            });
+        }
+        catch
+        {
+            try { Change(meta => { meta.Abandon(draft.Id); return true; }, WriteAccess.Internal); }
+            catch (Microsoft.Data.Sqlite.SqliteException) { }
+            throw;
+        }
+    }
+
+    static Resolution FindResolution(StorageMetadata meta, string name, string[] path, Guid? chosen)
+    {
+        var area = Writable(meta, name);
+        if (path.Length == 0) throw new IOException("Укажите путь к файлу PNT Storage.");
+        var parent = Folder(meta.Resolve(area.Id, path[..^1]));
+        var occupant = meta.Child(parent.Id, path[^1]);
+        var requested = chosen is { } selected ? meta.Version(selected) : null;
+        var entry = FileEntry(requested is null ? occupant ?? throw new FileNotFoundException("Укажите --use с ID версии удалённого файла.") :
+            meta.Entry(requested.File));
+        if (entry.Area != area.Id || !AtResolutionPath(meta, area.Id, entry, path))
+            throw new FileNotFoundException("Версия относится к другому файлу.");
+        if (occupant is not null && occupant.Id != entry.Id) throw new StoragePathOccupiedException();
+        var heads = meta.Versions(entry.Id).Where(version => version.Head).OrderBy(version => version.Id).ToArray();
+        if (entry.Deleted ? !meta.HasDeletionConflict(entry.Id) : heads.Length < 2 || requested is not null && !requested.Head)
+            throw new IOException("У указанного файла нет открытого конфликта с выбранной версией.");
+        if (heads.Length > StorageJournal.ParentLimit)
+            throw new IOException("Слишком много конфликтующих версий PNT Storage для одного разрешения.");
+        if (requested is null && !meta.SameVersionContents(heads))
+            throw new IOException("Укажите --use с ID одной из текущих конфликтующих версий.");
+        var policy = meta.Policy(area, entry.Id);
+        var minimum = entry.Deleted ? Math.Max(policy.Minimum, meta.Policy(area, parent.Id).Minimum) : policy.Minimum;
+        return new(area, entry, parent, path[^1], requested ?? heads[0], heads.Select(head => head.Id).ToArray(), policy,
+            minimum, meta.Priority(area.Id, entry.Id));
+    }
+
+    static bool AtResolutionPath(StorageMetadata meta, Guid area, StorageEntry entry, string[] path)
+    {
+        for (var index = path.Length - 1; index >= 0; index--)
+        {
+            if (entry.Parent is not { } parent || StoragePath.Key(entry.Name) != StoragePath.Key(path[index])) return false;
+            entry = meta.Entry(parent);
+        }
+        return entry.Id == area;
     }
 }

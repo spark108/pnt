@@ -327,6 +327,8 @@ internal sealed partial class StorageControl : IDisposable
                 value = await localFiles.DetachVolume(Id(offlineVolume), network, token);
             else if (network is not null && args is ["versions", "restore", var restoreVersion, var restorePath, .. var restoreOptions])
                 value = await localFiles.RestoreDistributed(Area(restoreOptions), Id(restoreVersion), restorePath, network, token);
+            else if (args is ["versions", "resolve", var resolvePath, .. var resolveOptions])
+                value = await localFiles.ResolveDistributed(Area(resolveOptions), resolvePath, OptionalId(resolveOptions, "--use"), network, token);
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
         }
@@ -498,9 +500,6 @@ internal sealed partial class StorageControl : IDisposable
             return files.Versions(Area(historyOptions), history, historyOptions.Contains("--deleted", StringComparer.Ordinal));
         if (args is ["versions", "restore", var restoreId, var restorePath, .. var restoreOptions])
             return files.Restore(Area(restoreOptions), Id(restoreId), restorePath, token);
-        if (args is ["versions", "resolve", var resolvePath, .. var resolveOptions])
-            return files.Resolve(Area(resolveOptions), resolvePath, OptionalId(resolveOptions, "--use") ??
-                throw new ArgumentException("Укажите --use."), token);
         throw new ArgumentException("Неизвестная или неподтверждённая команда Storage.");
     }
 

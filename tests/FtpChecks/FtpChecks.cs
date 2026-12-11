@@ -237,10 +237,43 @@ static class FtpChecks
                 Assert(status?.Conflicts?.Files.Any(item => item.File == shared.File) == true,
                     "Storage status RPC lost a retained edit from the conflict review");
             }
-            var recoveredEdit = await storage.UseFilesAsync(files => files.RestoreDistributed("general", edited.Id,
-                "/recover-delete-edit.bin", reverse, stop.Token), stop.Token);
-            Assert(recoveredEdit.Size == 3, "The concurrent edit could not be recovered by version ID");
-            Console.WriteLine("PASS: routed lower-clock edit appears in Storage status, remains recoverable and uses legacy-compatible signed causality.");
+            var editedBlock = StorageBlockFile.Identify(area, [3, 5, 8]);
+            Assert(!File.Exists(StorageBlockFile.Name(volume, editedBlock)), "The selected edit was already local to the resolver.");
+            async Task<Message> ResolveOverCore(StorageNetwork? network)
+            {
+                using var stream = new MemoryStream();
+                var args = new[] { "versions", "resolve", deleteEdit, "--use", edited.Id.ToString() };
+                await storage.Serve(stream, new Message(StorageControl.Request, Secret: StorageControl.ReadLocalAuthority(storagePath),
+                    StoreData: JsonSerializer.SerializeToElement(args, App.Json)), stop.Token, network);
+                stream.Position = 0;
+                return (await Peer.Read(stream))!;
+            }
+            var unavailable = await ResolveOverCore(null);
+            Assert(unavailable.Error is not null && storage.UseFiles(files => files.ReviewConflicts().Files.Any(file => file.File == shared.File), stop.Token),
+                "An unavailable selection changed the tombstone or marked the conflict resolved.");
+            await Denied(() => storage.UseFilesAsync(files => files.ResolveDistributed("general", ordinaryDelete,
+                deletedWithoutEdit.Id, reverse, stop.Token), stop.Token), "An ordinary deletion was treated as a conflict");
+            var occupant = await storage.UseFilesAsync(files => files.Write("general", deleteEdit, new MemoryStream([7]), null, stop.Token), stop.Token);
+            Assert((await ResolveOverCore(reverse)).Error is not null &&
+                storage.UseFiles(files => files.Open("general", deleteEdit).Version.Id, stop.Token) == occupant.Id,
+                "Conflict resolution overwrote an unrelated file using the old name.");
+            storage.UseFiles(files => files.Move("general", deleteEdit, "/preserved-occupant.bin"), stop.Token);
+            var resolved = await ResolveOverCore(reverse);
+            var recoveredEdit = resolved.StoreData?.Deserialize<StorageVersion>(App.Json);
+            Assert(resolved.Error is null && recoveredEdit is { Size: 3, Parents: [var sourceVersion] } && sourceVersion == edited.Id &&
+                recoveredEdit.File != shared.File && File.Exists(StorageBlockFile.Name(volume, editedBlock)),
+                "No restored file preserving the selected remote manifest was published: " + resolved.Error);
+            await Synchronize(caller, otherStorage, ids[2], true);
+            foreach (var core in new[] { storage, otherStorage })
+            {
+                var history = core.UseFiles(files => files.Versions("general", deleteEdit, deleted: false), stop.Token);
+                Assert(history.Select(item => item.Id).ToHashSet().SetEquals([shared.Id, edited.Id, recoveredEdit!.Id]) &&
+                    history.Single(item => item.Head).Id == recoveredEdit.Id &&
+                    core.UseFiles(files => files.Open("general", deleteEdit, shared.Id).Version.Id, stop.Token) == shared.Id &&
+                    core.UseFiles(files => files.ReviewConflicts().Files.All(item => item.File != shared.File), stop.Token),
+                    "A replicated resolution lost prior history or left the deletion conflict open.");
+            }
+            Console.WriteLine("PASS: routed delete/edit conflict resolves a remote-only version, preserves and replicates history, and protects occupied paths.");
 
             storage.UseFiles(files=>{files.Mkdir("general","/one");files.Mkdir("general","/two");return true;},stop.Token);
             await Synchronize(caller,otherStorage,ids[2],true);

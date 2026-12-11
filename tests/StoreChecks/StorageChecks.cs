@@ -855,7 +855,14 @@ static class StorageChecks
         var equalOther = await files.Write("projects", equalFile, new MemoryStream([8, 5, 8]), equalBase.Id, default);
         Require(equalFirst.Hash != equalOther.Hash && files.ReviewConflicts().Files.Single(file => file.File == equalBase.File) is
             { HeadCount: 2, SameContent: true }, "Equivalent bytes with distinct signed manifests were mistaken for different contents.");
+        var beforeMergeBytes = files.UniqueBytes();
+        var equalMerge = files.Resolve("projects", equalFile, null, default);
+        Require(equalMerge.Parents.SequenceEqual(new[] { equalFirst.Id, equalOther.Id }.Order()) &&
+            Read(files.Open("projects", equalFile)).SequenceEqual(new byte[] { 8, 5, 8 }) &&
+            files.UniqueBytes() == beforeMergeBytes && files.Versions("projects", equalFile, false).Length == 4,
+            "Equal-content resolution rewrote data or lost earlier versions.");
         Reject(() => files.Open("projects", path));
+        Reject(() => files.Resolve("projects", path, null, default));
         Require(Read(pinned, payload.Length - 1, 1).SequenceEqual(new byte[] { 99 }), "Pinned version changed after publishing newer data.");
         var resolved = files.Resolve("projects", path, concurrent[0].Id, default);
         Require(resolved.Parents.Length == 2 && Read(files.Open("projects", path)).SequenceEqual(new byte[] { 3, 4, 5 }),
