@@ -75,6 +75,8 @@ Require(executed is ["tap","address","0123456789abcdef","--json"],"TAP JSON addr
 await Invoke("tap","map");
 Require(executed is ["tap","map"],"TAP JSON map command did not dispatch.");
 Require((await Invoke("tap","restart")).Code == 17 && executed is ["tap","restart"], "TAP restart command did not dispatch.");
+Require((await Invoke("tap","watch")).Code == 17 && executed is ["tap","watch"], "TAP watch did not default to the local node.");
+Require((await Invoke("tap","watch","0123456789abcdef")).Code == 17 && executed is ["tap","watch","0123456789abcdef"], "TAP watch lost the selected node.");
 Require((await Invoke("tap","restart","0123456789abcdef")).Code != 0 && executed is null, "TAP restart accepted a remote node.");
 Require((await Invoke("tap","disable","--subnet","10.234.42.0/24")).Code != 0 && executed is null, "TAP disable accepted a subnet.");
 Require(rootHelp.Code == 0 && rootHelp.Output.Contains("node") && !rootHelp.Output.Contains("--servers"), "Root help must list only its commands");

@@ -61,6 +61,11 @@ static class TapControl
         }
         if (!Active(db)) throw new IOException("Узел не состоит в активном кластере.");
         var self = Certificate.Id(cert);
+        if (args is ["watch"] or ["watch", _])
+        {
+            await Watch(db, args.Length == 2 ? args[1] : self);
+            return;
+        }
         if (args is ["map"] or ["map", "--json"])
         {
             Console.WriteLine(JsonSerializer.Serialize(MapInfo(db), App.Json));
@@ -146,16 +151,32 @@ static class TapControl
         var pool = coordinated ? published?.Pool : db.TapPool();
         var epoch = Epoch(desired, pool);
         var statuses = epoch is null ? new Dictionary<string, TapStatus>(StringComparer.Ordinal) : db.TapStatuses().ToDictionary(status => status.Node);
+        var now = App.Now;
         var addresses = db.Nodes().Where(node => !node.Removed).OrderBy(node => node.Id, StringComparer.Ordinal).Select(node =>
         {
             int? octet = pool?.Octets.TryGetValue(node.Id, out var assigned) == true ? assigned : null;
             var address = epoch is not null && desired is not null && octet is { } number ? Address(desired.Subnet, number).ToString() : null;
             var applied = address is not null && statuses.TryGetValue(node.Id, out var current) &&
-                current.Epoch == epoch && current.Address == address && App.Now - current.Updated is >= 0 and < 15_000;
+                current.Epoch == epoch && current.Address == address && now - current.Updated is >= 0 and < 15_000 &&
+                current.State is "готов" or "адаптер поднят, UDP-путь не подтверждён" && Hex(current.Mac, 12) && current.Port > 0;
             return new TapAddressInfo(node.Id, address, octet, applied);
         }).ToArray();
         return new(coordinated, published is not null, desired?.Enabled == true, desired?.Subnet, desired?.Id,
             published?.Authority, published?.Generation, epoch, addresses, published?.Unassigned ?? [], published?.Changes ?? []);
+    }
+
+    internal static async Task Watch(Store db, string? target, CancellationToken cancel = default)
+    {
+        var node = target?.ToLowerInvariant() ?? db.Self()?.Id;
+        if (node is null || !Hex(node, 16) || !db.Nodes().Any(member => !member.Removed && member.Id == node))
+            throw new ArgumentException("Укажите точный ID действующего узла PNT.");
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        ConsoleCancelEventHandler interrupt = (_, args) => { args.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += interrupt;
+        try { await TapAddressWatch.Write(() => MapInfo(db), node, Console.Out, stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally { Console.CancelKeyPress -= interrupt; }
     }
 
     internal static async Task RestartLocal(X509Certificate2 cert, int port = 442)

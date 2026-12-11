@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Data.Sqlite;
 
@@ -15,12 +16,84 @@ static class TapChecks
     public static async Task Main()
     {
         await CheckSettings();
+        await CheckAddressWatch();
         CheckFrameAndWire();
         await CheckRoutedEthernet();
         await CheckVpnFailover();
         await CheckLocalRestart();
         await CheckDatabaseLockRecovery();
         Console.WriteLine("TAP checks passed.");
+    }
+
+    static async Task CheckAddressWatch()
+    {
+        var directory = Directory.CreateTempSubdirectory("pnt-tap-watch-");
+        try
+        {
+            using var db = new Store(Path.Combine(directory.FullName, "tap.db"));
+            const string self = "0101010101010101", node = "0202020202020202";
+            const string assigned = "37.0.0.2", replacement = "10.234.42.2", mac = "020000000002";
+            db.Set("cluster", "watch-check");
+            db.Set("self", self);
+            db.Put(new Node(self, "watcher", "10.1.0.1", new string('A', 64), 1));
+            db.Put(new Node(node, "adapter", "10.1.0.2", new string('B', 64), 1));
+            db.ChangeTapConfig(self, true, null);
+            var epoch = TapControl.Epoch(db.TapConfig(), db.TapPool());
+            var stamp = App.Now - 1000;
+            var ready = new TapStatus(node, epoch, assigned, mac, "готов", null, stamp - 20_000, [], Port: 44123);
+            db.PutTapStatus(ready);
+            var watch = new TapAddressWatch(node);
+            var snapshot = watch.Observe(TapControl.MapInfo(db));
+            Require(snapshot is { Type: "snapshot", OldIp: null, NewIp: null } && snapshot.NodeId == node && snapshot.Epoch == epoch,
+                "The initial snapshot must not treat a stale report as an applied address.");
+
+            db.PutTapStatus(ready with { Updated = stamp++, State = "резервный транспорт", Mac = null, Port = 0, Error = "Failed to open TAP" });
+            var fallback = TapControl.MapInfo(db);
+            Require(fallback.Addresses.Single(address => address.Node == node) is { Applied: false } && watch.Observe(fallback) is null,
+                "The desired IP in a fallback report was reported as applied.");
+            var running = ready with { Updated = stamp++, State = "адаптер поднят, UDP-путь не подтверждён", Error = "No direct UDP path" };
+            db.PutTapStatus(running);
+            var firstReady = TapControl.MapInfo(db);
+            Require(watch.Observe(firstReady) is { Type: "address-changed", OldIp: null, NewIp: assigned },
+                "A configured adapter needs no direct UDP path to confirm its assigned address.");
+            db.PutTapStatus(ready with { Updated = stamp++ });
+            Require(watch.Observe(TapControl.MapInfo(db)) is null, "A heartbeat emitted a duplicate TAP address change.");
+
+            var authority = Guid.NewGuid();
+            Require(watch.Observe(firstReady with { Authority = authority, Generation = 3, Epoch = new string('A', 64) }) is null,
+                "A new authority, generation and epoch with the same applied IP emitted an event.");
+            db.ChangeTapConfig(self, true, "10.234.42.0/24");
+            var newEpoch = TapControl.Epoch(db.TapConfig(), db.TapPool());
+            Require(watch.Observe(TapControl.MapInfo(db)) is null, "The desired address changed before matching TAP status arrived.");
+            db.PutTapStatus(ready with { Epoch = newEpoch, Updated = stamp++ });
+            Require(watch.Observe(TapControl.MapInfo(db)) is null, "A wrong address in the new epoch emitted an event.");
+            db.PutTapStatus(ready with { Epoch = newEpoch, Address = replacement, Updated = stamp++ });
+            var latest = TapControl.MapInfo(db) with { Authority = authority, Generation = 4 };
+            var change = watch.Observe(latest);
+            Require(change is { Type: "address-changed", OldIp: assigned, NewIp: replacement } && change.Epoch == newEpoch &&
+                change.Authority == authority && change.Generation == 4 && change.EventId != snapshot!.EventId,
+                "A confirmed change did not carry the last applied address and the authority fields.");
+            Require(new TapAddressWatch(node).Observe(latest) is { Type: "snapshot", OldIp: null, NewIp: replacement },
+                "A restarted subscription did not provide the current applied address as a snapshot.");
+
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var output = new StringWriter();
+            var polls = 0;
+            TapMapInfo Read()
+            {
+                if (++polls == 1) return firstReady;
+                if (polls == 3) stop.Cancel();
+                return latest;
+            }
+            try { await TapAddressWatch.Write(Read, node, output, stop.Token); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
+            var notices = lines.Select(line => JsonSerializer.Deserialize<TapAddressNotice>(line, App.Json)).ToArray();
+            Require(notices is [{ Type: "snapshot", NewIp: assigned }, { Type: "address-changed", OldIp: assigned, NewIp: replacement }] &&
+                notices[0]!.EventId != notices[1]!.EventId, "The subscription did not emit exactly the expected JSON Lines.");
+            Console.WriteLine("PASS: TAP watch snapshots, adapter confirmation, duplicate suppression, JSON Lines and cancellation.");
+        }
+        finally { directory.Delete(recursive: true); }
     }
 
     static async Task CheckSettings()
