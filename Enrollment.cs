@@ -6,7 +6,11 @@ namespace Pnt;
 
 static class Enrollment
 {
-    public static IEnumerable<JoinRequest> Requests(Store db)=>db.JoinRequests().Where(r=>r.Created>App.Now-600_000);
+    public static IEnumerable<JoinRequest> Requests(Store db)
+    {
+        var signed = CoordinatorState.Load(db) is not null;
+        return db.JoinRequests().Where(request => request.Created > App.Now - 600_000 && (request.EnrollmentNonce is not null) == signed);
+    }
     public static bool Private(string ip)
     {
         if(!IPAddress.TryParse(ip,out var address)||address.AddressFamily!=AddressFamily.InterNetwork)return false;
@@ -15,6 +19,7 @@ static class Enrollment
     }
     public static void Approve(Store db,string id)
     {
+        RequireLegacy(db);
         if(db.Self()?.Removed!=false||db.Get("left")=="1")throw new Exception("Нет активного кластера.");
         var request=Requests(db).FirstOrDefault(r=>r.Id==id&&r.Status=="pending")??throw new Exception("Активная заявка не найдена.");
         if(db.Nodes().Any(n=>n.Id==id))throw new Exception("ID уже использован. Для исключённого узла создайте новую идентичность.");
@@ -23,12 +28,18 @@ static class Enrollment
     }
     public static void Reject(Store db,string id)
     {
+        RequireLegacy(db);
         var request=Requests(db).FirstOrDefault(r=>r.Id==id&&r.Status=="pending")??throw new Exception("Заявка не найдена.");
         db.PutJoin(request with{Status="rejected"});
     }
 
     public static async Task Receive(Store db,X509Certificate2 cert,Peer peer,Message request,CancellationToken token)
     {
+        if (CoordinatorState.Load(db) is not null)
+        {
+            await Peer.Send(peer.Stream, new Message("error", Error: "Для вступления укажите отпечаток координатора PNT."), token);
+            return;
+        }
         if(db.Get("cluster") is null || db.Self()?.Removed!=false || db.Get("left")=="1" || request.Id!=peer.RemoteId || request.Cert!=peer.RemoteFingerprint ||
             request.Name is not {Length:>0 and <=64} || request.Platform is not ("windows" or "linux") || !IPAddress.TryParse(request.Ip,out var ip) || ip.AddressFamily!=AddressFamily.InterNetwork)
         {await Peer.Send(peer.Stream,new Message("error",Error:"Заявка недопустима или кластер неактивен."));return;}
@@ -55,9 +66,15 @@ static class Enrollment
         if(mux?.Type=="mux" && mux.Id==member.Id)await MultiplexPool.Accept(peer,Certificate.Id(cert),true);
     }
 
-    public static async Task Connect(Store db,X509Certificate2 cert,CancellationToken token,int port=442)
+    public static async Task Connect(Store db,X509Certificate2 cert,CancellationToken token,int port=442,Action? joinedSigned=null)
     {
-        var host=db.Get("bootstrap_host");if(host is null||db.Get("cluster") is not null)return;
+        if (db.Get("cluster") is not null) return;
+        if (CoordinatorEnrollment.Bootstrap(db) is { } signed)
+        {
+            await CoordinatorEnrollment.Connect(db, cert, signed, port, joinedSigned, token);
+            return;
+        }
+        var host=db.Get("bootstrap_host");if(host is null)return;
         var pin=db.Get("bootstrap_pin:"+host);
         using var peer=await Peer.ConnectRaw(host,pin,cert,token,port);
         if(pin is null) {db.Set("bootstrap_pin:"+host,peer.RemoteFingerprint);Console.WriteLine("pnt: bootstrap certificate: "+peer.RemoteFingerprint);}
@@ -69,23 +86,45 @@ static class Enrollment
         if(pending?.Type!="enroll-pending")throw new IOException(pending?.Error??"Заявка не принята.");
         var reply=await Peer.Read(peer.Stream).WaitAsync(TimeSpan.FromSeconds(70),token);
         if(reply?.Type!="welcome")return;
-        if(reply.KeyHash is not {Length:64} || reply.Host is not {Length:32} ||
-            reply.Nodes?.Any(n=>n.Id==self&&n.Cert==Certificate.Fingerprint(cert)&&!n.Removed)!=true)throw new IOException("Некорректное подтверждение.");
-        db.Set("self",self);db.Set("key_hash",reply.KeyHash);
-        db.Set("bootstrap_peer_cert",peer.RemoteFingerprint);
+        if (!ImportLegacy(db, reply, self, Certificate.Fingerprint(cert), peer.RemoteFingerprint)) return;
         MultiplexPool.SetAddress(self,peer.RemoteFingerprint,host);
-        foreach(var n in reply.Nodes)db.Put(n);
-        foreach(var rule in reply.Rules??[])db.Put(rule);
-        if(reply.Web is not null)db.PutWeb(reply.Web);
-        if(reply.Ftp is not null)db.PutFtp(reply.Ftp);
-        db.MergeTap(reply);
-        db.MergeProxyGroups(reply.ProxyGroups);
-        if(reply.Cesium is not null)db.PutCesium(reply.Cesium);
-        if(UpdateRollout.From(reply) is { } update){db.PutUpdate(update);if(update.Wave is null || ComponentRelease.Installed==update.Commit)db.Set("update_applied",update.Id);}
-        db.Set("cluster",reply.Host);
         Console.WriteLine("pnt: joined cluster through outbound channel to "+host);
         await Peer.Send(peer.Stream,new Message("mux",self,Name:"service"));
         var ready=await Peer.Read(peer.Stream).WaitAsync(TimeSpan.FromSeconds(10),token);
         if(ready?.Type=="mux-ready")await MultiplexPool.Adopt(peer,self);
+    }
+
+    static bool ImportLegacy(Store db, Message reply, string self, string fingerprint, string serverFingerprint)
+    {
+        lock (db.EnrollmentGate)
+        {
+            if (CoordinatorEnrollment.Bootstrap(db) is not null || db.Get("cluster") is not null) return false;
+            if (reply.KeyHash is not { Length: 64 } || reply.Host is not { Length: 32 } || reply.Nodes is null ||
+                !reply.Nodes.Any(node => node.Id == self && node.Cert == fingerprint && !node.Removed))
+                throw new IOException("Некорректное подтверждение.");
+            db.Set("self", self);
+            db.Set("key_hash", reply.KeyHash);
+            db.Set("bootstrap_peer_cert", serverFingerprint);
+            foreach (var node in reply.Nodes) db.Put(node);
+            foreach (var rule in reply.Rules ?? []) db.Put(rule);
+            if (reply.Web is { } web) db.PutWeb(web);
+            if (reply.Ftp is { } ftp) db.PutFtp(ftp);
+            db.MergeTap(reply);
+            db.MergeProxyGroups(reply.ProxyGroups);
+            if (reply.Cesium is { } cesium) db.PutCesium(cesium);
+            if (UpdateRollout.From(reply) is { } update)
+            {
+                db.PutUpdate(update);
+                if (update.Wave is null || ComponentRelease.Installed == update.Commit) db.Set("update_applied", update.Id);
+            }
+            db.Set("cluster", reply.Host);
+            return true;
+        }
+    }
+
+    static void RequireLegacy(Store db)
+    {
+        if (CoordinatorState.Load(db) is not null)
+            throw new UnauthorizedAccessException("Подписанные заявки обрабатывает действующий координатор PNT.");
     }
 }

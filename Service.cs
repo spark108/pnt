@@ -173,13 +173,16 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
             CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
-            CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest)
+            CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest or
+            CoordinatorAdmissionControl.ConfigureRequest or CoordinatorAdmissionControl.AcceptRequest or CoordinatorAdmissionControl.RejectRequest)
         {
             if (peer.RemoteAddress is not { } address || !IPAddress.IsLoopback(address) || peer.RemoteId != id ||
                 peer.RemoteFingerprint != Certificate.Fingerprint(cert))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type is CoordinatorAdmissionControl.ConfigureRequest or CoordinatorAdmissionControl.AcceptRequest or CoordinatorAdmissionControl.RejectRequest)
+                await Peer.Send(peer.Stream, ManageEnrollment(request), stop.Token);
             else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest or
                 CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest)
                 await Peer.Send(peer.Stream, AdministerCoordinator(request), stop.Token);
@@ -329,10 +332,14 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             return;
         }
         if (CoordinatorRevocations.Contains(db, db.Self())) return;
-        if (request.Type is "enroll" or "join")
+        if (request.Type is "enroll" or "join" or "enroll-v2")
         {
             if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
                 await Peer.Send(peer.Stream, new Message("error", Error: "Идёт переход или обновление PNT. Приём узлов временно приостановлен."));
+            else if (request.Type == "enroll-v2")
+                await CoordinatorEnrollment.Receive(db, cert, peer, request, stop.Token);
+            else if (Migration?.Current is not null || CoordinatorState.Load(db) is not null)
+                await Peer.Send(peer.Stream, new Message("error", Error: "Кластер требует подписанного приёма с закреплённым сертификатом координатора."));
             else if (request.Type == "enroll")
                 await Enrollment.Receive(db, cert, peer, request, stop.Token);
             else await Join(peer, request);
@@ -351,6 +358,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             return;
         }
         var known = db.Nodes().FirstOrDefault(x => x.Id == request.Id && x.Cert == peer.RemoteFingerprint);
+        if (CoordinatorState.Load(db) is not null &&
+            (known is null || db.Resolve(known.Id)?.Cert != peer.RemoteFingerprint))
+        {
+            await Peer.Send(peer.Stream, new Message("error", Error: "Сертификат отсутствует в действующем подписанном составе."));
+            return;
+        }
         if (known?.Removed == true && request.Type == "sync")
         {
             await Peer.Send(peer.Stream, Sync());
@@ -642,12 +655,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             if (Migration is { } migration && migration.Current?.Configuration.AdministratorKey is null &&
                 CoordinatorState.AdministratorPinFromChain(db, m.Coordinator) is { } pin)
                 migration.Accept(pin, Storage);
-            ApplyRevocations(signedRevocations);
+            ApplyRevocations(signedRevocations, CoordinatorState.AdmissionEvidenceFromChain(db, m.Coordinator));
         }
         if (m.Id is { } sender && db.Nodes().FirstOrDefault(node => node.Id == sender) is { } source &&
             CoordinatorRevocations.Contains(db, source)) return;
-        await db.MergeState(m, stop.Token);
         if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
+        await db.MergeState(m, stop.Token);
         if (signedRevocations.Length > 0)
             ApplyRevocations(signedRevocations);
         if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
@@ -712,7 +725,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     }
     async Task Bootstrap()
     {
-        try{await Enrollment.Connect(db,cert,stop.Token);}
+        try{await Enrollment.Connect(db,cert,stop.Token, joinedSigned: () => { Migration?.Refresh(); Migration?.Start(); });}
         catch(OperationCanceledException){}
         catch(Exception e){Console.Error.WriteLine("pnt: bootstrap: "+e.Message);}
     }

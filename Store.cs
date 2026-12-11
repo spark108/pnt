@@ -231,6 +231,9 @@ sealed partial class Store : IDisposable
         if (remote is not null) { remote.Call(nameof(Set), key, value); return; }
         Write(c =>
         {
+            if (key is "cluster" or "key_hash" or "self" or "left" &&
+                (CoordinatorState.Load(this) is not null || Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null))
+                throw new UnauthorizedAccessException("Идентичность подписанного кластера изменяет ядро PNT.");
             using var q = c.CreateCommand();
             q.CommandText = "INSERT INTO meta VALUES($k,$v) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
             q.Parameters.AddWithValue("$k", key); q.Parameters.AddWithValue("$v", value); q.ExecuteNonQuery();
@@ -389,6 +392,12 @@ sealed partial class Store : IDisposable
         Write(c =>
         {
             var old = Find<Node>("nodes", value.Id);
+            if (Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null)
+                throw new UnauthorizedAccessException("Ожидается подписанное назначение от координатора PNT.");
+            if (CoordinatorState.Load(this)?.Configuration is { } signed &&
+                (old is null || old.Removed != value.Removed || old.Cert != value.Cert ||
+                 !signed.Members.Any(member => member.Node == value.Id && member.Fingerprint == value.Cert)))
+                throw new UnauthorizedAccessException("Состав узлов меняется только через подписанную конфигурацию координатора PNT.");
             if (old?.Removed == true && !value.Removed) return;
             if (old?.Removed == false && value.Removed && value.Version <= old.Version) value = value with { Version = old.Version + 1 };
             Upsert(c, "nodes", value.Id, value.Version, JsonSerializer.Serialize(value, App.Json));
@@ -536,10 +545,13 @@ sealed partial class Store : IDisposable
     public Node? Resolve(string id)
     {
         if (remote is not null) return remote.Call<Node?>(nameof(Resolve), id);
+        var roster = CoordinatorState.Load(this)?.Configuration.Members;
+        bool Allowed(Node node) => (roster is null || roster.Any(member => member.Node == node.Id && member.Fingerprint == node.Cert)) &&
+            !CoordinatorRevocations.Contains(this, node);
         var exact = Find<Node>("nodes", id);
-        if (exact is { Removed: false }) return CoordinatorRevocations.Contains(this, exact) ? null : exact;
+        if (exact is { Removed: false }) return Allowed(exact) ? exact : null;
         return Nodes().FirstOrDefault(x => !x.Removed && (x.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || x.Ip == id) &&
-            !CoordinatorRevocations.Contains(this, x));
+            Allowed(x));
     }
     public void Invite(Invite value)
     {

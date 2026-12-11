@@ -34,8 +34,9 @@ internal static partial class CoordinatorState
             !Verify(incoming, out var history) || !ExtendsPinnedAuthority(pinned, history)) return null;
 
         var index = Array.FindIndex(history, state => state.AdministratorKey is not null);
-        if (index <= 0 || HasRevokedAuthority(db, pinned, history[..(index + 1)], proof) ||
-            !MatchesLocal(db, pinned.Mode == Audit ? pinned : history[index], pinned.Mode == Audit)) return null;
+        if (index <= 0) return null;
+        var prefix = history[..(index + 1)];
+        if (HasRevokedAuthority(db, pinned, prefix, proof) || !MatchesAdmissionPrefix(db, pinned, prefix, proof)) return null;
         if (index == history.Length - 1) return incoming;
 
         var step = proof.Steps[index - 1];

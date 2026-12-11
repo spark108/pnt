@@ -14,7 +14,8 @@ internal static class CoordinatorRevocations
     internal static bool Contains(Store db, string node, string fingerprint) =>
         Load(db).Any(revocation => revocation.Decision.Node == node && revocation.Decision.Fingerprint == fingerprint);
 
-    internal static SignedCoordinatorRevocation[] Apply(Store db, IEnumerable<SignedCoordinatorRevocation> incoming)
+    internal static SignedCoordinatorRevocation[] Apply(Store db, IEnumerable<SignedCoordinatorRevocation> incoming,
+        IReadOnlyList<Node>? signedAdmissions = null)
     {
         SignedCoordinatorRevocation[] accepted = [];
         db.RecordCoordinatorRevocations(Key, previous =>
@@ -25,6 +26,7 @@ internal static class CoordinatorRevocations
             var saved = Read(previous);
             var revoked = saved.Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
             var known = db.Nodes().ToDictionary(node => node.Id, StringComparer.Ordinal);
+            foreach (var admission in signedAdmissions ?? []) known.TryAdd(admission.Id, admission);
             accepted = incoming.Where(value => value?.Decision is { Node: { Length: 16 } id } decision &&
                 known.TryGetValue(id, out var node) &&
                 !revoked.Contains((decision.Node, decision.Fingerprint)) &&

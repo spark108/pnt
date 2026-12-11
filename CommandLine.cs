@@ -159,7 +159,8 @@ static class CommandLine
         groups["node"].Subcommands.Add(reboot);
         Group("node invite", "Приглашения в кластер.");
         Leaf("node init", "Создать новый кластер с общим ключом.", [("key", "Общий ключ кластера.")], dispatch:"create cluster", hidden:clustered);
-        Leaf("node join", "Отправить заявку на вступление в кластер.", [("ip", "IPv4 действующего узла.")], dispatch:"connect cluster", hidden:clustered);
+        Leaf("node join", "Отправить заявку на вступление в кластер.", [("ip", "IPv4 действующего узла.")],
+            options: [("--fingerprint", "SHA-256 сертификата координатора для подписанного приёма.", false)], dispatch:"connect cluster", hidden:clustered);
         Leaf("node status", "Показать состояние узла и подключения.", flags:["--require-cluster"]);
         Leaf("node identity", "Показать уникальный ID текущего узла.", flags:["--fingerprint"], dispatch:"identity");
         Leaf("node name", "Изменить имя текущего узла.", [("name", "Новое имя.")], dispatch:"name", hidden:!clustered);
@@ -178,7 +179,8 @@ static class CommandLine
         Leaf("node children remove", "Снять связь с дочерним узлом.", [("child", "ID, имя или IP дочернего узла."), ("parent?", "Родительский узел. По умолчанию текущий.")], hidden:!clustered);
         Leaf("node children list", "Показать дочерние узлы.", [("parent?", "Родительский узел. По умолчанию текущий.")], hidden:!clustered);
         Leaf("node requests", "Показать ожидающие заявки на вступление.", dispatch:"cluster requests", hidden:!clustered);
-        Leaf("node accept", "Принять заявку нового узла.", [("id", "ID заявки либо * для всех ожидающих заявок.")], dispatch:"cluster accept", hidden:!clustered);
+        Leaf("node accept", "Принять заявку нового узла.", [("id", "ID заявки либо * в кластере без координатора.")],
+            options: [("--fingerprint", "Подтверждённый SHA-256 сертификата кандидата.", false)], dispatch:"cluster accept", hidden:!clustered);
         Leaf("node reject", "Отклонить заявку нового узла.", [("id", "ID заявки либо * для всех ожидающих заявок.")], dispatch:"cluster reject", hidden:!clustered);
         Leaf("node kick", "Попросить узел добровольно выйти и сообщить об этом кластеру.", [("node", "ID, имя или IP узла.")], hidden:!clustered);
         Leaf("node remove", "Исключить другой узел из кластера.", [("node", "ID, имя или IP узла.")], dispatch:"cluster remove", hidden:!clustered);

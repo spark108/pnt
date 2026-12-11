@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Text;
 
 namespace Pnt;
@@ -32,6 +34,11 @@ static class EnrollmentChecks
         Environment.SetEnvironmentVariable("PNT_DATA_DIR",directory);Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL","0");
         using var a=Certificate.Load(Path.Combine(directory,"a.pfx"));using var b=Certificate.Load(Path.Combine(directory,"b.pfx"));
         using var serverDb=new Store(Path.Combine(directory,"a.db"));using var natDb=new Store(Path.Combine(directory,"b.db"));
+        if (args.Contains("--signed"))
+        {
+            await CheckSignedEnrollment(directory, serverDb, natDb, a, b);
+            return;
+        }
         var aid=Certificate.Id(a);var bid=Certificate.Id(b);
         serverDb.Set("self",aid);serverDb.Set("cluster",Guid.NewGuid().ToString("N"));serverDb.Set("key_hash",new string('A',64));
         serverDb.Put(new Node(aid,"public","127.0.0.2",Certificate.Fingerprint(a),App.Now,Platform:App.Platform));
@@ -102,5 +109,139 @@ static class EnrollmentChecks
             Console.WriteLine("PASS: "+(provision?"SSH provisioning without join/accept, ":"")+"routed voluntary kick, explicit approval, NAT reverse RPC, command execution, one outbound connection, reconnect, route priorities");
         }
         finally{stop.Cancel();MultiplexPool.CloseLocal(aid);MultiplexPool.CloseLocal(bid);listener.Stop();}
+    }
+
+    static async Task CheckSignedEnrollment(string directory, Store coordinatorDb, Store candidateDb,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 coordinator,
+        System.Security.Cryptography.X509Certificates.X509Certificate2 candidate)
+    {
+        const string host = "127.0.0.1";
+        var coordinatorId = Certificate.Id(coordinator);
+        var coordinatorPin = Certificate.Fingerprint(coordinator);
+        var candidateId = Certificate.Id(candidate);
+        var candidatePin = Certificate.Fingerprint(candidate);
+        var cluster = Guid.NewGuid().ToString("N");
+        var release = new string('a', 40);
+        var keyHash = new string('B', 64);
+        coordinatorDb.Set("cluster", cluster);
+        coordinatorDb.Set("self", coordinatorId);
+        coordinatorDb.Set("key_hash", keyHash);
+        coordinatorDb.Put(new Node(coordinatorId, "entry", host, coordinatorPin, App.Now, Platform: App.Platform));
+        var audit = CoordinatorState.Bootstrap(coordinatorDb, coordinator, release);
+        CoordinatorState.Activate(coordinatorDb);
+        var ready = CoordinatorState.Complete(coordinatorDb, coordinator, audit.Configuration.Revision);
+        using var admin = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var adminKey = Convert.ToBase64String(admin.ExportSubjectPublicKeyInfo());
+        var pinned = CoordinatorState.PinAdministratorKey(coordinatorDb, coordinator, ready.Configuration.Revision, adminKey);
+        var ftp = new FtpConfig(Guid.NewGuid().ToString("N"), true, App.Now);
+        coordinatorDb.PutFtp(ftp);
+
+        var coordinatorMigration = new CoordinatorMigration(coordinatorDb, coordinator);
+        var candidateMigration = new CoordinatorMigration(candidateDb, candidate);
+        coordinatorMigration.Start();
+        var server = new Service(coordinatorDb, coordinator) { Migration = coordinatorMigration };
+        var client = new Service(candidateDb, candidate) { Migration = candidateMigration };
+        typeof(Service).GetMethod("RegisterMultiplex", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(client, null);
+        var handle = typeof(Service).GetMethod("Handle", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+
+        async Task ServeOne()
+        {
+            using var socket = await listener.AcceptTcpClientAsync(token);
+            await (Task)handle.Invoke(server, [socket])!;
+        }
+
+        var forgedServer = ServeOne();
+        using (var peer = await Peer.ConnectRaw(host, coordinatorPin, candidate, token, port))
+        {
+            var forged = new CoordinatorEnrollmentIntent(Guid.NewGuid(), candidateId, coordinatorPin, "forged", host, App.Platform, false);
+            await Peer.Send(peer.Stream, new Message(CoordinatorEnrollment.Request, candidateId,
+                StoreData: JsonSerializer.SerializeToElement(forged, App.Json)), token);
+            Assert((await Peer.Read(peer.Stream, token))?.Type == "error", "A fingerprint unlike the mTLS identity was accepted.");
+        }
+        await forgedServer.WaitAsync(token);
+        Assert(!Enrollment.Requests(coordinatorDb).Any(), "A forged identity entered the approval queue.");
+
+        var legacyServer = ServeOne();
+        using (var peer = await Peer.ConnectRaw(host, coordinatorPin, candidate, token, port))
+        {
+            await Peer.Send(peer.Stream, new Message("enroll", candidateId, Name: "legacy", Ip: host,
+                Cert: candidatePin, Platform: App.Platform), token);
+            Assert((await Peer.Read(peer.Stream, token))?.Type == "error", "Ready authority accepted unenforced legacy enrollment.");
+        }
+        await legacyServer.WaitAsync(token);
+
+        candidateDb.Set("bootstrap_host", host);
+        var waitingForLegacyWelcome = Enrollment.Connect(candidateDb, candidate, token, port);
+        using (var legacySocket = await listener.AcceptTcpClientAsync(token))
+        using (var legacy = await Peer.Accept(legacySocket, coordinator))
+        {
+            Assert((await Peer.Read(legacy.Stream, token))?.Type == "enroll", "Fixture did not open the legacy connection.");
+            await Peer.Send(legacy.Stream, new Message("enroll-pending", Target: candidateId), token);
+            CoordinatorEnrollment.Configure(candidateDb, host, coordinatorPin.ToLowerInvariant());
+            await Peer.Send(legacy.Stream, new Message("welcome", Host: cluster, KeyHash: keyHash, Nodes:
+                [new Node(candidateId, "legacy", host, candidatePin, App.Now, Platform: App.Platform)]), token);
+            await waitingForLegacyWelcome.WaitAsync(token);
+        }
+        Assert(candidateDb.Get("cluster") is null && candidateDb.Self() is null,
+            "An in-flight legacy welcome overrode the new explicit coordinator pin.");
+
+        var bootstrap = CoordinatorEnrollment.Bootstrap(candidateDb)!;
+        CoordinatorEnrollment.Configure(candidateDb, host, coordinatorPin);
+        Assert(CoordinatorEnrollment.Bootstrap(candidateDb) == bootstrap, "Repeating the join command changed its pinned request.");
+        var session = ServeOne();
+        var joining = Enrollment.Connect(candidateDb, candidate, token, port, () =>
+        {
+            candidateMigration.Refresh();
+            candidateMigration.Start();
+        });
+        try
+        {
+            while (!Enrollment.Requests(coordinatorDb).Any(join => join.Id == candidateId)) await Task.Delay(20, token);
+            var pending = Enrollment.Requests(coordinatorDb).Single(join => join.Id == candidateId);
+            Assert(pending.Cert == candidatePin && pending.EnrollmentNonce == bootstrap.Nonce && pending.Status == "pending" &&
+                candidateDb.Get("cluster") is null && coordinatorDb.Resolve(candidateId) is null,
+                "A pending signed request activated membership or did not retain the TLS identity.");
+            var duplicate = ServeOne();
+            using (var peer = await Peer.ConnectRaw(host, coordinatorPin, candidate, token, port))
+            {
+                var changed = new CoordinatorEnrollmentIntent(Guid.NewGuid(), candidateId, candidatePin, bootstrap.Name,
+                    bootstrap.Ip, App.Platform, false);
+                await Peer.Send(peer.Stream, new Message(CoordinatorEnrollment.Request, candidateId,
+                    StoreData: JsonSerializer.SerializeToElement(changed, App.Json)), token);
+                Assert((await Peer.Read(peer.Stream, token))?.Type == "error", "A second live nonce replaced the pending request.");
+            }
+            await duplicate.WaitAsync(token);
+            var admitted = CoordinatorState.AdmitMember(coordinatorDb, coordinator, pinned.Configuration.Revision,
+                candidateId, candidatePin, bootstrap.Nonce);
+            coordinatorMigration.Refresh();
+            while (candidateMigration.Current is null && !joining.IsFaulted) await Task.Delay(20, token);
+            if (joining.IsFaulted) await joining;
+            Assert(candidateMigration.Current?.Configuration.Revision == admitted.Configuration.Revision &&
+                candidateMigration.Current.Configuration.AdministratorKey == adminKey && candidateDb.Self()?.Id == candidateId &&
+                candidateDb.Get("cluster") == cluster && candidateDb.Get("key_hash") == keyHash,
+                "The recipient did not atomically establish the signed authority, key and membership.");
+            while (candidateDb.Ftp() is null) await Task.Delay(20, token);
+            Assert(candidateDb.Ftp() == ftp, "Signed server settings were not applied.");
+            try
+            {
+                CoordinatorEnrollment.Reject(coordinatorDb, coordinator, candidateId);
+                throw new InvalidOperationException("An accepted admission was rejected retroactively.");
+            }
+            catch (IOException) { }
+        }
+        finally
+        {
+            MultiplexPool.CloseLocal(candidateId);
+            MultiplexPool.CloseLocal(coordinatorId);
+            listener.Stop();
+        }
+        await joining.WaitAsync(token);
+        await session.WaitAsync(token);
+        Console.WriteLine("PASS: pinned TLS admission, legacy and forged-client isolation, immutable approval nonce and signed authority import.");
     }
 }

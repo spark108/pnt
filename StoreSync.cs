@@ -11,10 +11,14 @@ sealed partial class Store
             token.ThrowIfCancellationRequested();
             using var batch = new SyncBatch(connection);
             var nodes = batch.Read<Node>("nodes").ToDictionary(n => n.Id);
+            var roster = CoordinatorState.Load(this)?.Configuration.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
             foreach (var incoming in message.Nodes ?? [])
             {
                 token.ThrowIfCancellationRequested();
+                if (incoming is not { Id: not null, Ip: not null, Name: not null }) continue;
                 nodes.TryGetValue(incoming.Id, out var old);
+                if (roster is not null && (old is null || incoming.Removed != old.Removed ||
+                    !roster.TryGetValue(incoming.Id, out var member) || member.Fingerprint != incoming.Cert)) continue;
                 if (old is not null && old.Cert != incoming.Cert || incoming.Ip.Length > 64 || incoming.Name.Length > 64 ||
                     incoming.Location is {} location && !GeoLocations.Valid(location)) continue;
                 var value = incoming;

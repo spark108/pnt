@@ -89,6 +89,7 @@ static partial class CoordinatorChecks
         Console.WriteLine("PASS: one-time administrative key, legacy signature compatibility, signed propagation and revoked authority guard");
         CheckAdministratorRecovery(directory);
         CheckRevokedMembershipRemoval(directory);
+        CheckSignedMembershipAdmission(directory);
     }
 
     static void CheckAdministratorRecovery(string directory)
@@ -226,7 +227,11 @@ static partial class CoordinatorChecks
             { Purpose = "pnt-coordinator-member-removal-v1", Configuration = wrongRoster, Removal = revocation }, App.Json), owner);
         var arbitrary = removed with { Configuration = wrongRoster, Signature = signedWrongRoster };
         var outsiderId = Certificate.Id(outsider);
-        uneven.Put(new Node(outsiderId, "Unrelated raw node", "127.0.0.1", Certificate.Fingerprint(outsider), App.Now));
+        uneven.ChangeCoordinatorMembership(tx =>
+        {
+            tx.PutNode(new Node(outsiderId, "Unrelated raw node", "127.0.0.1", Certificate.Fingerprint(outsider), App.Now));
+            return true;
+        });
         Require(!CoordinatorState.Accept(follower, swapped) && !CoordinatorState.Accept(follower, arbitrary) &&
             !CoordinatorState.Accept(excluded, removed) && !CoordinatorState.Accept(uneven, removed) &&
             CoordinatorState.Accept(follower, removed) && follower.NodePlacements().Single().Parent == ownerId,
@@ -237,5 +242,118 @@ static partial class CoordinatorChecks
             CoordinatorState.Accept(follower, handed) && CoordinatorState.Accept(lagging, handed),
             "Later authority history lost removal or could not catch up with a historical identity retained locally");
         Console.WriteLine("PASS: signed roster removal preserves topology and historical identities and rejects mismatched or replayed revisions");
+    }
+
+    static void CheckSignedMembershipAdmission(string directory)
+    {
+        using var leader = Certificate.Load(Path.Combine(directory, "roster-admission-leader.pfx"));
+        using var follower = Certificate.Load(Path.Combine(directory, "roster-admission-follower.pfx"));
+        using var candidate = Certificate.Load(Path.Combine(directory, "roster-admission-candidate.pfx"));
+        var leaderId = Certificate.Id(leader);
+        var followerId = Certificate.Id(follower);
+        var enrolledId = Certificate.Id(candidate);
+        var fingerprint = Certificate.Fingerprint(candidate);
+        var leaderFingerprint = Certificate.Fingerprint(leader);
+        var request = Guid.NewGuid();
+        var clusterKey = new string('a', 64);
+        X509Certificate2[] members = [leader, follower];
+        var primaryPath = Path.Combine(directory, "roster-admission-leader.db");
+        using var primary = Create(primaryPath, leader, members);
+        using var replica = Create(Path.Combine(directory, "roster-admission-follower.db"), follower, members);
+        using var lagging = Create(Path.Combine(directory, "roster-admission-lagging.db"), follower, members);
+        using var deferred = Create(Path.Combine(directory, "roster-admission-deferred.db"), follower, members);
+        using var conflicting = Create(Path.Combine(directory, "roster-admission-conflicting.db"), follower, members);
+        var candidatePath = Path.Combine(directory, "roster-admission-candidate.db");
+        using var bootstrap = new Store(candidatePath);
+        var audit = CoordinatorState.Bootstrap(primary, leader, Release);
+        CoordinatorState.Activate(primary);
+        var ready = CoordinatorState.Complete(primary, leader, audit.Configuration.Revision);
+        foreach (var participant in new[] { replica, lagging, deferred, conflicting })
+        {
+            CoordinatorState.Import(participant, audit, leaderId);
+            CoordinatorState.Activate(participant);
+            Require(CoordinatorState.Accept(participant, ready), "The fixture could not pin the admission baseline");
+        }
+        var previous = ready.Configuration;
+        var pending = new JoinRequest(enrolledId, "Signed Candidate", "10.1.3.4", "198.51.100.9", fingerprint, "linux", App.Now,
+            EnrollmentNonce: request);
+        primary.PutJoin(pending);
+        Reject<InvalidOperationException>(() => CoordinatorState.AdmitMember(primary, leader, previous.Revision, enrolledId,
+            new string('0', 64), request), "Approval accepted a different candidate certificate");
+        Reject<InvalidOperationException>(() => CoordinatorState.AdmitMember(primary, leader, previous.Revision, enrolledId, fingerprint,
+            Guid.NewGuid()), "Approval overwrote the nonce from an authenticated pending request");
+        Require(primary.JoinRequests().Single().Status == "pending" && primary.Resolve(enrolledId) is null &&
+            CoordinatorState.Load(primary)?.Configuration.Revision == previous.Revision, "Failed approval changed durable membership or request state");
+
+        var admitted = CoordinatorState.AdmitMember(primary, leader, previous.Revision, enrolledId, fingerprint, request);
+        var own = admitted.Configuration.Members.Single(node => node.Node == enrolledId);
+        var descriptor = admitted.Authority!.Admission!.Node;
+        using (var reopened = new Store(primaryPath))
+            Require(reopened.JoinRequests().Single().Status == "accepted" && reopened.Resolve(enrolledId) == descriptor &&
+                CoordinatorState.Load(reopened)?.Configuration.Revision == admitted.Configuration.Revision,
+                "The accepted request, Node and authority did not survive as one committed state");
+        Require(own.Fingerprint == fingerprint && own.Parent is null && own.Priority < previous.Members.Min(node => node.Priority) &&
+            descriptor.BehindNat && CoordinatorState.AdmitMember(primary, leader, admitted.Configuration.Revision, enrolledId,
+                fingerprint, request).Configuration.Revision == admitted.Configuration.Revision,
+            "The new candidate became related to another host, lost its verified network metadata, or repeated approval advanced authority");
+        Reject<InvalidOperationException>(() => CoordinatorState.AdmitMember(primary, leader, previous.Revision, enrolledId, fingerprint, request),
+            "A stale approval could replace the current signed roster");
+
+        var forged = admitted with
+        {
+            Authority = admitted.Authority with { Admission = new(request, descriptor with { Platform = "windows" }) }
+        };
+        Require(!CoordinatorState.Accept(replica, forged) && replica.Resolve(enrolledId) is null &&
+            CoordinatorState.AdmissionEvidenceFromChain(replica, forged).Length == 0 &&
+            CoordinatorState.AdmissionEvidenceFromChain(replica, admitted).Single() == descriptor &&
+            CoordinatorState.Accept(replica, admitted) && replica.Resolve(enrolledId) == descriptor,
+            "Raw gossip was required for admission or an unsigned replacement of the signed descriptor succeeded");
+        conflicting.ChangeCoordinatorMembership(tx =>
+        {
+            tx.PutNode(descriptor with { Cert = Certificate.Fingerprint(follower) });
+            return true;
+        });
+        Require(!CoordinatorState.Accept(conflicting, admitted) &&
+            CoordinatorState.Load(conflicting)?.Configuration.Revision == previous.Revision && conflicting.Resolve(enrolledId)?.Cert != fingerprint,
+            "A conflicting local identity was overwritten while applying an admission");
+
+        var snapshot = primary.Nodes().Select(value => value.Id == enrolledId ? value with { Name = "Untrusted alias" } : value).ToArray();
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.ImportAdmission(bootstrap, candidate, admitted, Guid.NewGuid(),
+            leaderId, leaderFingerprint, clusterKey, snapshot), "Onboarding accepted a different request nonce");
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.ImportAdmission(bootstrap, candidate, admitted, request,
+            leaderId, fingerprint, clusterKey, snapshot), "Onboarding accepted a welcome from a differently pinned TLS certificate");
+        Reject<InvalidDataException>(() => CoordinatorState.ImportAdmission(bootstrap, candidate, admitted, request,
+            leaderId, leaderFingerprint, clusterKey, snapshot.Where(node => node.Id != followerId).ToArray()), "An incomplete signed roster was imported");
+        Require(bootstrap.Get("cluster") is null && bootstrap.Nodes().Count == 0, "A rejected welcome left partly imported data");
+        var expectedBootstrap = new CoordinatorEnrollmentBootstrap("127.0.0.1", leaderFingerprint, request, pending.Name, pending.Ip);
+        bootstrap.Set(CoordinatorEnrollment.BootstrapKey, JsonSerializer.Serialize(expectedBootstrap with { Nonce = Guid.NewGuid() }, App.Json));
+        Reject<InvalidOperationException>(() => CoordinatorState.ImportAdmission(bootstrap, candidate, admitted, request,
+            leaderId, leaderFingerprint, clusterKey, snapshot, expectedBootstrap: expectedBootstrap), "A repinned bootstrap request imported a stale welcome");
+        bootstrap.Set(CoordinatorEnrollment.BootstrapKey, JsonSerializer.Serialize(expectedBootstrap, App.Json));
+        Require(CoordinatorState.ImportAdmission(bootstrap, candidate, admitted, request, leaderId, leaderFingerprint,
+            clusterKey, snapshot, expectedBootstrap: expectedBootstrap).Configuration.Revision == admitted.Configuration.Revision && CoordinatorState.WasActivated(bootstrap) &&
+            bootstrap.Self() == descriptor && bootstrap.Get("key_hash") == clusterKey && bootstrap.Get("cluster") == previous.Cluster,
+            "Pinned welcome did not atomically install the signed descriptor and the matching cluster identity");
+
+        var award = CoordinatorState.Transfer(primary, leader, admitted.Configuration.Revision, enrolledId);
+        Require(CoordinatorState.Accept(bootstrap, award), "An enrolled participant could not accept a later signed transfer");
+        var moved = CoordinatorState.Transfer(bootstrap, candidate, award.Configuration.Revision, followerId);
+        Require(CoordinatorState.Accept(lagging, moved) && lagging.Resolve(enrolledId) == descriptor &&
+            CoordinatorState.Load(lagging)?.Configuration.Coordinator == followerId,
+            "An offline participant could not replay admission followed by a signature from the new roster member");
+        using var admin = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var pinned = CoordinatorState.PinAdministratorKey(lagging, follower, moved.Configuration.Revision,
+            Convert.ToBase64String(admin.ExportSubjectPublicKeyInfo()));
+        var revoke = CoordinatorRevocation.Sign(new(previous.Cluster, Guid.NewGuid(), enrolledId, fingerprint), admin);
+        Require(CoordinatorRevocations.Apply(lagging, [revoke]).Length == 1, "Could not revoke the admitted candidate");
+        var removed = CoordinatorState.RemoveRevokedMember(lagging, follower, pinned.Configuration.Revision, revoke);
+        var prefix = CoordinatorState.AdministratorPinFromChain(deferred, removed);
+        Require(prefix is { } && prefix.Configuration.Revision == pinned.Configuration.Revision && CoordinatorState.Accept(deferred, prefix) &&
+            deferred.Resolve(enrolledId) == descriptor && CoordinatorRevocations.Apply(deferred, [revoke]).Length == 1 &&
+            CoordinatorState.Accept(deferred, removed) && deferred.Resolve(enrolledId) is null && deferred.Nodes().Any(node => node.Id == enrolledId),
+            "A first synchronization lost the admitted descriptor before pinning the admin key and replaying its later revocation");
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.AdmitMember(lagging, follower, removed.Configuration.Revision, enrolledId,
+            fingerprint, Guid.NewGuid()), "The same revoked identity could be admitted again with a fresh nonce");
+        Console.WriteLine("PASS: atomic signed admission, persisted roster and join request, nonce and TLS pinning, and late authority catch-up");
     }
 }

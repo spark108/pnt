@@ -24,9 +24,9 @@ sealed partial class Service
         public void Dispose() => active.TryRemove(this, out _);
     }
 
-    void ApplyRevocations(IEnumerable<SignedCoordinatorRevocation> incoming)
+    void ApplyRevocations(IEnumerable<SignedCoordinatorRevocation> incoming, IReadOnlyList<Node>? signedAdmissions = null)
     {
-        foreach (var signed in CoordinatorRevocations.Apply(db, incoming))
+        foreach (var signed in CoordinatorRevocations.Apply(db, incoming, signedAdmissions))
         {
             var decision = signed.Decision;
             foreach (var session in revocableTraffic.Keys)

@@ -92,7 +92,12 @@ sealed partial class Store
         switch (operation)
         {
             case nameof(Get): return Get(Arg<string>(0));
-            case nameof(Set): Set(Arg<string>(0), Arg<string>(1)); break;
+            case nameof(Set):
+                var key = Arg<string>(0);
+                if (key == CoordinatorEnrollment.BootstrapKey)
+                    throw new UnauthorizedAccessException("Закрепление сертификата координатора требует локальных прав администратора PNT.");
+                Set(key, Arg<string>(1));
+                break;
             case nameof(ReplaceRoutes): return ReplaceRoutes(Arg<string>(0), Arg<string?>(1), Arg<List<CachedRoute>>(2));
             case nameof(ReplaceCesium): return ReplaceCesium(Arg<string?>(0), Arg<CesiumConfig>(1));
             case nameof(MergeProxyGroups): return MergeProxyGroups(Arg<ProxyGroup[]>(0));
@@ -122,7 +127,12 @@ sealed partial class Store
             case nameof(Rules): return Rules();
             case nameof(Invites): return Invites();
             case nameof(JoinRequests): return JoinRequests();
-            case nameof(PutJoin): PutJoin(Arg<JoinRequest>(0)); break;
+            case nameof(PutJoin):
+                var join = Arg<JoinRequest>(0);
+                if (join.EnrollmentNonce is not null || CoordinatorState.Load(this) is not null)
+                    throw new UnauthorizedAccessException("Заявки подписанного приёма обслуживает ядро PNT.");
+                PutJoin(join);
+                break;
             case nameof(Self): return Self();
             case nameof(Resolve): return Resolve(Arg<string>(0));
             case nameof(Invite): Invite(Arg<Invite>(0)); break;

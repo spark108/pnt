@@ -13,7 +13,8 @@ namespace Pnt;
 record Node(string Id, string Name, string Ip, string Cert, long Version, bool Removed = false,
     bool Updating = false, long UpdatingSince = 0, bool BehindNat = false, string Platform = "linux", NodeLocation? Location = null,bool RelayEnabled=true,
     string? SoftwareRevision = null, string? AppliedRollout = null, string? SoftwareVersion = null);
-record JoinRequest(string Id, string Name, string Ip, string ObservedIp, string Cert, string Platform, long Created, string Status = "pending", bool BehindNat = false);
+record JoinRequest(string Id, string Name, string Ip, string ObservedIp, string Cert, string Platform, long Created, string Status = "pending", bool BehindNat = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? EnrollmentNonce = null);
 record Rule(string Id, string In, int InPort, string? Via, string To, int ToPort, long Version, bool Removed = false,
     string InAddress = "0.0.0.0", string? InInterface = null, string? OutAddress = null, string? OutInterface = null);
 record Invite(string Id, string Secret, string Ip, long Expires, bool Used = false);
@@ -365,19 +366,52 @@ static class App
             case ["identity", "--fingerprint"]: Console.WriteLine(Certificate.Fingerprint(cert));break;
             case ["node", "status"]:
                 if(db.Get("cluster") is not null){Active(db);Console.WriteLine($"Кластер: {db.Get("cluster")}\nУзел: {me}\nIP: {db.Self()!.Ip}\nУзлов: {db.Nodes().Count(x=>!x.Removed)}");}
-                else Console.WriteLine($"Узел: {me}\nСервер: {db.Get("bootstrap_host")}\nСертификат сервера: {db.Get("bootstrap_pin:"+db.Get("bootstrap_host"))}\nКластер: ожидает подтверждения");break;
+                else
+                {
+                    var signedBootstrap = CoordinatorEnrollment.Bootstrap(db);
+                    var pendingHost = signedBootstrap?.Host ?? db.Get("bootstrap_host");
+                    var pendingPin = signedBootstrap?.Fingerprint ?? db.Get("bootstrap_pin:" + pendingHost);
+                    Console.WriteLine($"Узел: {me}\nСервер: {pendingHost}\nСертификат сервера: {pendingPin}\nКластер: ожидает подтверждения");
+                }
+                break;
             case ["node", "status", "--require-cluster"]:
                 Active(db);Console.WriteLine($"Кластер: {db.Get("cluster")}\nУзел: {me}\nIP: {db.Self()!.Ip}\nУзлов: {db.Nodes().Count(x=>!x.Removed)}");break;
             case ["connect", "cluster", var host]:
                 if(db.Get("cluster") is not null) throw new Exception("Узел уже состоит в кластере.");
+                if (CoordinatorEnrollment.Bootstrap(db) is not null)
+                    throw new IOException("Для заявки с закреплённым сертификатом укажите --fingerprint.");
                 if(!IPAddress.TryParse(host,out var bootstrapIp) || bootstrapIp.AddressFamily!=AddressFamily.InterNetwork)throw new Exception("Укажите IPv4 действующего узла.");
                 db.Set("bootstrap_host",bootstrapIp.ToString());db.Set("bootstrap_name",Environment.MachineName);
                 db.Set("bootstrap_ip",OwnIp);Console.WriteLine("Заявка будет отправлена службой PNT. На действующем узле: pnt node requests, затем pnt node accept <id>. ID этого узла: "+me);break;
+            case ["connect", "cluster", var coordinatorHost, "--fingerprint", var coordinatorFingerprint]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdmissionControl.ConfigureRequest, Target: coordinatorHost,
+                    Cert: coordinatorFingerprint, Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
+                Console.WriteLine($"Заявка подписанного приёма будет отправлена координатору. ID узла {me}. Отпечаток {Certificate.Fingerprint(cert)}.");
+                break;
             case ["cluster", "requests"]:
                 Active(db);CliOutput.Table(["ID","Имя","IP","Платформа","Сертификат"],Enrollment.Requests(db).Where(r=>r.Status=="pending")
                     .Select(r=>new CliCell[]{r.Id,r.Name,r.ObservedIp,r.Platform,r.Cert}));break;
-            case ["cluster", "accept", var requestId]: Enrollment.Approve(db,requestId);Console.WriteLine("Заявка подтверждена.");break;
-            case ["cluster", "reject", var requestId]: Enrollment.Reject(db,requestId);Console.WriteLine("Заявка отклонена.");break;
+            case ["cluster", "accept", var requestId] when CoordinatorState.Load(db) is null:
+                Enrollment.Approve(db, requestId); Console.WriteLine("Заявка подтверждена."); break;
+            case ["cluster", "accept", _]:
+                throw new ArgumentException("Для подписанного приёма укажите pnt node accept <id> --fingerprint <отпечаток узла>.");
+            case ["cluster", "accept", var signedRequest, "--fingerprint", var candidateFingerprint]:
+                LocalAccess.DemandAdministrator();
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdmissionControl.AcceptRequest, Target: signedRequest.ToLowerInvariant(),
+                    Cert: candidateFingerprint.ToUpperInvariant(), Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
+                Console.WriteLine("Участник внесён в подписанный состав. Синхронизация " + await Broadcast(db, cert) + ".");
+                break;
+            case ["cluster", "reject", var requestId]:
+                if (CoordinatorState.Load(db) is null) Enrollment.Reject(db, requestId);
+                else
+                {
+                    LocalAccess.DemandAdministrator();
+                    await CoordinatorMigration.Request(cert, new Message(CoordinatorAdmissionControl.RejectRequest, Target: requestId.ToLowerInvariant(),
+                        Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
+                }
+                Console.WriteLine("Заявка отклонена.");
+                break;
             case ["create", "cluster", var key]:
                 if (db.Get("cluster") != null) throw new Exception("Кластер уже создан или принят.");
                 db.Set("cluster", Convert.ToHexString(RandomNumberGenerator.GetBytes(16)));
@@ -395,7 +429,11 @@ static class App
                 db.Invite(inv);
                 var invitationToken = new Token(db.Get("cluster")!, db.Self()!.Ip, Certificate.Fingerprint(cert), inv.Id, inv.Secret);
                 Console.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(invitationToken, Json)))); break;
-            case ["accept", "cluster", var token]: await Accept(db, cert, token); break;
+            case ["accept", "cluster", var token]:
+                if (CoordinatorEnrollment.Bootstrap(db) is not null)
+                    throw new IOException("Узел уже ожидает подписанного приёма с закреплённым сертификатом координатора.");
+                await Accept(db, cert, token);
+                break;
             case ["cluster", "remove", var node]:
                 Active(db);
                 var removed = db.Resolve(node) ?? throw new Exception("Узел не найден.");
