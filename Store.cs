@@ -218,6 +218,7 @@ sealed partial class Store : IDisposable
     public string? Get(string key)
     {
         if (remote is not null) return remote.Call<string?>(nameof(Get), key);
+        if (ScopedMetadata(key) is { } scoped) return scoped;
         using var c = OpenRead(); using var q = c.CreateCommand();
         q.CommandText = "SELECT v FROM meta WHERE k=$k"; q.Parameters.AddWithValue("$k", key);
         return q.ExecuteScalar() as string;
@@ -231,6 +232,8 @@ sealed partial class Store : IDisposable
         if (remote is not null) { remote.Call(nameof(Set), key, value); return; }
         Write(c =>
         {
+            if (key is "web_config" or "ftp_config" or "cesium_config" or "proxy_groups" && !LegacyClusterSettings)
+                throw new UnauthorizedAccessException("Общекластерные настройки изменяет координатор PNT.");
             if (key is "cluster" or "key_hash" or "self" or "left" &&
                 (CoordinatorState.Load(this) is not null || Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null))
                 throw new UnauthorizedAccessException("Идентичность подписанного кластера изменяет ядро PNT.");
@@ -310,9 +313,11 @@ sealed partial class Store : IDisposable
     public void PutFtp(FtpConfig value)
     {
         if (remote is not null) { remote.Call(nameof(PutFtp), value); return; }
+        if (RouteSetting(CoordinatorClusterSettings.Ftp, "", Ftp(), value)) return;
         if(value.Id.Length!=32||!value.Id.All(Uri.IsHexDigit)||value.Version<=0)return;
         Write(c =>
         {
+            RequireLegacyClusterSettings();
             using var tx=c.BeginTransaction(deferred:false);
             using var read=c.CreateCommand();read.Transaction=tx;read.CommandText="SELECT v FROM meta WHERE k='ftp_config'";
             var old=JsonSerializer.Deserialize<FtpConfig>(read.ExecuteScalar() as string??"null",App.Json);
@@ -348,7 +353,17 @@ sealed partial class Store : IDisposable
         CesiumConfig? Changed(string? old) => change(JsonSerializer.Deserialize<CesiumConfig>(old ?? "null", App.Json));
         if (remote is null)
         {
-            ChangeMeta(key, old => Changed(old) is { } value ? SerializeCesium(value) : null);
+            var previous = Get(key);
+            if (!LegacyClusterSettings)
+            {
+                if (Changed(previous) is { } value) ReplaceCesium(previous, value);
+                return;
+            }
+            ChangeMeta(key, old =>
+            {
+                RequireLegacyClusterSettings();
+                return Changed(old) is { } value ? SerializeCesium(value) : null;
+            });
             return;
         }
         while (true)
@@ -359,8 +374,17 @@ sealed partial class Store : IDisposable
         }
     }
 
-    bool ReplaceCesium(string? expected, CesiumConfig value) =>
-        ChangeMeta("cesium_config", old => old == expected ? SerializeCesium(value) : null);
+    bool ReplaceCesium(string? expected, CesiumConfig value)
+    {
+        var old = Get("cesium_config");
+        if (old != expected) return false;
+        if (RouteSetting(CoordinatorClusterSettings.Cesium, "", JsonSerializer.Deserialize<CesiumConfig>(old ?? "null", App.Json), value)) return true;
+        return ChangeMeta("cesium_config", previous =>
+        {
+            RequireLegacyClusterSettings();
+            return previous == expected ? SerializeCesium(value) : null;
+        });
+    }
 
     static string SerializeCesium(CesiumConfig value) => CesiumControl.Valid(value)
         ? JsonSerializer.Serialize(value, App.Json)
@@ -374,12 +398,14 @@ sealed partial class Store : IDisposable
     public void PutWeb(WebConfig config)
     {
         if (remote is not null) { remote.Call(nameof(PutWeb), config); return; }
+        if (RouteSetting(CoordinatorClusterSettings.Web, "", Web(), config)) return;
         if (config.Id.Length != 32 || !config.Id.All(Uri.IsHexDigit) ||
             (config.Enabled && (config.Salt.Length != 64 || config.Hash.Length != 64 ||
                 !config.Salt.All(Uri.IsHexDigit) || !config.Hash.All(Uri.IsHexDigit))) ||
             (!config.Enabled && (config.Salt.Length != 0 || config.Hash.Length != 0))) return;
         ChangeMeta("web_config", previous =>
         {
+            RequireLegacyClusterSettings();
             var old = JsonSerializer.Deserialize<WebConfig>(previous ?? "null", App.Json);
             return old is not null && (old.Version > config.Version ||
                 old.Version == config.Version && string.CompareOrdinal(old.Id, config.Id) >= 0)
@@ -409,8 +435,10 @@ sealed partial class Store : IDisposable
     public void Put(Rule value)
     {
         if (remote is not null) { remote.Call(nameof(Rule), value); return; }
+        if (RouteSetting(CoordinatorClusterSettings.Forward, value.Id, Rules().FirstOrDefault(rule => rule.Id == value.Id), value)) return;
         Write(c =>
         {
+            RequireLegacyClusterSettings();
             var old = Find<Rule>("rules", value.Id);
             if (old?.Removed == true && !value.Removed) return;
             if (old?.Removed == false && value.Removed && value.Version <= old.Version) value = value with { Version = old.Version + 1 };
@@ -465,7 +493,7 @@ sealed partial class Store : IDisposable
         var overlay = member?.RelayEnabled is null ? null : CoordinatorPartitionEdits.Active(this)?.Operations;
         return ProjectRelay(node, member, overlay?.LastOrDefault(item => item.Operation.Node == node.Id)?.Operation.Enabled);
     }
-    public List<VpnServer> VpnServers() => remote is null ? All<VpnServer>("vpn_servers") : remote.Call<List<VpnServer>>(nameof(VpnServers));
+    public List<VpnServer> VpnServers() => remote is null ? ClusterRows<VpnServer>("vpn_servers", CoordinatorClusterSettings.VpnServer) : remote.Call<List<VpnServer>>(nameof(VpnServers));
     internal VpnDeviceReplica[] VpnDeviceSnapshot()
     {
         if (remote is not null) return remote.Call<VpnDeviceReplica[]>(nameof(VpnDeviceSnapshot));
@@ -499,6 +527,7 @@ sealed partial class Store : IDisposable
         if (remote is not null) return remote.Call<VpnDeviceState>(nameof(DeviceAccess), client, key, action, allowMissing);
         return Write(c =>
         {
+            if (action is "bind-device" or "unbind-device") VpnControl.DemandRuntimeAvailable(this);
             using var tx=c.BeginTransaction(deferred:false);
             using var read=c.CreateCommand();read.Transaction=tx;
             read.CommandText="SELECT epoch,device_key,version FROM vpn_devices WHERE client=$id";read.Parameters.AddWithValue("$id",client);
@@ -531,12 +560,19 @@ sealed partial class Store : IDisposable
             tx.Commit();return state;
         });
     }
-    public List<VpnClient> VpnClients() => remote is null ? All<VpnClient>("vpn_clients") : remote.Call<List<VpnClient>>(nameof(VpnClients));
+    public List<VpnClient> VpnClients() => remote is null ? ClusterRows<VpnClient>("vpn_clients", CoordinatorClusterSettings.VpnClient) : remote.Call<List<VpnClient>>(nameof(VpnClients));
     public void PutVpn(VpnServer value)
     {
         if (remote is not null) { remote.Call(nameof(VpnServer), value); return; }
+        if (!LegacyClusterSettings)
+        {
+            var old = VpnServers().FirstOrDefault(server => server.Id == value.Id);
+            RouteSetting(CoordinatorClusterSettings.VpnServer, value.Id, old, value with { SplitPolicy = value.SplitPolicy ?? old?.SplitPolicy });
+            return;
+        }
         Write(c =>
         {
+            RequireLegacyClusterSettings();
             using var q=c.CreateCommand();
             q.CommandText=VpnServerSql;
             q.Parameters.AddWithValue("$id",value.Id);q.Parameters.AddWithValue("$json",JsonSerializer.Serialize(value,App.Json));q.Parameters.AddWithValue("$version",value.Version);q.ExecuteNonQuery();
@@ -546,14 +582,25 @@ sealed partial class Store : IDisposable
     public void PutVpn(VpnClient value)
     {
         if (remote is not null) { remote.Call(nameof(VpnClient), value); return; }
+        if (!LegacyClusterSettings)
+        {
+            var old = VpnClients().FirstOrDefault(client => client.Id == value.Id);
+            RouteSetting(CoordinatorClusterSettings.VpnClient, value.Id, old, value with
+            {
+                ProtectedIdentity = value.ProtectedIdentity ?? old?.ProtectedIdentity,
+                DeviceAuthority = old?.DeviceAuthority ?? value.DeviceAuthority
+            });
+            return;
+        }
         Write(c =>
         {
+            RequireLegacyClusterSettings();
             using var q=c.CreateCommand();
             q.CommandText=VpnClientSql;
             q.Parameters.AddWithValue("$id",value.Id);q.Parameters.AddWithValue("$json",JsonSerializer.Serialize(value,App.Json));q.Parameters.AddWithValue("$version",value.Version);q.ExecuteNonQuery();
         });
     }
-    public List<Rule> Rules() => remote is null ? All<Rule>("rules") : remote.Call<List<Rule>>(nameof(Rules));
+    public List<Rule> Rules() => remote is null ? ClusterRows<Rule>("rules", CoordinatorClusterSettings.Forward) : remote.Call<List<Rule>>(nameof(Rules));
     public List<Invite> Invites() => remote is null ? All<Invite>("invites") : remote.Call<List<Invite>>(nameof(Invites));
     public List<JoinRequest> JoinRequests() => remote is null ? All<JoinRequest>("join_requests") : remote.Call<List<JoinRequest>>(nameof(JoinRequests));
     public void PutJoin(JoinRequest request)

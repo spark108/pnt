@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
@@ -28,6 +29,49 @@ record VpnStatistics(long Handshake,long Received,long Sent,bool Exists,bool? Co
 
 static class VpnControl
 {
+    internal static bool StartsTunnel(string? action) => action is "ensure" or "udp";
+
+    static bool ChangesProvider(string? action) => action is "start" or "stop" or "restart" or "reset-device" or "reconcile";
+
+    static bool RuntimeRestricted(Store db, CoordinatorRolloutRuntime? rollout = null) =>
+        rollout?.ReadOnly == true || CoordinatorRolloutRuntime.LocalVpnRestricted(db);
+
+    internal static void DemandRuntimeAvailable(Store db)
+    {
+        if (RuntimeRestricted(db)) throw new VpnAuditUpdateException(null);
+    }
+
+    internal static async Task WaitForRuntimeChanges(Store db, CancellationToken token)
+    {
+        using var lease = await AcquireRuntimeLock(db, token);
+    }
+
+    static async Task<T> RunRuntimeChange<T>(Store db, CoordinatorRolloutRuntime? rollout, CancellationToken token, Func<Task<T>> change)
+    {
+        if (RuntimeRestricted(db, rollout)) throw new VpnAuditUpdateException(null);
+        using var lease = await AcquireRuntimeLock(db, token);
+        if (RuntimeRestricted(db, rollout)) throw new VpnAuditUpdateException(null);
+        return await change();
+    }
+
+    static async Task<FileStream> AcquireRuntimeLock(Store db, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return new FileStream(db.VpnRuntimeLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when ((error.HResult & 0xffff) is 11 or 32 or 33)
+            { await Task.Delay(TimeSpan.FromMilliseconds(100), token); }
+        }
+    }
+
+    internal static async Task<int> SetupServer(Store db, string selection)
+    {
+        LocalAccess.DemandAdministrator();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        return await RunRuntimeChange(db, null, timeout.Token, () => VpnServerInstaller.Setup(selection));
+    }
+
     static bool Key(string? value)=>value is {Length:16}&&value.All(Uri.IsHexDigit);
     public static bool Valid(VpnServer value)=>Key(value.Id)&&value.Name.Length is >0 and <=64&&value.Version>0&&VpnSplit.Valid(value.SplitPolicy);
     public static bool Valid(VpnClient value)=>Key(value.Id)&&value.Name.Length is >0 and <=64&&value.Cert.Length==64&&value.Cert.All(Uri.IsHexDigit)&&value.Servers.Length<=1024&&value.Servers.All(Key)&&value.Version>0&&(value.ProtectedIdentity is null||value.ProtectedIdentity.Length is >0 and <=32768)&&(value.DeviceAuthority is null||Key(value.DeviceAuthority));
@@ -62,18 +106,21 @@ static class VpnControl
             case ["server","status",var targetName]:
                 await ServerStatus(db,cert,FindNode(db,targetName));break;
             case [var action,..var targetNames] when action is "start" or "stop" or "restart" && targetNames.Length<=1:
+                DemandRuntimeAvailable(db);
                 var controlled=targetNames.Length==0?db.Self()!:FindNode(db,targetNames[0]);
                 if(controlled.Platform=="windows")throw new PlatformNotSupportedException("Сервер AmneziaWG поддерживается на Debian Linux.");
                 await Query(db,cert,controlled.Id,new(action));
                 Console.WriteLine("AmneziaWG на "+controlled.Name+": "+(action=="stop"?"остановлен":action=="restart"?"перезапущен":"запущен"));break;
             case ["server","install",var nodeName]:
+                DemandRuntimeAvailable(db);
                 var registeredNode=FindNode(db,nodeName);
                 if(registeredNode.Platform=="windows")throw new PlatformNotSupportedException("Сервер AmneziaWG устанавливается на Debian Linux.");
                 var old=db.VpnServers().FirstOrDefault(s=>s.Id==registeredNode.Id);
                 var displayName=old?.Name??registeredNode.Name[..Math.Min(64,registeredNode.Name.Length)];
                 var inventory=JsonSerializer.Deserialize<VpnServerConfiguration[]>(await Query(db,cert,registeredNode.Id,new("inventory")),App.Json)??[];
                 var selection=VpnServerInstaller.Choose(inventory,Console.In,Console.Out);
-                var exit=registeredNode.Id==db.Self()!.Id?await VpnServerInstaller.Setup(selection)
+                DemandRuntimeAvailable(db);
+                var exit=registeredNode.Id==db.Self()!.Id?await SetupServer(db, selection)
                     :await RemoteCommands.Run(db,cert,registeredNode.Id,"/usr/local/bin/pnt _vpn-server-setup "+selection);
                 if(exit!=0)throw new IOException("Установка AmneziaWG завершилась с ошибкой. Узел не добавлен в каталог VPN.");
                 await Query(db,cert,registeredNode.Id,new("probe"));
@@ -113,6 +160,7 @@ static class VpnControl
                 await VpnProfiles.Write(output,VpnProfiles.Export(db,cert,FindClient(db,name)));
                 Console.WriteLine("Профиль сохранён: "+output);break;
             case ["client","unbind",var name]:
+                DemandRuntimeAvailable(db);
                 await VpnDevices.Unbind(db,cert,FindClient(db,name));break;
             case ["client","list"]:
                 await ListClients(db,cert);break;
@@ -267,47 +315,84 @@ static class VpnControl
         return reply.VpnPayload??"{}";
     }
     public static void Merge(Store db,Message request) => db.MergeVpnState(request);
-    public static async Task Execute(Store db,X509Certificate2 cert,Stream stream,Message request,CancellationToken token,TapService? tap=null)
+    public static async Task Execute(Store db,X509Certificate2 cert,Stream stream,Message request,CancellationToken token,
+        TapService? tap=null, CoordinatorRolloutRuntime? rollout=null)
     {
+        var tunnelOpened = false;
         try
         {
-            Merge(db,request);
             var operation=JsonSerializer.Deserialize<VpnOperation>(request.VpnPayload??"{}",App.Json)??throw new ArgumentException("Нет операции.");
+            var admission = StartsTunnel(operation.Action);
+            var mutation = ChangesProvider(operation.Action);
+            var restricted = RuntimeRestricted(db, rollout);
+            using var transport = admission && rollout is not null ? CancellationTokenSource.CreateLinkedTokenSource(token, rollout.VpnToken) : null;
+            if ((admission || mutation) && restricted || transport?.IsCancellationRequested == true && !token.IsCancellationRequested)
+                throw new VpnAuditUpdateException(null);
+            if (!restricted && !admission && !mutation) Merge(db,request);
+            var activeToken = transport?.Token ?? token;
             if(operation.Action=="udp")
             {
-                var config=await Prepare(db,operation,token);
+                var config=await RunRuntimeChange(db, rollout, activeToken, () =>
+                {
+                    Merge(db, request);
+                    return Prepare(db, operation, activeToken);
+                });
                 using var path = request.Command == "tap-vpn-v1" ? tap?.RegisterVpn(request.Id, request.RequestId) : null;
                 try
                 {
+                    if (RuntimeRestricted(db, rollout)) throw new VpnAuditUpdateException(null);
                     await Peer.Send(stream,new Message("vpn-result",Name:operation.KeepAlive?"vpn-keepalive-v1":null,VpnPayload:"{}",RequestId:request.RequestId,
                         Command:path is null ? null : "tap-vpn-v1"));
+                    tunnelOpened = true;
                     using var relay=new VpnConnections.Relay(Certificate.Id(cert),operation.Client!,(request.Hops??[]).Append(Certificate.Id(cert)).ToArray());
                     await VpnDatagrams.Exit(stream,config.LocalHost,config.LocalPort,()=>Allowed(db,operation)&&db.HasDeviceEpoch(operation.Client!,operation.DeviceEpoch),
-                        token,relay.Touch,operation.KeepAlive,path);return;
+                        activeToken,relay.Touch,operation.KeepAlive,path);return;
                 }
                 finally { if (path is not null) tap!.UnregisterVpn(request.RequestId, path); }
             }
-            if(operation.Action=="reset-device")
+
+            Task<string> Change()
             {
-                var resetting=db.VpnClients().Single(c=>c.Id==operation.Client&&!c.Removed);
-                await VpnDevices.ResetServer(db,resetting,operation.DeviceEpoch,token);
-                await Peer.Send(stream,new Message("vpn-result",VpnPayload:"{}",RequestId:request.RequestId));return;
+                Merge(db, request);
+                return Run(operation);
             }
-            var output=operation.Action switch
+
+            async Task<string> Run(VpnOperation command)
             {
-                "start" or "stop" or "restart"=>await VpnServerInstaller.Control(operation.Action,token),
-                "inventory"=>await VpnServerInstaller.Inventory(token),
-                "probe"=>await VpnAdapter.Run("probe",null,[],token),
-                "ensure"=>JsonSerializer.Serialize(await Prepare(db,operation,token),App.Json),
-                "stats"=>JsonSerializer.Serialize(VpnConnections.Observe(Certificate.Id(cert),operation.Client!,JsonSerializer.Deserialize<VpnStatistics>(await VpnAdapter.Run("stats",operation.Client,[],token),App.Json)!,DateTimeOffset.UtcNow.ToUnixTimeSeconds()),App.Json),
-                "clients"=>JsonSerializer.Serialize(await VpnUsage.ReadClients(db,cert,token),App.Json),
-                "usage"=>JsonSerializer.Serialize(VpnUsage.Read(db,App.Now),App.Json),
-                "reconcile"=>await VpnAdapter.Run("reconcile",null,AllowedIds(db),token),
-                _=>throw new ArgumentException("Неизвестная операция VPN.")
-            };
+                if (command.Action == "reset-device")
+                {
+                    var resetting = db.VpnClients().Single(client => client.Id == command.Client && !client.Removed);
+                    await VpnDevices.ResetServer(db, resetting, command.DeviceEpoch, activeToken);
+                    return "{}";
+                }
+                return command.Action switch
+                {
+                    "start" or "stop" or "restart" => await VpnServerInstaller.Control(command.Action, activeToken),
+                    "inventory" => await VpnServerInstaller.Inventory(activeToken),
+                    "probe" => await VpnAdapter.Run("probe", null, [], activeToken),
+                    "ensure" => JsonSerializer.Serialize(await Prepare(db, command, activeToken), App.Json),
+                    "stats" => JsonSerializer.Serialize(VpnConnections.Observe(Certificate.Id(cert), command.Client!,
+                        JsonSerializer.Deserialize<VpnStatistics>(await VpnAdapter.Run("stats", command.Client, [], activeToken), App.Json)!,
+                        DateTimeOffset.UtcNow.ToUnixTimeSeconds()), App.Json),
+                    "clients" => JsonSerializer.Serialize(await VpnUsage.ReadClients(db, cert, activeToken), App.Json),
+                    "usage" => JsonSerializer.Serialize(VpnUsage.Read(db, App.Now), App.Json),
+                    "reconcile" => await VpnAdapter.Run("reconcile", null, AllowedIds(db), activeToken),
+                    _ => throw new ArgumentException("Неизвестная операция VPN.")
+                };
+            }
+
+            var output = admission || mutation ? await RunRuntimeChange(db, rollout, activeToken, Change) : await Run(operation);
+            if (admission && RuntimeRestricted(db, rollout)) throw new VpnAuditUpdateException(null);
             await Peer.Send(stream,new Message("vpn-result",VpnPayload:output,RequestId:request.RequestId));
         }
-        catch(Exception e){await Peer.Send(stream,new Message("error",Name:e is UnauthorizedAccessException?"vpn-device-denied":null,Error:e.Message,RequestId:request.RequestId));}
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            if (tunnelOpened) return;
+            var duringUpdate = error is VpnAuditUpdateException || error is OperationCanceledException && RuntimeRestricted(db, rollout);
+            await Peer.Send(stream, new Message("error", Name: duringUpdate ? VpnAuditUpdateException.Kind :
+                error is UnauthorizedAccessException ? "vpn-device-denied" : null,
+                Error: duringUpdate ? CoordinatorRolloutRuntime.UpdatingVpn : error.Message, RequestId: request.RequestId));
+        }
     }
     static string[] AllowedIds(Store db)=>db.VpnClients().Where(c=>Permitted(db,c,db.Get("self")!)).Select(c=>c.Id).ToArray();
     static bool Allowed(Store db,VpnOperation operation)=>db.VpnClients().Any(c=>c.Id==operation.Client&&c.Cert==operation.Fingerprint&&Permitted(db,c,db.Get("self")!));
@@ -341,11 +426,13 @@ static class VpnControl
     public static async Task ClientRequest(Store db,X509Certificate2 cert,Peer peer,Message request,CancellationToken token,TapService? tap=null)
     {
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);timeout.CancelAfter(TimeSpan.FromSeconds(50));
+        var tunnelOpened = false;
         try
         {
             var client=db.VpnClients().FirstOrDefault(c=>c.Id==peer.RemoteId&&c.Cert==peer.RemoteFingerprint&&!c.Removed);
             if(client==null||request.Id!=client.Id||db.Get("left")=="1"||db.Self()?.Removed!=false)throw new UnauthorizedAccessException("Профиль клиента не разрешён или отозван.");
             if(request.Name is not ("catalog" or "notifications" or "ensure" or "udp" or "stats"))throw new UnauthorizedAccessException("Операция не разрешена клиенту.");
+            if (StartsTunnel(request.Name)) DemandRuntimeAvailable(db);
             var profileRequest = request.Name is "catalog" or "notifications";
             if(!profileRequest&&(request.Target is null||!Permitted(db,client,request.Target)))throw new UnauthorizedAccessException("Сервер не разрешён клиенту.");
             var supportsSplit = request.SplitPolicyVersion == VpnSplit.ProtocolVersion;
@@ -393,6 +480,7 @@ static class VpnControl
                 var keepAlive=op.KeepAlive&&response.Name=="vpn-keepalive-v1";
                 using var path = response.Command == "tap-vpn-v1" && task.RequestId is { } session ? tap?.InitiateVpn(request.Target, session) : null;
                 await Peer.Send(peer.Stream,new Message("vpn-result",Name:keepAlive?"vpn-keepalive-v1":null,Hops:outgoing.RouteReady?.Hops));
+                tunnelOpened = true;
                 await VpnDatagrams.Relay(peer.Stream,outgoing.Stream,()=>db.HasDeviceEpoch(client.Id,deviceState.Epoch)&&db.VpnClients().Any(c=>c.Id==client.Id&&Permitted(db,c,request.Target)),token,keepAlive,path);return;
             }
             var result=await Query(db,cert,request.Target,op,timeout.Token);
@@ -401,22 +489,42 @@ static class VpnControl
                 throw new UnauthorizedAccessException("Выходной узел PNT не подтвердил политику раздельного туннелирования. Обновите выходной узел.");
             await Peer.Send(peer.Stream,new Message("vpn-result",VpnPayload:result,DeviceEpoch:deviceState.Epoch));
         }
-        catch(Exception e){await Peer.Send(peer.Stream,new Message("error",Name:e is VpnAuditUpdateException ? VpnAuditUpdateException.Kind :
-            e is UnauthorizedAccessException or CryptographicException ? "vpn-device-denied" : null,Error:e.Message));}
-    }
-    public static async Task Reconcile(Store db,CancellationToken token)
-    {
-        if(!OperatingSystem.IsLinux()||!db.VpnServers().Any(s=>s.Id==db.Get("self")))return;
-        foreach(var client in db.VpnClients().Where(c=>!c.Removed))
+        catch (Exception error)
         {
-            try
-            {
-                await VpnDevices.ResetServer(db,client,null,token);
-            }
-            catch(Exception) when(!token.IsCancellationRequested){}
+            if (tunnelOpened) return;
+            var duringUpdate = error is VpnAuditUpdateException || error is OperationCanceledException &&
+                StartsTunnel(request.Name) && RuntimeRestricted(db);
+            await Peer.Send(peer.Stream, new Message("error", Name: duringUpdate ? VpnAuditUpdateException.Kind :
+                error is UnauthorizedAccessException or CryptographicException ? "vpn-device-denied" : null,
+                Error: duringUpdate ? CoordinatorRolloutRuntime.UpdatingVpn : error.Message));
         }
-        await VpnAdapter.Run("reconcile",null,AllowedIds(db),token);
     }
+    public static async Task Reconcile(Store db,CancellationToken token,CoordinatorRolloutRuntime? rollout=null)
+    {
+        if(!OperatingSystem.IsLinux()||RuntimeRestricted(db,rollout)||!db.VpnServers().Any(s=>s.Id==db.Get("self")))return;
+        try
+        {
+            await RunRuntimeChange(db, rollout, token, async () =>
+            {
+                foreach (var client in db.VpnClients().Where(c => !c.Removed))
+                {
+                    if (RuntimeRestricted(db, rollout)) return false;
+                    try { await VpnDevices.ResetServer(db, client, null, token); }
+                    catch (Exception) when (!token.IsCancellationRequested) { }
+                }
+                if (RuntimeRestricted(db, rollout)) return false;
+                await VpnAdapter.Run("reconcile", null, AllowedIds(db), token);
+                return true;
+            });
+        }
+        catch (VpnAuditUpdateException) { }
+    }
+}
+
+sealed partial class Store
+{
+    internal string VpnRuntimeLockPath => Path.Combine(readConnectionString is null ? App.Dir :
+        Path.GetDirectoryName(Path.GetFullPath(new SqliteConnectionStringBuilder(readConnectionString).DataSource))!, "vpn-runtime.lock");
 }
 
 static class VpnAdapter

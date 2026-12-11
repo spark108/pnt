@@ -173,11 +173,7 @@ internal static class CoordinatorEnrollment
 
     static void MergeSettings(Store db, Message settings)
     {
-        foreach (var rule in settings.Rules ?? []) db.Put(rule);
-        if (settings.Web is { } web) db.PutWeb(web);
-        if (settings.Ftp is { } ftp) db.PutFtp(ftp);
-        if (settings.Cesium is { } cesium) db.PutCesium(cesium);
-        db.MergeProxyGroups(settings.ProxyGroups);
+        db.ImportEnrollmentSettings(settings);
         if (settings.CoordinatorTapMap is { } tap) CoordinatorTap.Accept(db, tap);
     }
 

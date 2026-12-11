@@ -25,8 +25,12 @@ static partial class CoordinatorChecks
             CheckPartitionAuthority(temporary.FullName);
             CheckPartitionRelayEdits(temporary.FullName);
             await CheckPartitionRelayRejoin(temporary.FullName);
+            CheckPartitionRankReconciliation(temporary.FullName);
+            await CheckCoordinatorTickets(temporary.FullName);
+            await CheckCoordinatorSettings(temporary.FullName);
             CheckCoordinatorTap(temporary.FullName);
             CheckColdInventory(temporary.FullName);
+            CheckColdReturnPaths();
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
             await CheckActiveRolloutHandoff(temporary.FullName);

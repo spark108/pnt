@@ -36,7 +36,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
     {
         if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
             request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null, Rollout: null,
-                AdminKeyPin: null, Recovery: null, Removal: null, Admission: null, Relay: null } } proof ||
+                AdminKeyPin: null, Recovery: null, Removal: null, Admission: null, Relay: null, Settings: null } } proof ||
             request.Target != self || next.Coordinator != self || next.Cluster != current.Cluster ||
             next.Previous != current.Revision || request.Id != current.Coordinator ||
             request.Name != next.Revision.ToString("N") ||
@@ -141,6 +141,10 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
                             {
                                 await ReportPartition(state, coordinator, routing, token);
                                 await ReportPartitionRelay(state, coordinator, migration, routing, token);
+                                if (migration.Current?.Configuration.Revision == state.Revision)
+                                    await ReportPartitionRank(state, coordinator, migration, routing, token);
+                                if (migration.Current?.Configuration.Revision == state.Revision)
+                                    await ReportPartitionSettings(state, coordinator, migration, routing, token);
                             }
                         }
                         else if (++failed >= 3)
@@ -151,6 +155,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
                                 var snapshot = CoordinatorPartitionState.Load(db)?.Observation.Revision != state.Revision && storage?.IsConfigured == true
                                     ? storage.CoordinatorCheckpoint(token) : null;
                                 CoordinatorPartitionState.Observe(db, identity, reachable, snapshot, state.Revision);
+                                CoordinatorPartitionSettings.RefreshScope(db, identity);
                             }
                             last = reachable;
                         }

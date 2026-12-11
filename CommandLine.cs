@@ -198,6 +198,10 @@ static class CommandLine
             [("node", "ID или имя восстановленного узла.")], dispatch:"cluster update resolve");
         Group("node coordinator", "Координатор и состояние холодного перехода.");
         Leaf("node coordinator status", "Показать режим, координатора и приоритеты узлов.", flags:["--json"]);
+        Leaf("node coordinator tickets", "Показать тикеты администратора.", flags:["--json"]);
+        Group("node coordinator ticket", "Разрешение тикетов администратора.");
+        Leaf("node coordinator ticket resolve", "Закрыть тикет после проверки указанного расхождения.", [("id", "ID тикета.")],
+            options: [("--note", "Примечание к решению.", false)]);
         Leaf("node coordinator export", "Сохранить подписанное назначение для обновляемого узла.",
             [("node", "ID или имя узла."), ("file", "Путь для сохранения назначения.")]);
         Leaf("node coordinator complete", "Проверить участников и завершить холодный переход.");
@@ -326,7 +330,7 @@ static class CommandLine
         Leaf("storage versions restore", "Опубликовать сохранённую версию по указанному пути.",
             [("version_id", "ID версии."), ("path", "Путь назначения.")], [areaOption]);
         Leaf("storage versions resolve", "Разрешить конфликт выбором версии.",
-            [("path", "Путь к файлу.")], [areaOption, ("--use", "ID выбранной версии.", true)]);
+            [("path", "Путь к файлу.")], [areaOption, ("--use", "ID выбранной версии. Для одинаковых версий можно опустить.", false)]);
         Group("tap", "Внутренняя Ethernet-сеть узлов PNT.");
         Group("cache", "Кэш компонентов PNT на узлах кластера.");
         Leaf("cache publish", "Подписать и опубликовать файл компонента.", [("name", "Имя и версия компонента."), ("file", "Файл компонента.")]);

@@ -225,9 +225,9 @@ internal static class CoordinatorPartitionEdits
         scopes.All(scope => scope is { Observation: not null, Certificate: not null, Signature: not null, Operations: not null }) &&
         Journals(bundle).All(ValidShape);
 
-    static CoordinatorPartitionProof? LocalView(Store db)
+    internal static CoordinatorPartitionProof? LocalView(Store db, bool requireRelay = true)
     {
-        if (CoordinatorPartitionState.Load(db) is not { Observation: { } view } proof || !SignedRelay(proof) ||
+        if (CoordinatorPartitionState.Load(db) is not { Observation: { } view } proof || requireRelay && !SignedRelay(proof) ||
             view.Observer != db.Get("self") || view.Cluster != db.Get("cluster") || db.Get("left") == "1" ||
             CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready } current || current.Revision != view.Revision ||
             !CoordinatorState.WasActivated(db) || IssuerRevoked(db, proof) || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
@@ -236,7 +236,7 @@ internal static class CoordinatorPartitionEdits
         return own is null || CoordinatorRevocations.Contains(db, own.Node, own.Fingerprint) ? null : proof;
     }
 
-    static bool SameView(CoordinatorPartitionObservation local, CoordinatorPartitionObservation remote) =>
+    internal static bool SameView(CoordinatorPartitionObservation local, CoordinatorPartitionObservation remote) =>
         local.Cluster == remote.Cluster && local.Revision == remote.Revision && local.PreviousCoordinator == remote.PreviousCoordinator &&
         remote.Observer == remote.Candidate && local.Candidate == remote.Candidate && local.Reachable.SequenceEqual(remote.Reachable);
 
@@ -244,7 +244,7 @@ internal static class CoordinatorPartitionEdits
         proof.Baseline?.Configuration is { Mode: CoordinatorState.Ready, Members.Length: > 0 } baseline &&
         baseline.Members[0]?.RelayEnabled is not null;
 
-    static bool IssuerRevoked(Store db, CoordinatorPartitionProof proof) =>
+    internal static bool IssuerRevoked(Store db, CoordinatorPartitionProof proof) =>
         proof.Baseline.Configuration.Members.FirstOrDefault(member => member.Node == proof.Observation.Candidate) is not { } candidate ||
         CoordinatorRevocations.Contains(db, candidate.Node, candidate.Fingerprint);
 

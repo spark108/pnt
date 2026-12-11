@@ -40,6 +40,7 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     internal bool ReadOnly => Volatile.Read(ref local)?.Restricted == true;
     internal CancellationToken VpnToken { get { lock (vpnGate) return vpn.Token; } }
     internal static string? LocalMode(Store db) => ReadLocal(db)?.Mode;
+    internal static bool LocalVpnRestricted(Store db) => ReadLocal(db)?.Restricted == true;
     internal static long LastLocalGeneration(Store db) => ReadLocal(db)?.Generation ?? 0;
 
     internal static bool IsPreparedForHandoff(Store db, CoordinatorRolloutPlan plan, string node) =>
@@ -160,6 +161,7 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
             if (command.Verb == "prepare")
             {
                 var state = EnterAudit(storage, command, installed);
+                await VpnControl.WaitForRuntimeChanges(db, token);
                 if (!storage.AuditReady(token)) return new("preparing", installed, target, Previous: state.Previous);
                 if (!state.Prepared)
                 {

@@ -47,6 +47,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     Task bootstrapWork = Task.CompletedTask;
     Task vpnWork = Task.CompletedTask;
     Task vpnUsageWork = Task.CompletedTask;
+    Task ticketSyncWork = Task.CompletedTask;
     readonly WebPanel web = new(db, cert, proxyService);
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = proxyService;
@@ -57,6 +58,10 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
 
     public async Task Run()
     {
+        if (Migration is { } authority)
+            db.SubmitCoordinatorSettings = edits => (Topology is { } topology && CoordinatorPartitionSettings.LocalView(db) is { } partition
+                ? topology.EditPartitionSettings(partition, edits, authority, Storage, routing, stop.Token)
+                : CoordinatorSettingsRouting.Submit(db, cert, authority, Storage, routing, edits, stop.Token)).GetAwaiter().GetResult();
         RegisterMultiplex();
         foreach (var revocation in CoordinatorRevocations.Load(db)) MultiplexPool.ClosePeer(id, revocation.Decision.Fingerprint);
         if(db.Get("bootstrap_peer_cert") is string fp && db.Get("bootstrap_host") is string host)MultiplexPool.SetAddress(id,fp,host);
@@ -172,7 +177,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest or
-            CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
+            CoordinatorTapRequest.Local or CoordinatorTickets.LocalResolve or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
             CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest or
             CoordinatorAdmissionControl.ConfigureRequest or CoordinatorAdmissionControl.AcceptRequest or CoordinatorAdmissionControl.RejectRequest)
         {
@@ -196,6 +201,21 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
                         throw new IOException("Изменение TAP приостановлено на время обновления PNT.");
                     reply = await CoordinatorTapRequest.Forward(db, cert, request, routing, stop.Token);
+                }
+                catch (Exception error) when (!stop.IsCancellationRequested)
+                { reply = new Message(request.Type, Error: error.GetBaseException().Message); }
+                await Peer.Send(peer.Stream, reply, stop.Token);
+            }
+            else if (request.Type == CoordinatorTickets.LocalResolve)
+            {
+                Message reply;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true)
+                        throw new UnauthorizedAccessException("Закрытие тикета требует прав администратора PNT.");
+                    reply = Migration is { } ticketAuthority
+                        ? await CoordinatorTickets.ResolveRequest(db, cert, ticketAuthority, routing, request, stop.Token)
+                        : throw new IOException("Координатор PNT не настроен.");
                 }
                 catch (Exception error) when (!stop.IsCancellationRequested)
                 { reply = new Message(request.Type, Error: error.GetBaseException().Message); }
@@ -454,6 +474,38 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     ? topologyEdit.ReceiveEdit(request, editAuthority)
                     : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
                 break;
+            case CoordinatorSettingsRouting.Request:
+                await Peer.Send(stream, Migration is { } settingsAuthority
+                    ? CoordinatorSettingsRouting.Receive(db, cert, settingsAuthority, request)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionRankRequest:
+                await Peer.Send(stream, Topology is { } partitionRank && Migration is { } rankAuthority
+                    ? await partitionRank.ReceivePartitionRank(request, rankAuthority, Storage, routing, stop.Token)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionSettingsRequest:
+                await Peer.Send(stream, Topology is { } partitionSettings && Migration is { } settingsScopeAuthority
+                    ? await partitionSettings.ReceivePartitionSettings(request, settingsScopeAuthority, Storage, routing, stop.Token)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionSettingsReport:
+                await Peer.Send(stream, Topology is { } settingsReport && Migration is { } settingsReportAuthority
+                    ? settingsReport.ReceivePartitionSettingsReport(request, settingsReportAuthority)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionRankReport:
+                await Peer.Send(stream, Topology is { } rankReport && Migration is { } rankReportAuthority
+                    ? rankReport.ReceivePartitionRankReport(request, rankReportAuthority)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTickets.RemoteResolve or CoordinatorTickets.RemoteList:
+                await Peer.Send(stream, Migration is not { } ticketAuthority
+                    ? new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId)
+                    : request.Type == CoordinatorTickets.RemoteResolve
+                        ? CoordinatorTickets.ReceiveRequest(db, cert, ticketAuthority, request)
+                        : CoordinatorTickets.ReceiveList(db, cert, ticketAuthority, request), stop.Token);
+                break;
             case CoordinatorTopology.PartitionRelayRequest:
                 await Peer.Send(stream, Topology is { } partitionRelay && Migration is { } partitionAuthority
                     ? await partitionRelay.ReceivePartitionRelay(request, partitionAuthority, Storage, routing, stop.Token)
@@ -488,23 +540,18 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             case "tap-link" when !routed:
                 await tap.Accept(stream, request, stop.Token); break;
             case "tap-vpn" when routed:
-                await tap.AttachVpn(stream, request, stop.Token); break;
+                if (CoordinatorRolloutRuntime.LocalVpnRestricted(db) || Rollout?.ReadOnly == true)
+                    await Peer.Send(stream, new Message("error", Name: "audit-update", Error: CoordinatorRolloutRuntime.UpdatingVpn,
+                        RequestId: request.RequestId), stop.Token);
+                else await tap.AttachVpn(stream, request, stop.Token);
+                break;
             case "file-session":
                 if(request.Target==id)await FileService.Serve(db,stream,request,stop.Token);
                 break;
             case "latency-open":
                 await LatencyProbe.Reply(stream,request,id,stop.Token);break;
             case "vpn-admin":
-                if (Rollout is { } update && request.VpnPayload is { } payload &&
-                    JsonSerializer.Deserialize<VpnOperation>(payload, App.Json)?.Action is "ensure" or "udp")
-                {
-                    using var vpn = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, update.VpnToken);
-                    if (update.ReadOnly || vpn.IsCancellationRequested)
-                        await Peer.Send(stream, new Message("error", Name: "audit-update",
-                            Error: CoordinatorRolloutRuntime.UpdatingVpn, RequestId: request.RequestId));
-                    else await VpnControl.Execute(db, cert, stream, request, vpn.Token, tap);
-                }
-                else await VpnControl.Execute(db, cert, stream, request, stop.Token, tap);
+                await VpnControl.Execute(db, cert, stream, request, stop.Token, tap, Rollout);
                 break;
             case "route-info":
                 await Peer.Send(stream, new Message("route-info", id, Pings: db.Pings().ToArray(), Links: db.Links().ToArray())); break;
@@ -615,7 +662,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
                 ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
-                CoordinatorTopology.EditRequest or CoordinatorTopology.PartitionRelayRequest or CoordinatorTopology.PartitionRelayScopeRequest or CoordinatorTopology.PartitionRelayReport or
+                CoordinatorSettingsRouting.Request or CoordinatorTopology.PartitionSettingsRequest or CoordinatorTopology.PartitionSettingsReport or
+                CoordinatorTickets.RemoteList or CoordinatorTickets.RemoteResolve or CoordinatorTopology.EditRequest or
+                CoordinatorTopology.PartitionRankRequest or CoordinatorTopology.PartitionRankReport or CoordinatorTopology.PartitionRelayRequest or CoordinatorTopology.PartitionRelayScopeRequest or CoordinatorTopology.PartitionRelayReport or
                 CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote or
                 CoordinatorTopology.RolloutCheckRequest or CoordinatorTopology.RolloutStageRequest or CoordinatorTopology.RolloutActivateRequest))
         {
@@ -652,12 +701,15 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     Message Sync()
     {
         var state = Migration?.Current;
-        var sync = new Message("sync", id, Nodes: db.Nodes().ToArray(), Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(),
-            Web: db.Web(), Links: db.Links().ToArray(), VpnServers: db.VpnServers().ToArray(), VpnClients: db.VpnClients().ToArray(),
-            Cesium: db.Cesium(), Traffic: db.Traffic().ToArray(), Ftp: db.Ftp(), VpnDevices: db.VpnDeviceSnapshot(),
-            Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: db.ProxyGroupSnapshot(),
+        var legacy = state is null;
+        var sync = new Message("sync", id, Nodes: db.Nodes().ToArray(), Rules: legacy ? db.Rules().ToArray() : null, Pings: db.Pings().ToArray(),
+            Web: legacy ? db.Web() : null, Links: db.Links().ToArray(), VpnServers: legacy ? db.VpnServers().ToArray() : null, VpnClients: legacy ? db.VpnClients().ToArray() : null,
+            Cesium: legacy ? db.Cesium() : null, Traffic: db.Traffic().ToArray(), Ftp: legacy ? db.Ftp() : null, VpnDevices: db.VpnDeviceSnapshot(),
+            Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: legacy ? db.ProxyGroupSnapshot() : null,
             NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
-            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db));
+            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db),
+            CoordinatorPartitionRank: CoordinatorPartitionRankState.Active(db), CoordinatorTickets: CoordinatorTickets.Published(db),
+            CoordinatorPartitionSettings: CoordinatorPartitionSettings.Active(db));
         return state is null ? UpdateRollout.Advertise(sync, db.Update()) : sync;
     }
 
@@ -681,13 +733,18 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         }
         if (m.Id is { } sender && db.Nodes().FirstOrDefault(node => node.Id == sender) is { } source &&
             CoordinatorRevocations.Contains(db, source)) return;
+        var settingsBefore = Migration?.Current?.Configuration.SettingsHash;
         if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
+        if (settingsBefore != Migration?.Current?.Configuration.SettingsHash) proxy.RefreshGroups();
         if (m.CoordinatorPartitionRelay is { } partitionRelay) CoordinatorPartitionEdits.AcceptReplica(db, partitionRelay);
+        if (m.CoordinatorPartitionRank is { } partitionRank) CoordinatorPartitionRankState.AcceptReplica(db, partitionRank);
+        if (m.CoordinatorPartitionSettings is { } partitionSettings && CoordinatorPartitionSettings.AcceptReplica(db, partitionSettings)) proxy.RefreshGroups();
+        CoordinatorTickets.Accept(db, m.CoordinatorTickets);
         await db.MergeState(m, stop.Token);
         if (signedRevocations.Length > 0)
             ApplyRevocations(signedRevocations);
         if (Migration?.Current is null && UpdateRollout.From(m) is { } update) db.PutUpdate(update);
-        if (m.Web is not null) db.PutWeb(m.Web);
+        if (m.Web is not null && db.LegacyClusterSettings) db.PutWeb(m.Web);
         db.MergeTap(m);
         if (m.CoordinatorTapMap is { } published)
             CoordinatorTap.Accept(db, published);
@@ -698,8 +755,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             proxy.RefreshGroups();
             WakeGroupSync();
         }
-        if (m.Ftp is not null) db.PutFtp(m.Ftp);
-        if (m.Cesium is not null) db.PutCesium(m.Cesium);
+        if (m.Ftp is not null && db.LegacyClusterSettings) db.PutFtp(m.Ftp);
+        if (m.Cesium is not null && db.LegacyClusterSettings) db.PutCesium(m.Cesium);
     }
 
     void WakeGroupSync()
@@ -714,6 +771,17 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             try
             {
                 PublishUpdateState();
+                if (Migration is { } settingsAuthority)
+                {
+                    try { CoordinatorSettingsRouting.Initialize(db, cert, settingsAuthority); }
+                    catch (Exception failure) when (!stop.IsCancellationRequested)
+                    { Console.Error.WriteLine("pnt: подписанные настройки: " + failure.GetBaseException().Message); }
+                    try { CoordinatorTickets.Refresh(db, cert); }
+                    catch (Exception failure) when (!stop.IsCancellationRequested)
+                    { Console.Error.WriteLine("pnt: тикеты координатора: " + failure.GetBaseException().Message); }
+                    if (ticketSyncWork.IsCompleted)
+                        ticketSyncWork = CoordinatorTickets.Synchronize(db, cert, settingsAuthority, routing, stop.Token);
+                }
                 if (Migration?.Current?.Configuration.Mode == CoordinatorState.Ready && Migration.SystemWrites)
                     CoordinatorTap.Observe(db, cert);
                 try{await ftp.Refresh();}catch(Exception e){Console.Error.WriteLine("pnt: FTPS: "+e.Message);}
@@ -754,7 +822,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     }
     async Task ReconcileVpn()
     {
-        try{await VpnControl.Reconcile(db,stop.Token);}
+        try{await VpnControl.Reconcile(db,stop.Token,Rollout);}
         catch(OperationCanceledException){}
         catch(Exception e){Console.Error.WriteLine("pnt: VPN reconciliation: "+e.Message);}
     }

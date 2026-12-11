@@ -89,6 +89,7 @@ internal static partial class CoordinatorState
 
             foreach (var member in advertised.Values) tx.PutNode(member);
             tx.StartAdmission(config.Cluster, nodeId, keyHash, expectedFingerprint, revoked);
+            if (config.SettingsHash is not null) tx.ApplyClusterSettings(CoordinatorClusterSettings.Materialize(incoming));
             tx.SetState(Serialize(new LocalState(incoming, true)));
             return incoming;
         });
@@ -217,7 +218,7 @@ sealed partial class Store
         return result;
     });
 
-    internal sealed class CoordinatorMembershipWrite(SqliteConnection connection) : IDisposable
+    internal sealed partial class CoordinatorMembershipWrite(SqliteConnection connection) : IDisposable
     {
         readonly SyncBatch batch = new(connection);
 

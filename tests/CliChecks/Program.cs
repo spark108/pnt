@@ -79,6 +79,13 @@ Require((await Invoke("tap","watch")).Code == 17 && executed is ["tap","watch"],
 Require((await Invoke("tap","watch","0123456789abcdef")).Code == 17 && executed is ["tap","watch","0123456789abcdef"], "TAP watch lost the selected node.");
 Require((await Invoke("tap","restart","0123456789abcdef")).Code != 0 && executed is null, "TAP restart accepted a remote node.");
 Require((await Invoke("tap","disable","--subnet","10.234.42.0/24")).Code != 0 && executed is null, "TAP disable accepted a subnet.");
+await Invoke("node", "coordinator", "tickets", "--json");
+Require(executed is ["node", "coordinator", "tickets", "--json"], "Coordinator ticket listing lost JSON output.");
+await Invoke("node", "coordinator", "ticket", "resolve", "0123456789abcdef0123456789abcdef", "--note", "validated manually");
+Require(executed is ["node", "coordinator", "ticket", "resolve", "0123456789abcdef0123456789abcdef", "--note", "validated manually"],
+    "Coordinator ticket resolution lost its ID or note.");
+Require((await Invoke("storage", "versions", "resolve", "document.txt")).Code == 17 && executed is ["storage", "versions", "resolve", "document.txt"],
+    "Storage CLI did not permit resolution of identical heads without an explicit version.");
 Require(rootHelp.Code == 0 && rootHelp.Output.Contains("node") && !rootHelp.Output.Contains("--servers"), "Root help must list only its commands");
 var nodeHelp=await Invoke("node","--help");
 Require(nodeHelp.Output.Contains("init")&&nodeHelp.Output.Contains("join")&&!nodeHelp.Output.Contains("requests"),"New node help shows member-only commands");

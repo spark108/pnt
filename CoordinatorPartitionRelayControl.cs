@@ -30,7 +30,7 @@ internal sealed partial class CoordinatorTopology
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(40));
         var candidate = scope.Baseline.Configuration.Members.Single(member => member.Node == observation.Candidate);
-        intent = intent with { Scope = await RequestPartitionRelayScope(intent, candidate, routing, budget.Token) };
+        intent = intent with { Scope = await RequestPartitionEditScope(intent.Revision, candidate, routing, budget.Token) };
         var signed = new SignedCoordinatorPartitionRelayIntent(intent, identity.RawData,
             CoordinatorMigration.Sign(PartitionRelayBytes(intent), identity));
         using var peer = await routing.Connect(intent.Candidate, cancellation: budget.Token);
@@ -46,17 +46,17 @@ internal sealed partial class CoordinatorTopology
         return true;
     }
 
-    async Task<string> RequestPartitionRelayScope(CoordinatorPartitionRelayIntent intent, CoordinatorMember candidate,
+    async Task<string> RequestPartitionEditScope(Guid revision, CoordinatorMember candidate,
         RouteTransport routing, CancellationToken token)
     {
         var challenge = Guid.NewGuid().ToString("N");
         using var peer = await routing.Connect(candidate.Node, cancellation: token);
         var request = await RouteTransport.SendTask(peer, new Message(PartitionRelayScopeRequest, Id: self, Target: candidate.Node,
-            Name: intent.Revision.ToString("N"), Secret: challenge)).WaitAsync(token);
+            Name: revision.ToString("N"), Secret: challenge)).WaitAsync(token);
         var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), token);
         if (reply.Type != PartitionRelayScopeReply || reply.Id != candidate.Node || reply.Error is not null ||
             reply.StoreData?.Deserialize<SignedCoordinatorPartitionRelayScope>(App.Json) is not { Scope: { } received } signed ||
-            received.Revision != intent.Revision || received.Candidate != candidate.Node || received.Sender != self ||
+            received.Revision != revision || received.Candidate != candidate.Node || received.Sender != self ||
             received.Challenge != challenge || received.Scope is not { Length: 64 } || !received.Scope.All(char.IsAsciiHexDigitLower) ||
             !CoordinatorMigration.Verify(PartitionRelayScopeBytes(received), candidate.Node, candidate.Fingerprint, signed.Certificate, signed.Signature))
             throw new IOException(reply.Error ?? "Временный координатор не подтвердил текущую связную часть PNT.");

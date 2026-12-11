@@ -34,9 +34,11 @@ internal sealed partial class CoordinatorTopology
             throw new IOException("Изменение топологии требует действующего координатора и корректной команды.");
         if (state.Coordinator == self)
             return Apply(migration, state, edit).Configuration.Revision != state.Revision;
-        if (edit.Relay is { } relay && CoordinatorPartitionState.Load(db) is { } partition &&
-            partition.Observation.Revision == state.Revision)
-            return await EditPartitionRelay(partition, relay, migration, storage, routing, token);
+        if (CoordinatorPartitionState.Load(db) is { } partition && partition.Observation.Revision == state.Revision)
+        {
+            if (edit.Relay is { } relay) return await EditPartitionRelay(partition, relay, migration, storage, routing, token);
+            if (edit.Rank is { } rank) return await EditPartitionRank(partition, rank, migration, storage, routing, token);
+        }
 
         var request = new CoordinatorTopologyIntent(state.Cluster, state.Revision, self, Guid.NewGuid(), edit);
         var signed = new SignedCoordinatorTopologyIntent(request, identity.RawData, CoordinatorMigration.Sign(EditBytes(request), identity));

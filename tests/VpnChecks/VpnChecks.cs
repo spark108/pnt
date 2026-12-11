@@ -61,6 +61,7 @@ static class VpnChecks
         using var db=new Store(Path.Combine(directory,"pnt.db"));var self=Certificate.Id(cert);
         db.Set("self",self);db.Set("cluster","test-cluster");db.Set("key_hash",new string('1',64));db.Put(new Node(self,"local","127.0.0.1",Certificate.Fingerprint(cert),App.Now));
         db.PutVpn(new VpnServer(self,"Test VPN",App.Now));
+        await CheckVpnAuditGate(db, cert, self);
         using (var splitReplica = new Store(Path.Combine(directory, "split-replica.db")))
         {
             var original = db.VpnServers().Single();
@@ -404,5 +405,51 @@ static class VpnChecks
             Console.WriteLine("PASS: challenge proof, copied-profile rejection, atomic first bind, unbind/session revocation, device rebind, repeatable encrypted profile exports, cross-node export, no-clobber output, signed profiles, client identity, ACL catalog, member isolation, revoke tombstones, UDP framing and real UDP roundtrip.");
         }
         finally{service.Stop();await running;}
+    }
+
+    static async Task CheckVpnAuditGate(Store db, X509Certificate2 identity, string self)
+    {
+        const string leaseKey = "coordinator:local-rollout";
+        var lease = new LocalCoordinatorRollout(Guid.NewGuid(), 1, Guid.NewGuid(), new string('a', 40),
+            "linux-x64-debian13", new string('b', 64), new string('c', 40), CoordinatorRolloutRuntime.AuditUpdate, true, false);
+        db.WriteCoordinatorRolloutNode(leaseKey, JsonSerializer.Serialize(lease, App.Json));
+        var runtime = new CoordinatorRolloutRuntime(db, identity);
+        var current = db.VpnServers().Single();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        async Task<Message?> Call(string action, CoordinatorRolloutRuntime? gate)
+        {
+            using var response = new MemoryStream();
+            var request = new Message("vpn-admin", Id: self, Target: self, RequestId: Guid.NewGuid().ToString("N"),
+                VpnPayload: JsonSerializer.Serialize(new VpnOperation(action), App.Json),
+                VpnServers: [current with { Name = "Unsafe during update", Version = current.Version + 1 }]);
+            await VpnControl.Execute(db, identity, response, request, timeout.Token, rollout: gate);
+            response.Position = 0;
+            return await Peer.Read(response, timeout.Token);
+        }
+
+        foreach (var action in new[] { "ensure", "udp", "start", "stop", "restart", "reconcile", "reset-device" })
+        {
+            Assert(await Call(action, runtime) is { Type: "error", Name: "audit-update", Error: CoordinatorRolloutRuntime.UpdatingVpn },
+                $"{action} could reach the VPN provider while update audit was active");
+        }
+        Assert(await Call("restart", null) is { Type: "error", Name: "audit-update" },
+            "An administrative endpoint without a runtime object bypassed the persisted VPN audit");
+        Assert(await Call("usage", runtime) is { Type: "vpn-result" } && db.VpnServers().Single() == current,
+            "Read-only VPN usage was unavailable or merged incoming settings during update audit");
+        try { VpnControl.DemandRuntimeAvailable(db); throw new Exception("A local VPN control operation bypassed audit"); }
+        catch (VpnAuditUpdateException) { }
+
+        Task waiting;
+        using (var runningProvider = new FileStream(db.VpnRuntimeLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            waiting = VpnControl.WaitForRuntimeChanges(db, timeout.Token);
+            Assert(!waiting.IsCompleted, "The update barrier did not wait for an active VPN provider operation");
+        }
+        await waiting;
+        db.WriteCoordinatorRolloutNode(leaseKey, JsonSerializer.Serialize(lease with
+            { Mode = CoordinatorRolloutRuntime.AuditAdministrator, Restricted = false }, App.Json));
+        VpnControl.DemandRuntimeAvailable(db);
+        db.WriteCoordinatorRolloutNode(leaseKey, "null");
+        Console.WriteLine("PASS: VPN audit preserves usage, rejects provider changes and waits for the current VPN operation");
     }
 }

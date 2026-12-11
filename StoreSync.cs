@@ -32,7 +32,7 @@ sealed partial class Store
                 batch.Versioned("nodes", value.Id, value.Version, value);
                 nodes[value.Id] = value;
             }
-            if (message.Rules is { Length: > 0 })
+            if (roster is null && message.Rules is { Length: > 0 })
             {
                 var rules = batch.Read<Rule>("rules").ToDictionary(r => r.Id);
                 foreach (var incoming in message.Rules)
@@ -46,7 +46,7 @@ sealed partial class Store
                     rules[value.Id] = value;
                 }
             }
-            batch.Vpn(message);
+            batch.Vpn(CoordinatorRolloutRuntime.LocalVpnRestricted(this) ? message with { VpnDevices = null } : message, roster is null);
             foreach (var notification in message.VpnNotifications ?? [])
             {
                 if (!notification.Valid()) continue;
@@ -108,7 +108,7 @@ sealed partial class Store
         Write(connection =>
         {
             using var batch = new SyncBatch(connection);
-            batch.Vpn(message);
+            batch.Vpn(CoordinatorRolloutRuntime.LocalVpnRestricted(this) ? message with { VpnDevices = null } : message, LegacyClusterSettings);
             batch.Commit();
         });
     }
@@ -137,7 +137,7 @@ sealed partial class Store
             return command;
         }
 
-        public object? Scalar(string sql) => Command(sql).ExecuteScalar();
+        public object? Scalar(string sql, params (string Name, object Value)[] parameters) => Command(sql, parameters).ExecuteScalar();
         public void Execute(string sql, params (string Name, object Value)[] parameters) => Command(sql, parameters).ExecuteNonQuery();
         public List<T> Read<T>(string table)
         {
@@ -169,9 +169,9 @@ sealed partial class Store
                 ("$s", source), ("$t", target), ("$j", JsonSerializer.Serialize(value, App.Json)), ("$u", updated));
             times[key] = updated;
         }
-        public void Vpn(Message message)
+        public void Vpn(Message message, bool legacySettings)
         {
-            if (message.VpnServers is { Length: > 0 })
+            if (legacySettings && message.VpnServers is { Length: > 0 })
             {
                 foreach (var value in message.VpnServers)
                 {
@@ -180,7 +180,7 @@ sealed partial class Store
                         ("$id", value.Id), ("$json", JsonSerializer.Serialize(value, App.Json)), ("$version", value.Version));
                 }
             }
-            if (message.VpnClients is { Length: > 0 })
+            if (legacySettings && message.VpnClients is { Length: > 0 })
             {
                 var clients = Read<VpnClient>("vpn_clients").ToDictionary(c => c.Id);
                 foreach (var incoming in message.VpnClients)

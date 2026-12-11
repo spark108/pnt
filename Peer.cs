@@ -31,6 +31,7 @@ static class Certificate
 
 sealed class Peer : IDisposable
 {
+    internal const int MaxMessageBytes = 4_000_000;
     readonly TcpClient? socket;
     readonly string? fingerprint;
     readonly string? remoteId;
@@ -106,7 +107,7 @@ sealed class Peer : IDisposable
     public static async Task Send(Stream stream, Message m, CancellationToken token = default)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(m, App.Json);
-        if (bytes.Length > 4_000_000) throw new Exception("Слишком большое сообщение.");
+        if (bytes.Length > MaxMessageBytes) throw new Exception("Слишком большое сообщение.");
         await stream.WriteAsync(BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(bytes.Length)), token);
         await stream.WriteAsync(bytes, token);
         await stream.FlushAsync(token);
@@ -116,7 +117,7 @@ sealed class Peer : IDisposable
         var len = new byte[4];
         if (!await ReadExact(stream, len, token)) return null;
         var size = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(len));
-        if (size is < 1 or > 4_000_000) throw new Exception("Недопустимая длина сообщения.");
+        if (size is < 1 or > MaxMessageBytes) throw new Exception("Недопустимая длина сообщения.");
         var data = new byte[size];
         if (!await ReadExact(stream, data, token)) return null;
         return JsonSerializer.Deserialize<Message>(data, App.Json);

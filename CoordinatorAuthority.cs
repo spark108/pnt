@@ -13,7 +13,8 @@ internal sealed record CoordinatorAuthorityStep(string Coordinator, Guid Revisio
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRecovery? Recovery = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation? Removal = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorAdmission? Admission = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRelayChange? Relay = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRelayChange? Relay = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorSettingsChange? Settings = null);
 internal sealed record CoordinatorAuthorityProof(CoordinatorAuthorityAnchor Root, CoordinatorAuthorityStep[] Steps,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPriorityMove? Move = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorParentMove? ParentMove = null,
@@ -22,7 +23,8 @@ internal sealed record CoordinatorAuthorityProof(CoordinatorAuthorityAnchor Root
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRecovery? Recovery = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation? Removal = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorAdmission? Admission = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRelayChange? Relay = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRelayChange? Relay = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorSettingsChange? Settings = null);
 
 internal static partial class CoordinatorState
 {
@@ -89,15 +91,15 @@ internal static partial class CoordinatorState
     static CoordinatorAuthorityProof AdvanceProof(SignedCoordinatorConfiguration state, CoordinatorPriorityMove? move,
         CoordinatorParentMove? parentMove = null, CoordinatorRolloutAuthority? rollout = null, string? adminKeyPin = null,
         SignedCoordinatorRecovery? recovery = null, SignedCoordinatorRevocation? removal = null, CoordinatorAdmission? admission = null,
-        CoordinatorRelayChange? relay = null)
+        CoordinatorRelayChange? relay = null, CoordinatorSettingsChange? settings = null)
     {
         var current = state.Configuration;
         return state.Authority is { } existing
             ? existing with { Move = move, ParentMove = parentMove, Rollout = rollout, AdminKeyPin = adminKeyPin, Recovery = recovery,
-                Removal = removal, Admission = admission, Relay = relay, Steps = [.. existing.Steps,
+                Removal = removal, Admission = admission, Relay = relay, Settings = settings, Steps = [.. existing.Steps,
                 new(current.Coordinator, current.Revision, state.Certificate, state.Signature, existing.Move, existing.ParentMove, existing.Rollout,
-                    existing.AdminKeyPin, existing.Recovery, existing.Removal, existing.Admission, existing.Relay)] }
-            : new(new(current, state.Certificate, state.Signature), [], move, parentMove, rollout, adminKeyPin, recovery, removal, admission, relay);
+                    existing.AdminKeyPin, existing.Recovery, existing.Removal, existing.Admission, existing.Relay, existing.Settings)] }
+            : new(new(current, state.Certificate, state.Signature), [], move, parentMove, rollout, adminKeyPin, recovery, removal, admission, relay, settings);
     }
 
     static CoordinatorConfiguration NextAuthority(CoordinatorConfiguration previous, string coordinator, Guid revision) =>
@@ -106,9 +108,12 @@ internal static partial class CoordinatorState
     static CoordinatorConfiguration? BuildAuthorityStep(CoordinatorConfiguration previous, string coordinator, Guid revision,
         CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove, CoordinatorRolloutAuthority? rollout, string? adminKeyPin = null,
         SignedCoordinatorRecovery? recovery = null, SignedCoordinatorRevocation? removal = null, CoordinatorAdmission? admission = null,
-        CoordinatorRelayChange? relay = null)
+        CoordinatorRelayChange? relay = null, CoordinatorSettingsChange? settings = null)
     {
         if (!ValidNode(coordinator) || !previous.Members.Any(member => member.Node == coordinator && member.Parent is null)) return null;
+        if (settings is not null)
+            return move is null && parentMove is null && rollout is null && adminKeyPin is null && recovery is null && removal is null &&
+                admission is null && relay is null && coordinator == previous.Coordinator ? BuildSettingsStep(previous, revision, settings) : null;
         if (relay is not null)
             return move is null && parentMove is null && rollout is null && adminKeyPin is null && recovery is null && removal is null &&
                 admission is null && coordinator == previous.Coordinator ? BuildRelayStep(previous, revision, relay) : null;
@@ -176,28 +181,33 @@ internal static partial class CoordinatorState
         var enrolledNodes = baseline.Members.Select(member => member.Node).ToHashSet(StringComparer.Ordinal);
         var enrolledFingerprints = baseline.Members.Select(member => member.Fingerprint).ToHashSet(StringComparer.Ordinal);
         var enrollmentRequests = new HashSet<Guid>();
+        var settingsRequests = new HashSet<Guid>();
+        var settingsState = new Dictionary<(string, string), CoordinatorSetting>();
         bool NewAdmission(CoordinatorAdmission? value) => value is null ||
             (ValidAdmission(value) && enrolledNodes.Add(value.Node.Id) && enrolledFingerprints.Add(value.Node.Cert) && enrollmentRequests.Add(value.Request));
+        bool NewSettings(CoordinatorSettingsChange? value) => value is null ||
+            settingsRequests.Add(value.Request) && CoordinatorClusterSettings.Fold(value, settingsState);
         var signed = new List<CoordinatorConfiguration>(steps.Length + 2) { baseline };
         var previous = baseline;
         foreach (var step in steps)
         {
-            if (step is null || step.Revision == Guid.Empty || !revisions.Add(step.Revision) || !NewAdmission(step.Admission) ||
+            if (step is null || step.Revision == Guid.Empty || !revisions.Add(step.Revision) || !NewAdmission(step.Admission) || !NewSettings(step.Settings) ||
                 BuildAuthorityStep(previous, step.Coordinator, step.Revision, step.Move, step.ParentMove, step.Rollout, step.AdminKeyPin,
-                    step.Recovery, step.Removal, step.Admission, step.Relay) is not { } next ||
+                    step.Recovery, step.Removal, step.Admission, step.Relay, step.Settings) is not { } next ||
                 !VerifyAuthoritySigner(next, AuthorityMember(previous), step.Certificate, step.Signature, step.Move, step.ParentMove,
-                    step.Rollout, step.AdminKeyPin, step.Recovery, step.Removal, step.Admission, step.Relay))
+                    step.Rollout, step.AdminKeyPin, step.Recovery, step.Removal, step.Admission, step.Relay, step.Settings))
                 return false;
             signed.Add(next);
             previous = next;
         }
-        if (!revisions.Add(head.Revision) || !NewAdmission(value.Authority.Admission) ||
+        if (!revisions.Add(head.Revision) || !NewAdmission(value.Authority.Admission) || !NewSettings(value.Authority.Settings) ||
             BuildAuthorityStep(previous, head.Coordinator, head.Revision, value.Authority.Move, value.Authority.ParentMove, value.Authority.Rollout,
-                value.Authority.AdminKeyPin, value.Authority.Recovery, value.Authority.Removal, value.Authority.Admission, value.Authority.Relay) is not { } candidate ||
+                value.Authority.AdminKeyPin, value.Authority.Recovery, value.Authority.Removal, value.Authority.Admission, value.Authority.Relay,
+                value.Authority.Settings) is not { } candidate ||
             !SameConfiguration(candidate, head) ||
             !VerifyAuthoritySigner(head, AuthorityMember(previous), value.Certificate, value.Signature, value.Authority.Move,
                 value.Authority.ParentMove, value.Authority.Rollout, value.Authority.AdminKeyPin, value.Authority.Recovery, value.Authority.Removal,
-                value.Authority.Admission, value.Authority.Relay)) return false;
+                value.Authority.Admission, value.Authority.Relay, value.Authority.Settings)) return false;
         signed.Add(head);
         history = [.. signed];
         return true;
@@ -208,8 +218,8 @@ internal static partial class CoordinatorState
     static bool VerifyAuthoritySigner(CoordinatorConfiguration next, CoordinatorMember signer, byte[]? certificate, byte[]? signature,
         CoordinatorPriorityMove? move, CoordinatorParentMove? parentMove, CoordinatorRolloutAuthority? rollout,
         string? adminKeyPin, SignedCoordinatorRecovery? recovery, SignedCoordinatorRevocation? removal, CoordinatorAdmission? admission,
-        CoordinatorRelayChange? relay) => recovery is null
-        ? VerifySignature(next, signer, certificate, signature, move, parentMove, rollout, adminKeyPin, removal, admission, relay)
+        CoordinatorRelayChange? relay, CoordinatorSettingsChange? settings) => recovery is null
+        ? VerifySignature(next, signer, certificate, signature, move, parentMove, rollout, adminKeyPin, removal, admission, relay, settings)
         : certificate is { Length: 0 } && signature is { Length: 0 };
 
     static bool ExtendsPinnedAuthority(CoordinatorConfiguration current, CoordinatorConfiguration[] history)

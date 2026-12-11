@@ -80,6 +80,7 @@ internal static partial class CoordinatorState
 
             var result = new CoordinatorPartitionRelayResult(digest, authority.Configuration.Revision,
                 observation.Id, observation.Candidate, outcomes.ToArray());
+            CoordinatorTickets.RecordPartition(read, write, db, identity, local.State.Configuration, result, baseline);
             if (authority != local.State) write(Key, local with { State = authority });
             write(receiptKey, result);
             write(PartitionRelayLast, result);

@@ -34,7 +34,10 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorConfiguration? Coordinator = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTap? CoordinatorTapMap = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation[]? CoordinatorRevocations = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRelayJournal? CoordinatorPartitionRelay = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRelayJournal? CoordinatorPartitionRelay = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRankBundle? CoordinatorPartitionRank = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTicket[]? CoordinatorTickets = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionSettingsJournal? CoordinatorPartitionSettings = null);
 
 static class App
 {
@@ -124,7 +127,13 @@ static class App
             LocalAccess.Demand();
             if (a is ["proxy", "tracetest", var pid]) { await ProcessNetworkTrace.Run(pid); return 0; }
             if(a is ["_prepare-access"]){LocalAccess.Prepare();return 0;}
-            if(a is ["_vpn-server-setup",var selection])return await VpnServerInstaller.Setup(selection);
+            if (a is ["_vpn-server-setup", var selection])
+            {
+                LocalAccess.DemandAdministrator();
+                using var checkCert = LoadServiceCertificate();
+                using var check = Store.Connect(checkCert);
+                return await VpnControl.SetupServer(check, selection);
+            }
             if (a is ["node", "coordinator", "revoke-sign", var cluster, var node, var fingerprint, var keyFile, var output])
             {
                 CoordinatorAdministration.SignRevocation(cluster, node, fingerprint, keyFile, output);
@@ -220,6 +229,8 @@ static class App
                     coordinator = coordinator with { Mode = "audit-administrator" };
                 var partition = CoordinatorPartitionState.Load(db)?.Observation;
                 var partitionRelayResult = CoordinatorState.LastPartitionRelayResult(db);
+                var partitionRankResult = CoordinatorState.LastPartitionRankResult(db);
+                var scopedMembers = CoordinatorPartitionRankState.Project(db);
                 if (statusOptions.Contains("--json"))
                 {
                     var status = JsonSerializer.SerializeToNode(coordinator, Json);
@@ -231,6 +242,10 @@ static class App
                         }, Json);
                     if (status is not null && partitionRelayResult is not null)
                         status["partitionRelayResult"] = JsonSerializer.SerializeToNode(partitionRelayResult, Json);
+                    if (status is not null && partitionRankResult is not null)
+                        status["partitionRankResult"] = JsonSerializer.SerializeToNode(partitionRankResult, Json);
+                    if (status is not null && scopedMembers is not null)
+                        status["partitionMembers"] = JsonSerializer.SerializeToNode(scopedMembers, Json);
                     if (status is not null && coldPlan is not null)
                         status["coldMigration"] = JsonSerializer.SerializeToNode(new
                         {
@@ -264,7 +279,7 @@ static class App
                     }
                     if (updateHandoff is not null)
                         Console.WriteLine($"Передача плана {updateHandoff.Operation:N} узлу {updateHandoff.To}. Этап {handoffPhase}.");
-                    CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
+                    CliOutput.Table(["ID", "Имя", scopedMembers is null ? "Приоритет" : "Приоритет в части", "Родитель"], (scopedMembers ?? coordinator.Members)
                         .OrderByDescending(member => member.Priority).Select(member => new CliCell[]
                         {
                             member.Node, db.Resolve(member.Node)?.Name ?? "—", member.Priority.ToString(), member.Parent ?? "—"
@@ -278,6 +293,25 @@ static class App
                         if (coldPlan.Detail is not null) Console.WriteLine(coldPlan.Detail);
                     }
                 }
+                break;
+            case ["node", "coordinator", "tickets", .. var ticketOptions]:
+                var tickets = CoordinatorTickets.List(db);
+                if (ticketOptions.Contains("--json")) Console.WriteLine(JsonSerializer.Serialize(tickets, Json));
+                else if (tickets.Length == 0) Console.WriteLine("Тикетов администратора нет.");
+                else CliOutput.Table(["ID", "Раздел", "Объект", "Причина", "Состояние"], tickets.Select(ticket => new CliCell[]
+                {
+                    ticket.Id.ToString("N"), ticket.Evidence.Kind, ticket.Evidence.Subject, ticket.Evidence.Code,
+                    ticket.ClosedBy is null ? "открыт" : "закрыт"
+                }));
+                break;
+            case ["node", "coordinator", "ticket", "resolve", var ticketId, .. var resolutionOptions]:
+                LocalAccess.DemandAdministrator();
+                if (!Guid.TryParse(ticketId, out var resolutionId) || resolutionId == Guid.Empty)
+                    throw new ArgumentException("Укажите ID тикета PNT.");
+                await CoordinatorMigration.Request(cert, new Message(CoordinatorTickets.LocalResolve,
+                    Target: resolutionId.ToString("N"), Name: resolutionOptions is ["--note", var note] ? note : null,
+                    Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(42));
+                Console.WriteLine("Решение по тикету подтверждено координатором PNT.");
                 break;
             case ["node", "coordinator", "migrate", var inventoryFile]:
                 LocalAccess.DemandAdministrator();
@@ -347,7 +381,7 @@ static class App
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.LocalPriorityRequest,
                     Secret: StorageControl.ReadLocalAuthority(Dir),
                     StoreData: JsonSerializer.SerializeToElement(new[] { moveNode, afterNode, beforeNode }, Json)),
-                    TimeSpan.FromSeconds(35));
+                    TimeSpan.FromSeconds(48));
                 Console.WriteLine("Координатор подтвердил порядок приоритетов.");
                 break;
             case ["node", "coordinator", "export", var recipient, var assignment]:
@@ -730,11 +764,15 @@ static class App
     {
         var self = db.Self()!;
         var state = CoordinatorState.Load(db);
+        var legacy = state is null;
         var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
-            Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Cesium: db.Cesium(), Ftp: db.Ftp(),
-            Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(),
+            Rules: legacy ? db.Rules().ToArray() : null, Pings: db.Pings().ToArray(), Web: legacy ? db.Web() : null,
+            Cesium: legacy ? db.Cesium() : null, Ftp: legacy ? db.Ftp() : null,
+            Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: legacy ? vpnServers : null, ProxyGroups: legacy ? db.ProxyGroupSnapshot() : null,
             NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
-            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db));
+            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db),
+            CoordinatorPartitionRank: CoordinatorPartitionRankState.Active(db), CoordinatorTickets: CoordinatorTickets.Published(db),
+            CoordinatorPartitionSettings: CoordinatorPartitionSettings.Active(db));
         if (state is null) message = UpdateRollout.Advertise(message, db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);

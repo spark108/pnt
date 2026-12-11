@@ -46,7 +46,7 @@ internal static class CoordinatorTap
             var authority = LocalAuthority(db, identity);
             if (authority is null || authority.Revision != expectedAuthority)
                 throw new UnauthorizedAccessException("Изменять TAP может только действующий координатор PNT.");
-            if (CoordinatorRolloutRuntime.LocalMode(db) is CoordinatorRolloutRuntime.AuditUpdate or CoordinatorRolloutRuntime.AuditAdministrator)
+            if (UpdateBlocksTap(db))
                 throw new InvalidOperationException("Настройки TAP временно заблокированы при обновлении PNT.");
             if (config?.Id != expectedConfig)
                 throw new InvalidOperationException("Конфигурация TAP изменилась. Повторите команду после синхронизации.");
@@ -59,7 +59,7 @@ internal static class CoordinatorTap
             if (result is not null) return result;
             result = previous;
             return null;
-        });
+        }, identity);
         return result!;
     }
 
@@ -68,12 +68,15 @@ internal static class CoordinatorTap
         TapConfig? configuration = null, TapPool? pool = null) => db.ChangeCoordinatorTap((config, local, previous) =>
     {
         var authority = LocalAuthority(db, identity);
-        if (authority is null || config is null || !TapControl.ValidConfig(config) ||
+        if (authority is null || UpdateBlocksTap(db) || config is null || !TapControl.ValidConfig(config) ||
             pool is not null && (!config.Enabled || configuration != config || !TapControl.ValidPool(pool) ||
                 sender != pool.Allocator || !db.Nodes().Any(node => !node.Removed && node.Id == sender &&
                     authority.Members.Any(member => member.Node == sender && member.Fingerprint == node.Cert)))) return null;
         return SignMap(db, identity, authority, config, local, previous, pool);
-    });
+    }, identity);
+
+    static bool UpdateBlocksTap(Store db) => CoordinatorRolloutRuntime.LocalMode(db) is
+        CoordinatorRolloutRuntime.AuditUpdate or CoordinatorRolloutRuntime.AuditAdministrator;
 
     static SignedCoordinatorTap? SignMap(Store db, X509Certificate2 identity, CoordinatorConfiguration authority, TapConfig config,
         TapPool? local, SignedCoordinatorTap? previous, TapPool? foreign)
@@ -203,18 +206,18 @@ internal static class CoordinatorTap
 
 sealed partial class Store
 {
-    internal SignedCoordinatorTap? ChangeCoordinatorTap(Func<TapConfig?, TapPool?, SignedCoordinatorTap?, SignedCoordinatorTap?> change)
+    internal SignedCoordinatorTap? ChangeCoordinatorTap(Func<TapConfig?, TapPool?, SignedCoordinatorTap?, SignedCoordinatorTap?> change,
+        X509Certificate2? publisher = null) => WriteCoordinatorMetadata((read, write) =>
     {
-        SignedCoordinatorTap? result = null;
-        TapWrite((read, write) =>
+        T? Get<T>(string key) => JsonSerializer.Deserialize<T>(read(key) ?? "null", App.Json);
+        var result = change(Get<TapConfig>(TapConfigKey), Get<TapPool>(TapPoolKey), Get<SignedCoordinatorTap>(CoordinatorTap.Key));
+        if (result is not null)
         {
-            result = change(read.Get<TapConfig>(TapConfigKey), read.Get<TapPool>(TapPoolKey),
-                read.Get<SignedCoordinatorTap>(CoordinatorTap.Key));
-            if (result is null) return;
+            if (publisher is not null) CoordinatorTickets.RecordTap(read, write, this, publisher, result.Map);
             write(TapConfigKey, result.Map.Config);
             write(TapPoolKey, result.Map.Pool);
             write(CoordinatorTap.Key, result);
-        });
+        }
         return result;
-    }
+    });
 }
