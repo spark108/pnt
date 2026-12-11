@@ -24,12 +24,17 @@ static class ForwardingChecks
         var salt=RandomNumberGenerator.GetBytes(32);
         db.PutWeb(new WebConfig(Guid.NewGuid().ToString("N"),true,Convert.ToHexString(salt),
             Convert.ToHexString(Rfc2898DeriveBytes.Pbkdf2("test-password",salt,210_000,HashAlgorithmName.SHA256,32)),App.Now));
-        var service=new Service(db,cert);var serviceWork=service.Run();
+        var service=new Service(db,cert,controlPort:0,webPort:0);var serviceWork=service.Run();
         using var handler=new HttpClientHandler{ServerCertificateCustomValidationCallback=HttpClientHandler.DangerousAcceptAnyServerCertificateValidator};
-        using var http=new HttpClient(handler){BaseAddress=new Uri("https://127.0.0.1:8016")};
+        using var http=new HttpClient(handler);
         var echo=new TcpListener(IPAddress.Loopback,0);echo.Start();
         try
         {
+            for (var i = 0; i < 100 && service.WebPort == 0 && !serviceWork.IsCompleted; i++) await Task.Delay(100);
+            if (serviceWork.IsFaulted) await serviceWork;
+            Assert(service.WebPort > 0, "The test web listener did not start");
+            var origin = $"https://127.0.0.1:{service.WebPort}";
+            http.BaseAddress = new Uri(origin);
             for(var i=0;i<200;i++){try{using var test=await http.GetAsync("/api/state");break;}catch(HttpRequestException){await Task.Delay(100);}}
             Assert((await http.GetAsync("/api/state")).StatusCode==HttpStatusCode.Unauthorized,"API is not protected");
             http.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:test-password")));
@@ -46,7 +51,7 @@ static class ForwardingChecks
             Assert((await http.PostAsJsonAsync("/api/forwards",input,App.Json)).StatusCode==HttpStatusCode.Forbidden,"CSRF token not checked");
             http.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);http.DefaultRequestHeaders.Add("Origin","https://other.example");
             Assert((await http.PostAsJsonAsync("/api/forwards",input,App.Json)).StatusCode==HttpStatusCode.Forbidden,"Foreign origin accepted");
-            http.DefaultRequestHeaders.Remove("Origin");http.DefaultRequestHeaders.Add("Origin","https://127.0.0.1:8016");
+            http.DefaultRequestHeaders.Remove("Origin");http.DefaultRequestHeaders.Add("Origin",origin);
             foreach(var bad in new string?[]{null,"  ",new string('x',65),"bad\nname"})
                 Assert((await http.PutAsJsonAsync("/api/nodes/"+self+"/name",new RenameNode(bad),App.Json)).StatusCode==HttpStatusCode.BadRequest,"Invalid name accepted");
             Assert((await http.PutAsJsonAsync("/api/nodes/missing/name",new RenameNode("valid"),App.Json)).StatusCode==HttpStatusCode.NotFound,"Unknown node renamed");

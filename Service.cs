@@ -8,12 +8,13 @@ using System.Text.Json;
 
 namespace Pnt;
 
-sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxyService, int controlPort)
+sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxyService, int controlPort, int webPort = WebPanel.Port)
 {
-    public Service(Store db, X509Certificate2 cert, int controlPort = 442)
-        : this(db, cert, new ProxyService(db, cert), controlPort) { }
+    public Service(Store db, X509Certificate2 cert, int controlPort = 442, int webPort = WebPanel.Port)
+        : this(db, cert, new ProxyService(db, cert), controlPort, webPort) { }
 
     public int ControlPort {get;private set;}=controlPort;
+    internal int WebPort => web.ListeningPort;
     internal CoordinatorMigration? Migration { get; init; }
     internal CoordinatorRolloutRuntime? Rollout { get; init; }
     internal CoordinatorColdMigration? ColdMigration { get; init; }
@@ -48,7 +49,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     Task vpnWork = Task.CompletedTask;
     Task vpnUsageWork = Task.CompletedTask;
     Task ticketSyncWork = Task.CompletedTask;
-    readonly WebPanel web = new(db, cert, proxyService);
+    readonly WebPanel web = new(db, cert, proxyService, webPort);
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = proxyService;
     readonly ComponentCache components = new(db, cert);
