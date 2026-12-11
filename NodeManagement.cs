@@ -32,13 +32,17 @@ static class NodeManagement
                 LocalAccess.DemandAdministrator();
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.LocalRelayRequest,
                     Secret: StorageControl.ReadLocalAuthority(App.Dir),
-                    StoreData: JsonSerializer.SerializeToElement(new CoordinatorRelayEdit(node.Id, enabled), App.Json)), TimeSpan.FromSeconds(35));
+                    StoreData: JsonSerializer.SerializeToElement(new CoordinatorRelayEdit(node.Id, enabled), App.Json)), TimeSpan.FromSeconds(48));
                 node = db.Resolve(node.Id) ?? throw new IOException("Узел вышел из действующего состава PNT.");
             }
             else node = SetRelay(db, selector, enabled);
         }
         CliOutput.Table(["ID","Узел","Транзит"],[[node.Id,node.Name,new(node.RelayEnabled?"включён":"только резерв",node.RelayEnabled?"green":"yellow")]]);
-        if(action!="status")Console.WriteLine("Настройка отправлена кластеру: "+await App.Broadcast(db,cert)+". Новые маршруты предпочитают обычные реле; открытые потоки не разрываются.");
+        if (action != "status")
+        {
+            var scope = CoordinatorPartitionEdits.Active(db) is null ? "Настройка отправлена кластеру" : "Временная настройка передана узлам связной части";
+            Console.WriteLine(scope + ": " + await App.Broadcast(db, cert) + ". Новые маршруты предпочитают обычные реле; открытые потоки не разрываются.");
+        }
     }
     internal static bool ConfirmReboot(Node target,bool force,TextReader input,TextWriter output)
     {

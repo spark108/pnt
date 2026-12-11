@@ -454,6 +454,21 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     ? topologyEdit.ReceiveEdit(request, editAuthority)
                     : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
                 break;
+            case CoordinatorTopology.PartitionRelayRequest:
+                await Peer.Send(stream, Topology is { } partitionRelay && Migration is { } partitionAuthority
+                    ? await partitionRelay.ReceivePartitionRelay(request, partitionAuthority, Storage, routing, stop.Token)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionRelayScopeRequest:
+                await Peer.Send(stream, Topology is { } partitionScope && Migration is { } scopeAuthority
+                    ? partitionScope.ReceivePartitionRelayScope(request, scopeAuthority)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.PartitionRelayReport:
+                await Peer.Send(stream, Topology is { } relayReport && Migration is { } reportAuthority
+                    ? relayReport.ReceivePartitionRelayReport(request, reportAuthority)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
             case CoordinatorRolloutRuntime.Request:
                 await Peer.Send(stream, Rollout is { } rollout
                     ? await rollout.Receive(request, Migration?.Current, Storage, components, stop.Token)
@@ -600,7 +615,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
                 ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
-                CoordinatorTopology.EditRequest or CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote or
+                CoordinatorTopology.EditRequest or CoordinatorTopology.PartitionRelayRequest or CoordinatorTopology.PartitionRelayScopeRequest or CoordinatorTopology.PartitionRelayReport or
+                CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote or
                 CoordinatorTopology.RolloutCheckRequest or CoordinatorTopology.RolloutStageRequest or CoordinatorTopology.RolloutActivateRequest))
         {
             await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
@@ -641,7 +657,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             Cesium: db.Cesium(), Traffic: db.Traffic().ToArray(), Ftp: db.Ftp(), VpnDevices: db.VpnDeviceSnapshot(),
             Tap: db.TapConfig(), TapAddresses: db.TapPool(), TapStatuses: db.TapStatuses(), ProxyGroups: db.ProxyGroupSnapshot(),
             NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
-            CoordinatorRevocations: CoordinatorRevocations.Published(db));
+            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db));
         return state is null ? UpdateRollout.Advertise(sync, db.Update()) : sync;
     }
 
@@ -666,6 +682,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (m.Id is { } sender && db.Nodes().FirstOrDefault(node => node.Id == sender) is { } source &&
             CoordinatorRevocations.Contains(db, source)) return;
         if (m.Coordinator is { } incoming) Migration?.Accept(incoming, Storage);
+        if (m.CoordinatorPartitionRelay is { } partitionRelay) CoordinatorPartitionEdits.AcceptReplica(db, partitionRelay);
         await db.MergeState(m, stop.Token);
         if (signedRevocations.Length > 0)
             ApplyRevocations(signedRevocations);

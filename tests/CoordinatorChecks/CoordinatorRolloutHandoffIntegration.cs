@@ -73,7 +73,7 @@ static partial class CoordinatorChecks
             var invalid = await ProbeThroughLoopback(service, first, successor,
                 Wire(CoordinatorTopology.RolloutActivateRequest, notice with { CheckpointDigest = new string('0', 64) }));
             Require(invalid.Error is not null && !migrating.SystemWrites, "The successor accepted a mismatched checkpoint");
-            receiver.WriteRolloutHandoff((_, write) =>
+            receiver.WriteCoordinatorMetadata((_, write) =>
             {
                 write("coordinator:rollout-handoff-stage:" + intent.ProposedAuthority.ToString("N"), null);
                 return true;

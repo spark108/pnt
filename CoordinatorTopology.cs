@@ -18,16 +18,17 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
 
     internal Message Probe(Message request, CoordinatorMigration migration)
     {
-        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
-            request.Target != self || request.Name != current.Revision.ToString("N") ||
+        if (migration.Current is not { Configuration: { Mode: CoordinatorState.Ready } current } latest ||
+            request.Target != self || !Guid.TryParseExact(request.Name, "N", out var requested) ||
             request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower) ||
-            !current.Members.Any(member => member.Node == request.Id))
+            !current.Members.Any(member => member.Node == request.Id) ||
+            requested != current.Revision && !CoordinatorState.HasAuthorityRevision(latest, current.Cluster, requested))
             return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Ревизия координатора не подтверждена.");
 
         var presence = new CoordinatorPresence(current.Cluster, current.Revision, self, current.Coordinator, challenge);
         var proof = new SignedCoordinatorPresence(presence, identity.RawData,
             CoordinatorMigration.Sign(PresenceBytes(presence), identity));
-        return new Message(PresenceReply, Id: self, RequestId: request.RequestId,
+        return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Coordinator: requested == current.Revision ? null : latest,
             StoreData: JsonSerializer.SerializeToElement(proof, App.Json));
     }
 
@@ -72,7 +73,8 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
     }
 
     internal async Task<bool> Confirm(CoordinatorConfiguration state, CoordinatorMember member, RouteTransport routing,
-        CancellationToken token, SignedCoordinatorConfiguration? handoff = null, SignedCoordinatorTap? tap = null)
+        CancellationToken token, SignedCoordinatorConfiguration? handoff = null, SignedCoordinatorTap? tap = null,
+        Action<SignedCoordinatorConfiguration>? observeNewer = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(ProbeTimeout);
@@ -84,11 +86,21 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
                 Id: self, Target: member.Node, Name: state.Revision.ToString("N"), Secret: challenge,
                 Coordinator: handoff, CoordinatorTapMap: tap)).WaitAsync(budget.Token);
             var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), budget.Token);
+            if (reply.Type != PresenceReply || reply.Id != member.Node || reply.Error is not null ||
+                reply.StoreData?.Deserialize<SignedCoordinatorPresence>(App.Json) is not { } proof) return false;
+
             var expected = new CoordinatorPresence(state.Cluster, state.Revision, member.Node, state.Coordinator, challenge);
-            return reply.Type == PresenceReply && reply.Id == member.Node && reply.Error is null &&
-                reply.StoreData?.Deserialize<SignedCoordinatorPresence>(App.Json) is { } proof &&
-                proof.Presence == expected && CoordinatorMigration.Verify(PresenceBytes(expected), member.Node,
-                    member.Fingerprint, proof.Certificate, proof.Signature);
+            SignedCoordinatorConfiguration? matched = null;
+            if (observeNewer is not null && reply.Coordinator is { Configuration: { } next } authority &&
+                next.Sequence > state.Sequence && CoordinatorState.HasAuthorityRevision(authority, state.Cluster, state.Revision, state.Coordinator))
+            {
+                expected = expected with { Revision = next.Revision, Coordinator = next.Coordinator };
+                matched = authority;
+            }
+            if (proof.Presence != expected || !CoordinatorMigration.Verify(PresenceBytes(expected), member.Node,
+                member.Fingerprint, proof.Certificate, proof.Signature)) return false;
+            if (matched is not null) observeNewer?.Invoke(matched);
+            return true;
         }
         catch (Exception error) when (!token.IsCancellationRequested && error is IOException or System.Net.Sockets.SocketException or
             AuthenticationException or OperationCanceledException or TimeoutException or JsonException or ArgumentException)
@@ -117,18 +129,23 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
                             last = [];
                         }
                         var coordinator = state.Members.Single(member => member.Node == state.Coordinator);
-                        if (state.Coordinator == self || await Confirm(state, coordinator, routing, token))
+                        void Newer(SignedCoordinatorConfiguration latest) => migration.Accept(latest, storage);
+                        if (state.Coordinator == self || await Confirm(state, coordinator, routing, token, observeNewer: Newer))
                         {
                             if (failed != 0 || CoordinatorPartitionState.Load(db) is not null)
                                 CoordinatorPartitionState.Observe(db, identity, new[] { self, state.Coordinator }.Distinct().ToArray(),
                                     expectedRevision: state.Revision);
                             failed = 0;
                             last = [];
-                            await ReportPartition(state, coordinator, routing, token);
+                            if (migration.Current?.Configuration.Revision == state.Revision)
+                            {
+                                await ReportPartition(state, coordinator, routing, token);
+                                await ReportPartitionRelay(state, coordinator, migration, routing, token);
+                            }
                         }
                         else if (++failed >= 3)
                         {
-                            var reachable = await Survey(state, routing, token);
+                            var reachable = await Survey(state, routing, token, Newer);
                             if (last.SequenceEqual(reachable) && migration.Current?.Configuration.Revision == state.Revision)
                             {
                                 var snapshot = CoordinatorPartitionState.Load(db)?.Observation.Revision != state.Revision && storage?.IsConfigured == true
@@ -147,7 +164,8 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
-    async Task<string[]> Survey(CoordinatorConfiguration state, RouteTransport routing, CancellationToken token)
+    async Task<string[]> Survey(CoordinatorConfiguration state, RouteTransport routing, CancellationToken token,
+        Action<SignedCoordinatorConfiguration> observeNewer)
     {
         // An incomplete round does not count as a failed connection to every untested node.
         const int parallelism = 8;
@@ -158,7 +176,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         var observations = await Task.WhenAll(state.Members.Where(member => member.Node != self).Select(async member =>
         {
             await parallel.WaitAsync(budget.Token);
-            try { return (member.Node, Available: await Confirm(state, member, routing, budget.Token)); }
+            try { return (member.Node, Available: await Confirm(state, member, routing, budget.Token, observeNewer: observeNewer)); }
             finally { parallel.Release(); }
         }));
         return observations.Where(result => result.Available).Select(result => result.Node).Append(self)

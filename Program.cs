@@ -33,7 +33,8 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     VpnServer[]? VpnServers = null, VpnClient[]? VpnClients = null, string? VpnPayload = null, int ProbeCount = 0, CesiumConfig? Cesium = null,bool Force=false,string? DeviceEpoch=null,int TerminalWidth=0,int TerminalHeight=0,LinkTrafficReport[]? Traffic=null,FtpConfig? Ftp=null,FileRequest? File=null,FileReply? Files=null,Node[]? Entrypoints=null,VpnDeviceReplica[]? VpnDevices=null,VpnNotification[]? VpnNotifications=null,TapConfig? Tap=null,TapPool? TapAddresses=null,TapStatus[]? TapStatuses=null,TapOffer? TapOffer=null,int? SplitPolicyVersion=null,JsonElement? StoreData=null,ProxyGroup[]? ProxyGroups=null, UpdateNotice? Rollout=null, NodePlacement[]? NodePlacements=null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorConfiguration? Coordinator = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTap? CoordinatorTapMap = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation[]? CoordinatorRevocations = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRevocation[]? CoordinatorRevocations = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRelayJournal? CoordinatorPartitionRelay = null);
 
 static class App
 {
@@ -218,6 +219,7 @@ static class App
                 if (coordinator?.Mode == CoordinatorState.Audit && coldPlan?.Phase == "audit-administrator")
                     coordinator = coordinator with { Mode = "audit-administrator" };
                 var partition = CoordinatorPartitionState.Load(db)?.Observation;
+                var partitionRelayResult = CoordinatorState.LastPartitionRelayResult(db);
                 if (statusOptions.Contains("--json"))
                 {
                     var status = JsonSerializer.SerializeToNode(coordinator, Json);
@@ -227,6 +229,8 @@ static class App
                             id = partition.Id, revision = partition.Revision, coordinator = partition.Candidate,
                             reachable = partition.Reachable, started = partition.Started
                         }, Json);
+                    if (status is not null && partitionRelayResult is not null)
+                        status["partitionRelayResult"] = JsonSerializer.SerializeToNode(partitionRelayResult, Json);
                     if (status is not null && coldPlan is not null)
                         status["coldMigration"] = JsonSerializer.SerializeToNode(new
                         {
@@ -253,6 +257,11 @@ static class App
                     Console.WriteLine($"Режим: {coordinator.Mode}. Координатор: {coordinator.Coordinator}. Ревизия холодного перехода: {coordinator.Release}.");
                     if (partition is not null)
                         Console.WriteLine($"Координатор связной части {partition.Candidate}, доступно узлов {partition.Reachable.Length}.");
+                    if (partitionRelayResult is not null)
+                    {
+                        var conflicts = partitionRelayResult.Entries.Count(entry => entry.Status.EndsWith("-conflict", StringComparison.Ordinal));
+                        Console.WriteLine($"Последняя сверка транзита части {partitionRelayResult.Candidate}. Расхождений для разбора: {conflicts}.");
+                    }
                     if (updateHandoff is not null)
                         Console.WriteLine($"Передача плана {updateHandoff.Operation:N} узлу {updateHandoff.To}. Этап {handoffPhase}.");
                     CliOutput.Table(["ID", "Имя", "Приоритет", "Родитель"], coordinator.Members
@@ -725,7 +734,7 @@ static class App
             Rules: db.Rules().ToArray(), Pings: db.Pings().ToArray(), Web: db.Web(), Cesium: db.Cesium(), Ftp: db.Ftp(),
             Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: vpnServers, ProxyGroups: db.ProxyGroupSnapshot(),
             NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
-            CoordinatorRevocations: CoordinatorRevocations.Published(db));
+            CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db));
         if (state is null) message = UpdateRollout.Advertise(message, db.Update());
         var peers = db.Nodes().Where(x => !x.Removed && x.Id != self.Id).ToArray();
         var routing = new RouteTransport(db, cert);

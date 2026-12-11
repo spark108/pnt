@@ -46,7 +46,7 @@ internal static class CoordinatorRolloutHandoffState
         Deserialize<CoordinatorRolloutActivation>(db.Get(ActivationKey));
 
     internal static CoordinatorRolloutHandoffIntent Request(Store db, X509Certificate2 identity, Guid expectedAuthority, string target) =>
-        db.WriteRolloutHandoff((read, write) =>
+        db.WriteCoordinatorMetadata((read, write) =>
         {
             var authority = CoordinatorState.HandoffState(db, identity, read(CoordinatorState.Key)).Configuration;
             var own = Certificate.Id(identity);
@@ -70,7 +70,7 @@ internal static class CoordinatorRolloutHandoffState
             return intent;
         });
 
-    internal static bool Cancel(Store db, X509Certificate2 identity, Guid proposedAuthority) => db.WriteRolloutHandoff((read, write) =>
+    internal static bool Cancel(Store db, X509Certificate2 identity, Guid proposedAuthority) => db.WriteCoordinatorMetadata((read, write) =>
     {
         if (Deserialize<CoordinatorRolloutHandoffIntent>(read(PendingKey)) is not { } pending ||
             pending.ProposedAuthority != proposedAuthority) return false;
@@ -81,7 +81,7 @@ internal static class CoordinatorRolloutHandoffState
     });
 
     internal static SignedCoordinatorRolloutCheckpoint? Checkpoint(Store db, X509Certificate2 identity, CoordinatorRolloutHandoffIntent intent) =>
-        db.WriteRolloutHandoff<SignedCoordinatorRolloutCheckpoint?>((read, _) =>
+        db.WriteCoordinatorMetadata<SignedCoordinatorRolloutCheckpoint?>((read, _) =>
         {
             var authority = CoordinatorState.HandoffState(db, identity, read(CoordinatorState.Key)).Configuration;
             RequireSource(read, authority, identity, intent);
@@ -94,7 +94,7 @@ internal static class CoordinatorRolloutHandoffState
     {
         if (incoming is not { Checkpoint.Intent: { } intent })
             throw new UnauthorizedAccessException("В контрольной точке отсутствует назначение преемника PNT.");
-        db.WriteRolloutHandoff((read, write) =>
+        db.WriteCoordinatorMetadata((read, write) =>
         {
             var authority = CoordinatorState.HandoffState(db, identity, read(CoordinatorState.Key));
             var key = StageKey(intent.ProposedAuthority);
@@ -118,7 +118,7 @@ internal static class CoordinatorRolloutHandoffState
     }
 
     internal static CoordinatorRolloutActivation Commit(Store db, X509Certificate2 identity, SignedCoordinatorRolloutCheckpoint checkpoint,
-        SignedCoordinatorRolloutHandoffReceipt staged) => db.WriteRolloutHandoff((read, write) =>
+        SignedCoordinatorRolloutHandoffReceipt staged) => db.WriteCoordinatorMetadata((read, write) =>
     {
         var serialized = read(CoordinatorState.Key);
         var previous = CoordinatorState.HandoffState(db, identity, serialized);
@@ -148,7 +148,7 @@ internal static class CoordinatorRolloutHandoffState
     });
 
     internal static SignedCoordinatorConfiguration Activate(Store db, X509Certificate2 identity, CoordinatorRolloutCommitNotice notice) =>
-        db.WriteRolloutHandoff((read, write) =>
+        db.WriteCoordinatorMetadata((read, write) =>
         {
             var own = Certificate.Id(identity);
             var serialized = read(CoordinatorState.Key);
@@ -191,7 +191,7 @@ internal static class CoordinatorRolloutHandoffState
             return next;
         });
 
-    internal static bool Acknowledge(Store db, Guid authorityRevision) => db.WriteRolloutHandoff((read, write) =>
+    internal static bool Acknowledge(Store db, Guid authorityRevision) => db.WriteCoordinatorMetadata((read, write) =>
     {
         if (Deserialize<CoordinatorRolloutActivation>(read(ActivationKey))?.Authority.Configuration.Revision != authorityRevision)
             return false;
@@ -329,7 +329,7 @@ internal static partial class CoordinatorState
 
 sealed partial class Store
 {
-    internal T WriteRolloutHandoff<T>(Func<Func<string, string?>, Action<string, object?>, T> apply) => Write(connection =>
+    internal T WriteCoordinatorMetadata<T>(Func<Func<string, string?>, Action<string, object?>, T> apply) => Write(connection =>
     {
         using var tx = connection.BeginTransaction(deferred: false);
         string? ReadValue(string key)

@@ -153,6 +153,10 @@ internal static partial class CoordinatorState
     internal static bool IsKnownAuthoritySnapshot(Store db, SignedCoordinatorConfiguration snapshot) =>
         Verify(Read(db.Get(Key))?.State, out var history) &&
         history.Any(known => SameConfiguration(known, snapshot.Configuration));
+
+    internal static bool HasAuthorityRevision(SignedCoordinatorConfiguration? latest, string cluster, Guid revision, string? coordinator = null) =>
+        latest?.Configuration.Cluster == cluster && Verify(latest, out var history) && history.Any(known =>
+            known.Revision == revision && (coordinator is null || known.Coordinator == coordinator));
 }
 
 sealed partial class Store

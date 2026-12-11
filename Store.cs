@@ -446,12 +446,25 @@ sealed partial class Store : IDisposable
         var roster = CoordinatorState.Load(this)?.Configuration.Members;
         if (roster is null || roster[0].RelayEnabled is null) return nodes;
         var byId = roster.ToDictionary(member => member.Node, StringComparer.Ordinal);
-        return nodes.Select(node => ProjectRelay(node, byId.GetValueOrDefault(node.Id))).ToList();
+        var partition = CoordinatorPartitionEdits.Active(this);
+        var overlay = partition?.Operations.GroupBy(item => item.Operation.Node, StringComparer.Ordinal)
+            .ToDictionary(items => items.Key, items => items.Last().Operation.Enabled, StringComparer.Ordinal);
+        return nodes.Select(node => ProjectRelay(node, byId.GetValueOrDefault(node.Id),
+            overlay is not null && overlay.TryGetValue(node.Id, out var enabled) ? enabled : null)).ToList();
     }
 
-    static Node ProjectRelay(Node node, CoordinatorMember? member) =>
-        member is { RelayEnabled: { } enabled } && member.Fingerprint == node.Cert &&
-        enabled != node.RelayEnabled ? node with { RelayEnabled = enabled } : node;
+    static Node ProjectRelay(Node node, CoordinatorMember? member, bool? fromPartition)
+    {
+        if (member is not { RelayEnabled: { } approved } || member.Fingerprint != node.Cert) return node;
+        var enabled = fromPartition ?? approved;
+        return enabled != node.RelayEnabled ? node with { RelayEnabled = enabled } : node;
+    }
+
+    Node ProjectRelay(Node node, CoordinatorMember? member)
+    {
+        var overlay = member?.RelayEnabled is null ? null : CoordinatorPartitionEdits.Active(this)?.Operations;
+        return ProjectRelay(node, member, overlay?.LastOrDefault(item => item.Operation.Node == node.Id)?.Operation.Enabled);
+    }
     public List<VpnServer> VpnServers() => remote is null ? All<VpnServer>("vpn_servers") : remote.Call<List<VpnServer>>(nameof(VpnServers));
     internal VpnDeviceReplica[] VpnDeviceSnapshot()
     {

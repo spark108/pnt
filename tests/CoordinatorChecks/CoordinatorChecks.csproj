@@ -12,6 +12,8 @@
     <Compile Include="../../*.cs"/>
     <Compile Include="CoordinatorChecks.cs"/>
     <Compile Include="CoordinatorAuthorityChecks.cs"/>
+    <Compile Include="CoordinatorPartitionEditsChecks.cs"/>
+    <Compile Include="CoordinatorPartitionRelayIntegration.cs"/>
     <Compile Include="CoordinatorAdministratorChecks.cs"/>
     <Compile Include="CoordinatorRecoveryIntegration.cs"/>
     <Compile Include="CoordinatorTapChecks.cs"/>
