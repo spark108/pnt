@@ -65,6 +65,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             storage: Storage, reportReceived: ReceiveNodeOperationReport, allowLocalReport: StorageControl.IsNodeReportKind,
             fetchDeparture: FetchDeparture);
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
+        web.SubmitNodeOperation = nodeOperations.Submit;
         if (Migration is { } authority)
             db.SubmitCoordinatorSettings = edits => (Topology is { } topology && CoordinatorPartitionSettings.LocalView(db) is { } partition
                 ? topology.EditPartitionSettings(partition, edits, authority, Storage, routing, stop.Token)

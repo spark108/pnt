@@ -26,6 +26,8 @@ sealed partial class Service
                 return await VpnControl.ApplyCoordinatedRuntime(db, cert, operation.Payload, token, Rollout);
             case VpnControl.InstallOperation:
                 return await VpnControl.ApplyCoordinatedInstall(db, operation.Payload, token, Rollout);
+            case WebPanel.NodeLocationOperation:
+                return WebPanel.ApplyNodeLocation(db, operation);
             case NodeManagement.PruneOperation when operation.Payload is { ValueKind: JsonValueKind.String } node:
                 if (Migration?.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
                     current.Coordinator != id || !Migration.SystemWrites)

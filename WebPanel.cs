@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -20,8 +22,10 @@ record WebProxyGroupNode(string? Target, string? Exit);
 sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int listenPort=8016,HttpClient? ionClient=null)
 {
     public const int Port = 8016;
+    internal const string NodeLocationOperation = "node-location";
     internal int ListeningPort {get;private set;}
     internal WebAssets? Assets { get; set; }
+    internal Func<CoordinatorNodeOperation, CancellationToken, Task<JsonElement?>>? SubmitNodeOperation { get; set; }
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Dictionary<string, (int Failures, long Until)> attempts = new();
     readonly string csrfToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -160,39 +164,14 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             }
             catch(OperationCanceledException)when(token.IsCancellationRequested){}
         });
-        server.MapPut("/api/nodes/{id}/location",async (string id,SetNodeLocation input,HttpContext context)=>
-        {
-            NodeLocation? location=null;
-            if(!input.Automatic)
-            {
-                if(input.Latitude is not double lat||input.Longitude is not double lon||!GeoLocations.Valid(location=new(lat,lon,true,Updated:App.Now)))
-                    return Results.BadRequest(new{error="Широта: от −90 до 90, долгота: от −180 до 180."});
-            }
-            await forwardChanges.WaitAsync(context.RequestAborted);
-            try
-            {
-                var node=db.Resolve(id);
-                if(node is null)return Results.NotFound(new{error="Узел не найден."});
-                db.Put(node with{Location=location,Version=Math.Max(App.Now,node.Version+1)});
-                return Results.Ok(new{id,location});
-            }
-            finally{forwardChanges.Release();}
-        });
-        server.MapPut("/api/nodes/{id}/name", async (string id,RenameNode input,HttpContext context) =>
+        server.MapPut("/api/nodes/{id}/location", (string id, SetNodeLocation input, HttpContext context) =>
+            ChangeNode(id, NodeLocationOperation, JsonSerializer.SerializeToElement(input, App.Json), context.RequestAborted));
+        server.MapPut("/api/nodes/{id}/name", (string id, RenameNode input, HttpContext context) =>
         {
             var name=input.Name?.Trim();
             if(string.IsNullOrEmpty(name) || name.Length>64 || name.Any(char.IsControl))
-                return Results.BadRequest(new {error="Имя: от 1 до 64 символов, без управляющих символов."});
-            await forwardChanges.WaitAsync(context.RequestAborted);
-            try
-            {
-                var node=db.Nodes().FirstOrDefault(n=>n.Id==id && !n.Removed);
-                if(node is null)return Results.NotFound(new {error="Узел не найден."});
-                var renamed=node with{Name=name,Version=Math.Max(App.Now,node.Version+1)};
-                db.Put(renamed);
-                return Results.Ok(new {renamed.Id,renamed.Name});
-            }
-            finally{forwardChanges.Release();}
+                return Task.FromResult(Results.BadRequest(new {error="Имя: от 1 до 64 символов, без управляющих символов."}));
+            return ChangeNode(id, NodeManagement.NameOperation, JsonSerializer.SerializeToElement(name, App.Json), context.RequestAborted);
         });
         server.MapGet("/api/nodes/{node}/interfaces",async (string node,HttpContext context) =>
         {
@@ -231,6 +210,59 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             Console.WriteLine($"pnt: web listening on HTTPS {ListeningPort}");
         }
         catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
+    }
+
+    async Task<IResult> ChangeNode(string id, string kind, JsonElement input, CancellationToken token)
+    {
+        try
+        {
+            var rename = kind == NodeManagement.NameOperation;
+            if (!rename) _ = ReadNodeLocation(input);
+            if (db.Resolve(id) is not { } node) return Results.NotFound(new { error = "Узел не найден." });
+            var operation = new CoordinatorNodeOperation(node.Id, kind, input);
+            JsonElement? result;
+            if (SubmitNodeOperation is { } submit)
+                result = await submit(operation, token);
+            else
+            {
+                if (node.Id != db.Get("self") || CoordinatorState.Load(db) is not null)
+                    throw new IOException("Для изменения узла требуется связь с координатором PNT.");
+                result = rename ? await NodeManagement.ApplyOperation(db, operation, HostReboot.Schedule) : ApplyNodeLocation(db, operation);
+            }
+            if (rename) return Results.Ok(new { id = node.Id, name = input.GetString() });
+            return Results.Json(result ?? throw new IOException("Узел не подтвердил изменение координат."));
+        }
+        catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { return Results.Json(new { error = "Истекло время ожидания подтверждения операции PNT." }, statusCode: 503); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException
+            or SocketException or AuthenticationException)
+        { return Results.Json(new { error = error.GetBaseException().Message }, statusCode: 503); }
+    }
+
+    internal static JsonElement? ApplyNodeLocation(Store db, CoordinatorNodeOperation operation)
+    {
+        if (operation.Kind != NodeLocationOperation)
+            throw new ArgumentException("Неподдерживаемая операция геолокации PNT.");
+        if (db.Get("cluster") is null || db.Get("left") == "1" || db.Self() is not { Removed: false } self || self.Id != operation.Target)
+            throw new UnauthorizedAccessException("Операция геолокации не относится к действующему локальному узлу PNT.");
+        var location = ReadNodeLocation(operation.Payload);
+        db.ChangeOwnNode(current => current with { Location = location });
+        return JsonSerializer.SerializeToElement(new { id = self.Id, location }, App.Json);
+    }
+
+    static NodeLocation? ReadNodeLocation(JsonElement? payload)
+    {
+        if (payload is not { ValueKind: JsonValueKind.Object } input)
+            throw new ArgumentException("Укажите координаты узла или геолокацию по IP.");
+        SetNodeLocation? location;
+        try { location = input.Deserialize<SetNodeLocation>(App.Json); }
+        catch (JsonException error) { throw new ArgumentException("Некорректные параметры геолокации.", error); }
+        if (location?.Automatic == true) return null;
+        if (location is { Latitude: double latitude, Longitude: double longitude } &&
+            GeoLocations.Valid(new(latitude, longitude, true)))
+            return new(latitude, longitude, true, Updated: App.Now);
+        throw new ArgumentException("Широта от −90 до 90, долгота от −180 до 180.");
     }
 
     Task<IResult> Asset(string path, string contentType, HttpContext context, bool globe = false, bool cache = false) =>

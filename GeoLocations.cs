@@ -66,16 +66,16 @@ sealed class GeoLocations(Store db,HttpClient? client=null)
             var cache=Cached(key);
             if(cache is not null&&App.Now<cache.RetryAfter)
             {
-                if(own&&snapshot.Location is null&&cache.Location is {} cached&&db.Resolve(snapshot.Id) is Node latest&&latest.Location is null)
-                    db.Put(latest with{Location=cached,Version=Math.Max(App.Now,latest.Version+1)});
+                if(own&&snapshot.Location is null&&cache.Location is {} cached&&db.Resolve(snapshot.Id) is not null)
+                    db.ChangeOwnNode(current => current.Location is null ? current with { Location = cached } : current);
                 continue;
             }
             try
             {
                 var location=await Lookup(key=="self"?"":key,token);
                 db.Set("geo:"+key,JsonSerializer.Serialize(new GeoCache(location??cache?.Location,App.Now+(location is null?3600_000:Week)),App.Json));
-                if(own&&location is not null&&db.Resolve(snapshot.Id) is Node latest&&latest.Location?.Manual!=true)
-                    db.Put(latest with{Location=location,Version=Math.Max(App.Now,latest.Version+1)});
+                if(own&&location is not null&&db.Resolve(snapshot.Id) is not null)
+                    db.ChangeOwnNode(current => current.Location?.Manual == true ? current : current with { Location = location });
             }
             catch(OperationCanceledException)when(token.IsCancellationRequested){return;}
             catch(Exception){db.Set("geo:"+key,JsonSerializer.Serialize(new GeoCache(cache?.Location,App.Now+3600_000),App.Json));}

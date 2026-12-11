@@ -306,11 +306,7 @@ static class WebChecks
             var removedGroup = await ProxySnapshot(await client.DeleteAsync(proxyGroups + groupQuery));
             Assert(removedGroup.GetProperty("groups").GetArrayLength() == 0 &&
                 ProxyGroups.Find(db.ProxyGroupSnapshot(), managedGroup)?.Removed == true, "Group deletion was not persisted or hidden from the list");
-            Assert((await client.PutAsJsonAsync(endpoint,new{latitude=91,longitude=0})).StatusCode==HttpStatusCode.BadRequest,"Invalid coordinate accepted");
-            Assert((await client.PutAsJsonAsync(endpoint,new{latitude=50.2,longitude=8.7})).IsSuccessStatusCode,"Manual location failed");
-            using(var reopened=new Store(Path.Combine(folder,"pnt.db")))Assert(reopened.Resolve("bbbbbbbbbbbbbbbb")?.Location is {Manual:true,Latitude:50.2},"Manual location not persisted");
-            Assert((await client.PutAsJsonAsync(endpoint,new{automatic=true})).IsSuccessStatusCode&&db.Resolve("bbbbbbbbbbbbbbbb")!.Location is null,"Auto location reset failed");
-            db.Put(db.Resolve("bbbbbbbbbbbbbbbb")! with{Location=new(50.11,8.68,true),Version=App.Now+10});
+            await CheckNodeEdits(folder, db, panel, client, self);
             using var events=await client.GetAsync("/api/events",HttpCompletionOption.ResponseHeadersRead);
             using var reader=new StreamReader(await events.Content.ReadAsStreamAsync());
             Assert((await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!.StartsWith("data: "),"SSE initial state missing");
@@ -322,6 +318,17 @@ static class WebChecks
             Assert(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) is null,"SSE retained access after web credential configuration changed");
             if(args.Contains("--serve"))
             {
+                panel.SubmitNodeOperation = async (operation, token) =>
+                {
+                    if (operation.Target == self) return await ApplyNodeEdit(db, operation);
+                    using var target = new Store(Path.Combine(folder, operation.Target + ".db"));
+                    target.Set("self", operation.Target);
+                    target.Set("cluster", "test");
+                    target.Put(db.Resolve(operation.Target)!);
+                    var result = await ApplyNodeEdit(target, operation);
+                    await db.MergeState(new("sync", Nodes: [target.Self()!]), token);
+                    return result;
+                };
                 await CesiumControl.Command(db,["enable","1"],ionHttp);
                 Console.WriteLine("BROWSER_URL=https://127.0.0.1:"+panel.ListeningPort);
                 for(var i=0;i<180;i++)
@@ -336,6 +343,66 @@ static class WebChecks
         }
         finally{await panel.Stop();}
     }
+
+    static async Task CheckNodeEdits(string folder, Store db, WebPanel panel, HttpClient client, string self)
+    {
+        const string remote = "bbbbbbbbbbbbbbbb";
+        const string remoteLocation = "/api/nodes/" + remote + "/location";
+        const string remoteName = "/api/nodes/" + remote + "/name";
+        var replica = db.Resolve(remote)!;
+        using var target = new Store(Path.Combine(folder, "node-edit.db"));
+        target.Set("self", remote);
+        target.Set("cluster", "test");
+        target.Put(replica);
+        Assert((await client.PutAsJsonAsync(remoteLocation, new { latitude = 91, longitude = 0 })).StatusCode == HttpStatusCode.BadRequest,
+            "Invalid coordinate accepted");
+        Assert((await client.PutAsJsonAsync(remoteLocation, new { latitude = 50.2, longitude = 8.7 })).StatusCode == HttpStatusCode.ServiceUnavailable &&
+            (await client.PutAsJsonAsync(remoteName, new { name = "Renamed" })).StatusCode == HttpStatusCode.ServiceUnavailable &&
+            db.Resolve(remote) == replica, "Remote node changed without a coordinator");
+
+        var localLocation = "/api/nodes/" + self + "/location";
+        Assert((await client.PutAsJsonAsync(localLocation, new { latitude = 52.37, longitude = 4.89 })).IsSuccessStatusCode &&
+            db.Self()!.Location is { Manual: true, Latitude: 52.37 }, "Local geolocation fallback failed");
+        var submitted = new List<CoordinatorNodeOperation>();
+        panel.SubmitNodeOperation = (operation, _) =>
+        {
+            submitted.Add(operation);
+            return ApplyNodeEdit(operation.Target == self ? db : target, operation);
+        };
+        try
+        {
+            var own = await client.PutAsJsonAsync("/api/nodes/" + self + "/name", new { name = db.Self()!.Name });
+            Assert(own.IsSuccessStatusCode && submitted is [{ Target: var id, Kind: NodeManagement.NameOperation }] && id == self,
+                "Own node edit did not use the shared operation entry point");
+            Assert((await client.PutAsJsonAsync(remoteLocation, new { latitude = 91, longitude = 0 })).StatusCode == HttpStatusCode.BadRequest &&
+                submitted.Count == 1, "Invalid location entered the coordinator path");
+
+            var location = await (await client.PutAsJsonAsync(remoteLocation, new { latitude = 50.2, longitude = 8.7 }))
+                .Content.ReadFromJsonAsync<JsonElement>();
+            Assert(location.GetProperty("id").GetString() == remote &&
+                location.GetProperty("location").GetProperty("latitude").GetDouble() == 50.2 &&
+                target.Self()!.Location is { Manual: true, Latitude: 50.2 }, "Target did not apply the coordinated location");
+            Assert((await client.PutAsJsonAsync(remoteLocation, new { automatic = true })).IsSuccessStatusCode &&
+                target.Self()!.Location is null, "Target could not reset location to IP lookup");
+            var renamed = await (await client.PutAsJsonAsync(remoteName, new { name = "  Renamed  " })).Content.ReadFromJsonAsync<JsonElement>();
+            Assert(renamed.GetProperty("id").GetString() == remote && renamed.GetProperty("name").GetString() == "Renamed" &&
+                target.Self()!.Name == "Renamed" && db.Resolve(remote) == replica &&
+                submitted.Skip(1).All(item => item.Target == remote), "Remote node update wrote to the observer or used the wrong target");
+            var incorrectTarget = new CoordinatorNodeOperation(remote, WebPanel.NodeLocationOperation,
+                JsonSerializer.SerializeToElement(new { automatic = true }, App.Json));
+            try
+            {
+                WebPanel.ApplyNodeLocation(db, incorrectTarget);
+                throw new Exception("Another node's operation was accepted locally");
+            }
+            catch (UnauthorizedAccessException) { }
+        }
+        finally { panel.SubmitNodeOperation = null; }
+    }
+
+    static Task<JsonElement?> ApplyNodeEdit(Store target, CoordinatorNodeOperation operation) =>
+        operation.Kind == WebPanel.NodeLocationOperation ? Task.FromResult(WebPanel.ApplyNodeLocation(target, operation)) :
+        NodeManagement.ApplyOperation(target, operation, HostReboot.Schedule);
 
     static void CheckLegacySystemCatalog(string folder, string self)
     {
