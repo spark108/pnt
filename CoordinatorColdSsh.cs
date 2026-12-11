@@ -85,7 +85,7 @@ internal static partial class CoordinatorColdSsh
                 status = await Execute(prepared, LinuxInspect, WindowsInspect, deadline.Token);
             }
             if (status.StartsWith(FailedStopped, StringComparison.Ordinal))
-                throw new ColdInstallFailedException($"Установка на узле {prepared.Peer.Node} завершилась ошибкой, служба остановлена. {status[FailedStopped.Length..]}");
+                throw new ColdInstallFailedException($"Установка на узле {prepared.Peer.Node} завершилась ошибкой. Служба остановлена, её автозапуск отключён. {status[FailedStopped.Length..]}");
             if (status != Succeeded)
                 throw new ColdInstallPendingException($"Узел {prepared.Peer.Node} не подтвердил установку (этап {prepared.Stage:N}). {status}");
         }
@@ -263,6 +263,7 @@ internal static partial class CoordinatorColdSsh
         [ "$(id -u)" = 0 ] || fail 'The SSH account must be root on this Debian node.'
         [ -x "$pnt" ] || fail 'The existing PNT executable is unavailable.'
         service_state() { systemctl show -p ActiveState --value pnt.service; }
+        service_mode() { systemctl show -p UnitFileState --value pnt.service; }
         check_stage() {
             [ -d "$stage" ] && [ ! -L "$stage" ] && [ "$(stat -c '%u:%a' "$stage")" = 0:700 ] ||
                 fail 'The private cold update staging directory is unavailable.'
@@ -291,22 +292,85 @@ internal static partial class CoordinatorColdSsh
             membership=$("$pnt" node status --require-cluster)
             printf '%s\n' "$membership" | grep -Eq '^[^:]*: '"$cluster"'$' || fail 'The remote node belongs to another PNT cluster.'
         }
+        saved_start_mode() {
+            [ -f "$stage/start-mode" ] && [ ! -L "$stage/start-mode" ] || fail 'The cold update startup mode was not recorded.'
+            mode=$(cat "$stage/start-mode")
+            case "$mode" in enabled|enabled-runtime|disabled) printf '%s\n' "$mode" ;; *) fail 'Invalid saved PNT startup mode.' ;; esac
+        }
+        capture_start_mode() {
+            if [ -e "$stage/start-mode" ] || [ -L "$stage/start-mode" ]; then
+                saved_start_mode >/dev/null
+            else
+                mode=$(service_mode)
+                case "$mode" in enabled|enabled-runtime|disabled) ;; *) fail 'Unsupported PNT unit startup mode.' ;; esac
+                temporary=$(mktemp "$stage/.start-mode.XXXXXX")
+                printf '%s\n' "$mode" > "$temporary"
+                mv -- "$temporary" "$stage/start-mode"
+            fi
+        }
+        fence_service() {
+            if [ "$(service_mode)" != disabled ] || [ "$(service_state)" != inactive ]; then
+                systemctl --runtime disable pnt.service >/dev/null
+                systemctl disable --now pnt.service >/dev/null
+                if [ "$(service_state)" = failed ]; then systemctl reset-failed pnt.service >/dev/null; fi
+            fi
+            [ "$(service_mode)" = disabled ] && [ "$(service_state)" = inactive ] || fail 'PNT is not durably stopped.'
+        }
+        check_release() {
+            version=$("$pnt" --version) || fail 'PNT did not report its installed revision.'
+            case "$version" in *+"$revision") ;; *) fail 'PNT returned the wrong installed revision.' ;; esac
+        }
+        check_cold_readiness() {
+            for attempt in 1 2 3 4 5; do
+                if ( check_identity; "$pnt" _coordinator-bootstrap verify "$revision" >/dev/null ); then return 0; fi
+                if [ "$attempt" != 5 ]; then sleep 1; fi
+            done
+            return 1
+        }
+        finish_install() {
+            if [ ! -e "$stage/start-mode" ] || matches autostart-restored; then
+                check_release
+                check_identity
+                return
+            fi
+            if ! ( check_release ); then fence_service; fail 'The installed service identity could not be confirmed.'; fi
+            if [ "$(service_state)" != active ]; then
+                if ! systemctl start pnt.service >/dev/null; then fence_service; fail 'The updated PNT service could not be restarted.'; fi
+            fi
+            if ! check_cold_readiness; then
+                fence_service
+                fail 'The running service did not confirm the signed cold assignment.'
+            fi
+            mode=$(saved_start_mode)
+            case "$mode" in
+                enabled) systemctl enable pnt.service >/dev/null ;;
+                enabled-runtime) systemctl --runtime enable pnt.service >/dev/null ;;
+                disabled) [ "$(service_mode)" = disabled ] || systemctl disable pnt.service >/dev/null ;;
+            esac
+            [ "$(service_mode)" = "$mode" ] || fail 'The saved PNT startup mode could not be restored.'
+            stamp autostart-restored
+        }
         report() {
-            if [ -s "$operations/$id.result" ]; then
+            if systemctl is-active --quiet "$unit"; then
+                printf '%s\n' 'PNT-COLD:operating'
+            elif [ -s "$operations/$id.result" ]; then
                 result=$(cat "$operations/$id.result")
                 if [ "$result" = 0 ]; then
-                    check_identity
-                    version=$("$pnt" --version)
-                    case "$version" in *+"$revision") ;; *) fail 'PNT returned the wrong installed revision.' ;; esac
+                    if [ ! -e "$stage/start-mode" ] || matches autostart-restored; then
+                        finish_install
+                    elif ! ( finish_install ); then
+                        fence_service
+                        printf 'PNT-COLD:failed-stopped The updated service or its restored startup mode could not be confirmed. Journal: %s/%s.log\n' "$operations" "$id"
+                        return
+                    fi
                     printf '%s\n' 'PNT-COLD:success'
                 else
-                    if [ "$(service_state)" = inactive ]; then printf '%s' 'PNT-COLD:failed-stopped '; fi
-                    printf 'Installer result %s. Journal: %s/%s.log\n' "$result" "$operations" "$id"
+                    fence_service
+                    printf 'PNT-COLD:failed-stopped Installer result %s. Journal: %s/%s.log\n' "$result" "$operations" "$id"
                 fi
-            elif systemctl is-active --quiet "$unit"; then
-                printf '%s\n' 'PNT-COLD:operating'
             else
-                printf 'The previous installer has no confirmed result. Journal: %s/%s.log\n' "$operations" "$id"
+                fence_service
+                printf 'PNT-COLD:failed-stopped The detached installer ended without a result. Journal: %s/%s.log\n' "$operations" "$id"
             fi
         }
         """;
@@ -323,6 +387,7 @@ internal static partial class CoordinatorColdSsh
         if [ -e "$stage" ] || [ -L "$stage" ]; then
             check_stage
             if [ -e "$stage/prepared" ]; then
+                lock_stage
                 require_stamp prepared
                 if [ -s "$operations/$id.result" ] && [ "$(cat "$operations/$id.result")" = 0 ]; then
                     [ "$(report)" = 'PNT-COLD:success' ] || fail 'The completed installation no longer matches this stage.'
@@ -366,13 +431,12 @@ internal static partial class CoordinatorColdSsh
         require_stamp prepared
         [ ! -e "$stage/started" ] || fail 'Installation has already been requested for this stage.'
         check_files
-        if [ "$(service_state)" != inactive ]; then
+        if ! matches freeze-intent || [ "$(service_state)" = active ]; then
             check_identity
-            stamp freeze-intent
-            systemctl stop pnt.service
         fi
-        require_stamp freeze-intent
-        [ "$(service_state)" = inactive ] || fail 'PNT did not stop.'
+        capture_start_mode
+        stamp freeze-intent
+        fence_service
         stamp frozen
         """;
 
@@ -384,7 +448,9 @@ internal static partial class CoordinatorColdSsh
             report
             exit 0
         fi
-        [ "$(service_state)" = inactive ] || fail 'The PNT service is no longer stopped.'
+        if [ "$(service_state)" = active ]; then check_identity; fi
+        capture_start_mode
+        fence_service
         check_files
         [ ! -e "$operations/$id.result" ] || fail 'A previous installer result unexpectedly uses this stage ID.'
         install -d -m 700 "$stage/install"
@@ -396,6 +462,7 @@ internal static partial class CoordinatorColdSsh
         """;
 
     const string LinuxInspect = """
+        lock_stage
         require_stamp frozen
         require_stamp started
         report
@@ -472,6 +539,38 @@ internal static partial class CoordinatorColdSsh
             Check-Hash (Join-Path $stage 'assignment.json') $assignmentHash
         }
         function Service-State { return (Get-Service -Name PNT).Status }
+        function Service-Mode {
+            switch([string](Get-Service -Name PNT).StartType){
+                'Automatic' {
+                    $delay=Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\PNT' -Name DelayedAutoStart -ErrorAction SilentlyContinue
+                    if($delay -eq 1){return 'delayed-auto'}
+                    return 'auto'
+                }
+                'Manual' {return 'demand'}
+                'Disabled' {return 'disabled'}
+                default {throw 'Unsupported PNT service startup mode.'}
+            }
+        }
+        function Saved-StartupMode {
+            $path=Join-Path $stage 'start-mode'
+            $item=Get-Item -LiteralPath $path -Force
+            if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Invalid saved PNT startup mode.'}
+            $mode=[IO.File]::ReadAllText($path)
+            if($mode -cnotin @('auto','delayed-auto','demand','disabled')){throw 'Invalid saved PNT startup mode.'}
+            return $mode
+        }
+        function Save-StartupMode {
+            $path=Join-Path $stage 'start-mode'
+            if(Test-Path -LiteralPath $path){$null=Saved-StartupMode;return}
+            $temporary=Join-Path $stage ('.start-mode-'+[guid]::NewGuid().ToString('N'))
+            [IO.File]::WriteAllText($temporary,(Service-Mode))
+            [IO.File]::Move($temporary,$path)
+        }
+        function Fence-Service {
+            if((Service-Mode) -ne 'disabled'){Set-Service -Name PNT -StartupType Disabled}
+            if((Service-State) -ne 'Stopped'){Stop-Service -Name PNT}
+            if((Service-Mode) -ne 'disabled' -or (Service-State) -ne 'Stopped'){throw 'PNT is not durably stopped.'}
+        }
         function Check-Identity {
             if((Service-State) -ne 'Running'){throw 'PNT is not active for the remote identity check.'}
             if((& $exe identity) -cne $node -or $LASTEXITCODE -ne 0){throw 'Wrong PNT node at this SSH destination.'}
@@ -479,25 +578,71 @@ internal static partial class CoordinatorColdSsh
             $membership=@(& $exe node status --require-cluster)
             if($LASTEXITCODE -ne 0 -or !($membership -match ("^[^:]*: "+$cluster+"$"))){throw 'The remote node belongs to another PNT cluster.'}
         }
+        function Check-Release {
+            $version=& $exe --version
+            if($LASTEXITCODE -ne 0 -or !([string]$version).EndsWith('+'+$revision,[StringComparison]::Ordinal)){
+                throw 'PNT returned the wrong installed revision.'
+            }
+        }
+        function Finish-Install {
+            $modePath=Join-Path $stage 'start-mode'
+            if(!(Test-Path -LiteralPath $modePath) -or (Test-Path -LiteralPath (Join-Path $stage 'autostart-restored'))){
+                if(Test-Path -LiteralPath $modePath){Assert-Stage autostart-restored}
+                Check-Release
+                Check-Identity
+                return
+            }
+            try{
+                Check-Release
+                if((Service-State) -ne 'Running'){
+                    if((Service-Mode) -eq 'disabled'){Set-Service -Name PNT -StartupType Manual}
+                    Start-Service -Name PNT
+                }
+                for($attempt=1;$attempt -le 5;$attempt++){
+                    try{
+                        Check-Identity
+                        & $exe _coordinator-bootstrap verify $revision *> $null
+                        if($LASTEXITCODE -ne 0){throw 'The running service did not confirm the signed cold assignment.'}
+                        break
+                    }catch{
+                        if($attempt -eq 5){throw}
+                        Start-Sleep -Seconds 1
+                    }
+                }
+                $mode=Saved-StartupMode
+                if((Service-Mode) -ne $mode){
+                    & sc.exe config PNT start= $mode | Out-Null
+                    if($LASTEXITCODE -ne 0 -or (Service-Mode) -ne $mode){throw 'The saved PNT startup mode could not be restored.'}
+                }
+                Stamp autostart-restored
+            }catch{Fence-Service;throw}
+        }
         function Report {
             $resultPath=Join-Path $operations ($id+'.result')
+            $scheduler=Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            if($scheduler.State -in @('Running','Queued')){Write-Output 'PNT-COLD:operating';return}
             if((Test-Path -LiteralPath $resultPath -PathType Leaf) -and (Get-Item -LiteralPath $resultPath).Length -gt 0){
                 $result=[IO.File]::ReadAllText($resultPath).Trim()
                 if($result -eq '0'){
-                    Check-Identity
-                    $version=& $exe --version
-                    if($LASTEXITCODE -ne 0 -or !([string]$version).EndsWith('+'+$revision,[StringComparison]::Ordinal)){
-                        throw 'PNT returned the wrong installed revision.'
+                    $first=(Test-Path -LiteralPath (Join-Path $stage 'start-mode')) -and !(Test-Path -LiteralPath (Join-Path $stage 'autostart-restored'))
+                    try{Finish-Install}
+                    catch{
+                        if(!$first){throw}
+                        Fence-Service
+                        Write-Output "PNT-COLD:failed-stopped The updated service or its restored startup mode could not be confirmed. Journal: $stage\install.log"
+                        return
                     }
                     Write-Output 'PNT-COLD:success'
                 }else{
-                    $prefix=if((Service-State) -eq 'Stopped'){'PNT-COLD:failed-stopped '}else{''}
-                    Write-Output "$($prefix)Installer result $result. Journal: $stage\install.log"
+                    Fence-Service
+                    Write-Output "PNT-COLD:failed-stopped Installer result $result. Journal: $stage\install.log"
                 }
-            }elseif((Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue).State -in @('Running','Queued') -or
-                (Get-Item -LiteralPath (Join-Path $stage 'started')).LastWriteTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-20)){
+            }elseif((Get-Item -LiteralPath (Join-Path $stage 'started')).LastWriteTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-20)){
                 Write-Output 'PNT-COLD:operating'
-            }else{Write-Output "The previous installer has no confirmed result. Journal: $stage\install.log"}
+            }else{
+                Fence-Service
+                Write-Output "PNT-COLD:failed-stopped The detached installer ended without a result. Journal: $stage\install.log"
+            }
         }
         function Extract-Kit([string[]]$Files,[string]$Target){
             Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -530,7 +675,6 @@ internal static partial class CoordinatorColdSsh
         $arch=if($env:PROCESSOR_ARCHITEW6432){$env:PROCESSOR_ARCHITEW6432}else{$env:PROCESSOR_ARCHITECTURE}
         $platform=switch($arch){'AMD64'{'win-x64'} 'ARM64'{'win-arm64'} default{throw 'Unsupported Windows architecture.'}}
         if($platform -ne $target){throw 'The remote Windows platform does not match the release kit.'}
-        if((Get-Service -Name PNT).StartType -eq 'Disabled'){throw 'The installed PNT service is disabled.'}
         if((Get-Service -Name Schedule).Status -ne 'Running'){throw 'The Windows Task Scheduler is unavailable.'}
         Get-Command Register-ScheduledTask,Start-ScheduledTask -ErrorAction Stop | Out-Null
         Assert-Directory $root
@@ -538,6 +682,7 @@ internal static partial class CoordinatorColdSsh
             Assert-Directory $operations
             Assert-PrivateStage
             if(Test-Path -LiteralPath (Join-Path $stage 'prepared')){
+                Lock-Stage
                 Assert-Stage prepared
                 $existingResult=Join-Path $operations ($id+'.result')
                 if((Test-Path -LiteralPath $existingResult -PathType Leaf) -and [IO.File]::ReadAllText($existingResult).Trim() -eq '0'){
@@ -601,13 +746,14 @@ internal static partial class CoordinatorColdSsh
         Assert-Stage prepared
         if(Test-Path -LiteralPath (Join-Path $stage 'started')){throw 'Installation has already been requested for this stage.'}
         Check-Files
-        if((Service-State) -ne 'Stopped'){
+        if(!(Test-Path -LiteralPath (Join-Path $stage 'freeze-intent')) -or (Service-State) -eq 'Running'){
             Check-Identity
-            Stamp freeze-intent
-            Stop-Service -Name PNT
+        }else{
+            Assert-Stage freeze-intent
         }
-        Assert-Stage freeze-intent
-        if((Service-State) -ne 'Stopped'){throw 'PNT did not stop.'}
+        Save-StartupMode
+        Stamp freeze-intent
+        Fence-Service
         Stamp frozen
         """;
 
@@ -619,7 +765,9 @@ internal static partial class CoordinatorColdSsh
             Report
             exit 0
         }
-        if((Service-State) -ne 'Stopped'){throw 'The PNT service is no longer stopped.'}
+        if((Service-State) -eq 'Running'){Check-Identity}
+        Save-StartupMode
+        Fence-Service
         Check-Files
         if((Test-Path -LiteralPath (Join-Path $operations ($id+'.result'))) -or
             (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)){throw 'A previous installer unexpectedly uses this stage ID.'}
@@ -627,13 +775,27 @@ internal static partial class CoordinatorColdSsh
         Extract-Kit @('deploy/pnt.ps1','deploy/access.ps1','deploy/operation-ui.ps1') $install
         $runner=Join-Path $stage 'install.ps1'
         $run=@'
+        $ErrorActionPreference='Stop'
         $installer=Join-Path $PSScriptRoot 'install\deploy\pnt.ps1'
         $archive=Join-Path $PSScriptRoot 'release.zip'
         $assignment=Join-Path $PSScriptRoot 'assignment.json'
         $log=Join-Path $PSScriptRoot 'install.log'
         $worker=@{Action='update';Worker=$true;Operation='@ID@';LocalOnly=$true;ComponentPackage=$archive;ComponentSha256='@DIGEST@';CoordinatorConfig=$assignment}
-        & $installer @worker *> $log
-        exit $LASTEXITCODE
+        $result=Join-Path (Split-Path $PSScriptRoot -Parent) '@ID@.result'
+        $success=$false
+        try{
+            $service=Get-Service -Name PNT
+            if($service.Status -ne 'Stopped' -or $service.StartType -ne 'Disabled'){throw 'PNT is not durably stopped.'}
+            Set-Service -Name PNT -StartupType Manual
+            & $installer @worker *> $log
+            $success=(Test-Path -LiteralPath $result -PathType Leaf) -and [IO.File]::ReadAllText($result).Trim() -eq '0'
+        }finally{
+            if(!$success){
+                Set-Service -Name PNT -StartupType Disabled
+                if((Get-Service -Name PNT).Status -ne 'Stopped'){Stop-Service -Name PNT}
+            }
+        }
+        if(!$success){exit 1}
         '@
         $run=$run.Replace('@ID@',$id).Replace('@DIGEST@',$archiveHash)
         [IO.File]::WriteAllText($runner,$run,[Text.UTF8Encoding]::new($true))
@@ -649,9 +811,7 @@ internal static partial class CoordinatorColdSsh
         """;
 
     const string WindowsInspect = """
-        Assert-Directory $root
-        Assert-Directory $operations
-        Assert-PrivateStage
+        Lock-Stage
         Assert-Stage frozen
         Assert-Stage started
         Report

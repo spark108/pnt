@@ -80,20 +80,28 @@ class ColdSshTemplates(unittest.TestCase):
             executable("id", "echo 0\n")
             executable("stat", "echo 0:700\n")
             executable("flock", "exit 0\n")
+            executable("sleep", "exit 0\n")
             executable("pnt", """
                 case "$*" in
                     identity) echo aaaaaaaaaaaaaaaa ;;
                     'identity --fingerprint') echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ;;
                     'node status --require-cluster') echo 'Cluster: cccccccccccccccccccccccccccccccc' ;;
                     --version) echo '1.1.0+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ;;
+                    '_coordinator-bootstrap verify bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb') [ -f "$FIXTURE/bootstrap-ok" ] ;;
                     *) exit 1 ;;
                 esac
                 """)
             executable("systemctl", """
-                case "$1" in
-                    show) cat "$FIXTURE/state" ;;
-                    stop) echo inactive > "$FIXTURE/state"; echo stop >> "$FIXTURE/events" ;;
-                    is-active) [ -f "$FIXTURE/working" ] ;;
+                case "$1:$2" in
+                    show:-p)
+                        case "$3" in ActiveState) cat "$FIXTURE/state" ;; UnitFileState) cat "$FIXTURE/mode" ;; *) exit 1 ;; esac ;;
+                    --runtime:disable) echo disable-runtime >> "$FIXTURE/events" ;;
+                    disable:--now) echo disabled > "$FIXTURE/mode"; echo inactive > "$FIXTURE/state"; echo disable >> "$FIXTURE/events" ;;
+                    disable:pnt.service) echo disabled > "$FIXTURE/mode" ;;
+                    enable:pnt.service) echo enabled > "$FIXTURE/mode"; echo enable >> "$FIXTURE/events" ;;
+                    --runtime:enable) echo enabled-runtime > "$FIXTURE/mode" ;;
+                    start:pnt.service) echo active > "$FIXTURE/state"; echo start-service >> "$FIXTURE/events" ;;
+                    is-active:--quiet) [ -f "$FIXTURE/working" ] ;;
                     *) exit 1 ;;
                 esac
                 """)
@@ -125,27 +133,117 @@ class ColdSshTemplates(unittest.TestCase):
                 return result.stdout.strip()
 
             (root / "state").write_text("active")
+            (root / "mode").write_text("enabled")
             run("Prepare")
             run("Install", success=False)
             self.assertFalse((root / "events").exists())
             run("Freeze")
             run("Freeze")
+            self.assertEqual((root / "mode").read_text().strip(), "disabled")
+            self.assertEqual((stage / "start-mode").read_text().strip(), "enabled")
             self.assertEqual(run("Install"), "PNT-COLD:operating")
             self.assertEqual(run("Install"), "PNT-COLD:operating")
-            self.assertEqual((root / "events").read_text().splitlines(), ["stop", "start"])
+            self.assertEqual((root / "events").read_text().splitlines(), ["disable-runtime", "disable", "start"])
             (root / "working").unlink()
             result_file = root / "ops" / ("a" * 32 + ".result")
+            self.assertTrue(run("Inspect").startswith("PNT-COLD:failed-stopped "))
+            (root / "mode").write_text("enabled")
+            (root / "state").write_text("active")
             result_file.write_text("42")
             self.assertTrue(run("Inspect").startswith("PNT-COLD:failed-stopped "))
+            self.assertEqual((root / "state").read_text().strip(), "inactive")
+            self.assertEqual((root / "mode").read_text().strip(), "disabled")
             run("Cleanup", success=False)
             self.assertTrue((stage / "release.tar.gz").exists())
-            (root / "state").write_text("active")
             result_file.write_text("0")
+            self.assertTrue(run("Inspect").startswith("PNT-COLD:failed-stopped "))
+            self.assertEqual((root / "mode").read_text().strip(), "disabled")
+            (root / "bootstrap-ok").touch()
             self.assertEqual(run("Inspect"), "PNT-COLD:success")
+            self.assertEqual((root / "state").read_text().strip(), "active")
+            self.assertEqual((root / "mode").read_text().strip(), "enabled")
             run("Cleanup")
             run("Cleanup")
+            self.assertEqual((root / "events").read_text().splitlines().count("enable"), 1)
             self.assertFalse((stage / "release.tar.gz").exists())
             self.assertTrue((stage / "started").exists())
+
+    def test_windows_cold_report_restores_delayed_autostart_only_after_verification(self):
+        powershell = shutil.which("powershell") or shutil.which("pwsh")
+        if not powershell:
+            self.skipTest("PowerShell is unavailable")
+        common = templates()["WindowsCommon"]
+        functions = common[common.index("function Assert-Directory"):]
+        mock = r"""
+            $ErrorActionPreference='Stop'
+            $root=$env:PNT_COLD_FIXTURE
+            $operations=Join-Path $root 'operations'
+            $stage=Join-Path $operations 'cold-test'
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            $id='test'
+            $task='PNT-Cold-test'
+            $marker='fixture'
+            $node='a'*16
+            $cluster='c'*32
+            $fingerprint='B'*64
+            $revision='d'*40
+            $exe='Mock-Pnt'
+            $script:mode='Automatic'
+            $script:delay=1
+            $script:serviceStatus='Running'
+            $script:taskStatus='Ready'
+            $script:verified=$false
+            $script:restores=0
+            function Get-Service { [pscustomobject]@{StartType=$script:mode;Status=$script:serviceStatus} }
+            function Get-ItemPropertyValue { return $script:delay }
+            function Get-ScheduledTask { [pscustomobject]@{State=$script:taskStatus} }
+            function Set-Service { param($Name,$StartupType) $script:mode=$StartupType }
+            function Stop-Service { $script:serviceStatus='Stopped' }
+            function Start-Sleep { }
+            function Start-Service {
+                if($script:mode -eq 'Disabled'){throw 'Test service is still disabled.'}
+                $script:serviceStatus='Running'
+            }
+            function sc.exe {
+                if(($args -join ' ') -ne 'config PNT start= delayed-auto'){throw 'An unexpected SCM command was issued.'}
+                if(!$script:verified){throw 'Automatic startup restored before verification.'}
+                $script:mode='Automatic';$script:delay=1;$script:restores++;$global:LASTEXITCODE=0
+            }
+            function Mock-Pnt {
+                $global:LASTEXITCODE=0
+                switch($args[0]){
+                    '--version' { '1.1.0+'+$revision }
+                    'identity' { if($args -contains '--fingerprint'){$fingerprint}else{$node} }
+                    'node' { "Cluster: $cluster" }
+                    '_coordinator-bootstrap' { if(!$script:verified){$global:LASTEXITCODE=1} }
+                    default {throw 'An unexpected PNT command was issued.'}
+                }
+            }
+            function Check($condition,$message){if(!$condition){throw $message}}
+        """
+        checks = r"""
+            Save-StartupMode
+            Check ((Saved-StartupMode) -eq 'delayed-auto') 'Delayed startup mode was not saved.'
+            Fence-Service
+            Check ((Service-Mode) -eq 'disabled' -and (Service-State) -eq 'Stopped') 'The old service was not durably stopped.'
+            $result=Join-Path $operations ($id+'.result')
+            $script:mode='Manual';$script:serviceStatus='Running';$script:taskStatus='Running'
+            [IO.File]::WriteAllText($result,'1')
+            Check ((Report) -eq 'PNT-COLD:operating' -and (Service-Mode) -eq 'demand') 'The running detached worker was interrupted.'
+            $script:taskStatus='Ready'
+            Check ((Report).StartsWith('PNT-COLD:failed-stopped ') -and (Service-Mode) -eq 'disabled') 'The failed worker reopened the old service.'
+            [IO.File]::WriteAllText($result,'0')
+            Check ((Report).StartsWith('PNT-COLD:failed-stopped ') -and (Service-Mode) -eq 'disabled') 'Unverified readiness restored autostart.'
+            $script:verified=$true
+            Check ((Report) -eq 'PNT-COLD:success' -and (Service-Mode) -eq 'delayed-auto') 'Verified startup did not restore the original mode.'
+            Check ((Report) -eq 'PNT-COLD:success' -and $script:restores -eq 1) 'Repeating successful readiness changed startup again.'
+        """
+        with tempfile.TemporaryDirectory(prefix="pnt-cold-scm-") as directory:
+            fixture = Path(directory) / "fixture.ps1"
+            fixture.write_text(textwrap.dedent(mock) + "\n" + functions + "\n" + textwrap.dedent(checks), encoding="utf-8-sig")
+            test = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(fixture)],
+                                  env=dict(os.environ, PNT_COLD_FIXTURE=directory), capture_output=True, text=True, timeout=25)
+            self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
 
 if __name__ == "__main__":

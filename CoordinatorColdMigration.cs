@@ -1,11 +1,13 @@
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal sealed record ColdInventoryEntry(string Node, string Ssh, string Target);
 internal sealed record ColdMigrationMember(ColdInventoryEntry Entry, Guid Stage, ColdPrepared? Prepared = null,
-    string Phase = "pending", CoordinatorHandoff? Assignment = null, string? PackageDigest = null, bool CleanupPending = false);
+    string Phase = "pending", CoordinatorHandoff? Assignment = null, string? PackageDigest = null, bool CleanupPending = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string[][]? ReturnPaths = null);
 internal sealed record ColdMigrationPlan(Guid Id, Guid Revision, string Release, long Version,
     string Phase, ColdMigrationMember[] Members, string? Detail = null);
 
@@ -109,7 +111,8 @@ internal sealed class CoordinatorColdMigration(Store db, X509Certificate2 identi
             var next = plan.Members.FirstOrDefault(member => member.Phase == "pending");
             if (next is null)
             {
-                Save(plan, plan with { Phase = "freezing", Detail = null });
+                var paths = await CheckReturnPaths(plan, routing, token);
+                Save(plan, plan with { Phase = "freezing", Members = paths, Detail = null });
                 return;
             }
             var authorized = configuration.Members.Single(member => member.Node == next.Entry.Node);
@@ -148,6 +151,11 @@ internal sealed class CoordinatorColdMigration(Store db, X509Certificate2 identi
 
         if (plan.Phase == "freezing")
         {
+            if (plan.Members.Any(member => member.Phase is "staged" or "frozen" && member.ReturnPaths is null))
+            {
+                Save(plan, plan with { Members = await CheckReturnPaths(plan, routing, token), Detail = null });
+                return;
+            }
             var next = plan.Members.FirstOrDefault(member => member.Phase == "staged");
             if (next is not null)
             {
@@ -187,9 +195,20 @@ internal sealed class CoordinatorColdMigration(Store db, X509Certificate2 identi
             }
             if (await CoordinatorMigration.ConfirmParticipant(configuration, authorized, routing, token))
                 SetMember(plan, current with { Phase = "verified", CleanupPending = true });
+            else
+            {
+                var message = $"Узел {current.Entry.Node} завершил локальную установку по SSH. Ожидается подписанное подтверждение по PNT. " +
+                    DescribePaths(current);
+                if (plan.Detail != message) Save(plan, plan with { Detail = message });
+            }
             return;
         }
-        var frozen = plan.Members.FirstOrDefault(member => member.Phase == "frozen");
+        if (plan.Members.Any(member => member.Phase == "frozen" && member.ReturnPaths is null))
+        {
+            Save(plan, plan with { Members = await CheckReturnPaths(plan, routing, token), Detail = null });
+            return;
+        }
+        var frozen = ColdInstallOrder(plan.Members, self).FirstOrDefault();
         if (frozen is not null)
         {
             foreach (var member in plan.Members.Where(member => member.Phase == "frozen"))
@@ -198,12 +217,88 @@ internal sealed class CoordinatorColdMigration(Store db, X509Certificate2 identi
             SetMember(plan, frozen with { Phase = "installing" });
             return;
         }
+        if (plan.Members.FirstOrDefault(member => member.Phase == "frozen") is { } blocked)
+        {
+            foreach (var failed in plan.Members.Where(member => member.Phase == "failed"))
+            {
+                var authorized = configuration.Members.Single(member => member.Node == failed.Entry.Node);
+                if (!await CoordinatorMigration.ConfirmParticipant(configuration, authorized, routing, token)) continue;
+                SetMember(plan, failed with { Phase = "verified" });
+                return;
+            }
+            throw new IOException($"Не найдено подтверждённого пути к узлу {blocked.Entry.Node} через уже восстановленные узлы. " + DescribePaths(blocked));
+        }
         if (plan.Members.All(member => member.Phase == "verified"))
             await migration.Finish(storage, routing, token);
         else if (plan.Members.Any(member => member.Phase == "failed"))
             Save(plan, plan with { Phase = "audit-administrator", Detail =
                 "Восстановите отмеченные узлы по сохранённым журналам. Координатор проверит их возвращение автоматически." });
     }
+
+    async Task<ColdMigrationMember[]> CheckReturnPaths(ColdMigrationPlan plan, RouteTransport routing, CancellationToken token)
+    {
+        var known = plan.Members.Select(member => member.Entry.Node).Append(self).ToHashSet(StringComparer.Ordinal);
+        using var parallel = new SemaphoreSlim(4);
+        var checkedMembers = await Task.WhenAll(plan.Members.Select(async member =>
+        {
+            if (member.Phase is not ("staged" or "frozen") || member.ReturnPaths is not null) return member;
+            await parallel.WaitAsync(token);
+            try
+            {
+                string[]? live = null;
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+                limit.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    using var peer = await routing.Connect(member.Entry.Node, cancellation: limit.Token);
+                    live = peer.RouteReady?.Hops;
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or
+                    System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or TimeoutException or OperationCanceledException) { }
+                var now = App.Now;
+                var confirmed = db.Routes(member.Entry.Node).Where(route => route.Successes > 0 && double.IsFinite(route.Ms) &&
+                    route.Updated > now - RouteCache.FreshFor && route.Updated <= now).Select(route => route.Path);
+                var paths = (live is null ? confirmed : confirmed.Prepend(live)).Where(path => path is { Length: >= 2 and <= 10 } &&
+                    path[0] == self && path[^1] == member.Entry.Node && path.All(known.Contains) &&
+                    path.Distinct(StringComparer.Ordinal).Count() == path.Length)
+                    .DistinctBy(path => string.Join('/', path)).OrderBy(path => path.Length).Take(48).ToArray();
+                return member with { ReturnPaths = paths };
+            }
+            finally { parallel.Release(); }
+        }));
+        var eligible = checkedMembers.Where(member => member.Phase is "staged" or "frozen").ToArray();
+        var order = ColdInstallOrder(checkedMembers, self);
+        if (order.Length != eligible.Length)
+        {
+            var completed = order.Select(member => member.Entry.Node).ToHashSet(StringComparer.Ordinal);
+            var blocked = eligible.Where(member => !completed.Contains(member.Entry.Node)).Take(4)
+                .Select(member => member.Entry.Node + " — " + DescribePaths(member));
+            throw new IOException("Не удалось подтвердить порядок возврата узлов по PNT: " + string.Join("; ", blocked));
+        }
+        return checkedMembers;
+    }
+
+    internal static ColdMigrationMember[] ColdInstallOrder(IReadOnlyList<ColdMigrationMember> members, string coordinator)
+    {
+        var available = members.Where(member => member.Phase == "verified").Select(member => member.Entry.Node).ToHashSet(StringComparer.Ordinal);
+        available.Add(coordinator);
+        var pending = members.Where(member => member.Phase is "staged" or "frozen").ToList();
+        var order = new List<ColdMigrationMember>();
+        bool Reachable(ColdMigrationMember member) => member.ReturnPaths?.Any(path => path is { Length: >= 2 } &&
+            path[0] == coordinator && path[^1] == member.Entry.Node && path[..^1].All(available.Contains)) == true;
+        for (var index = pending.FindIndex(Reachable); index >= 0; index = pending.FindIndex(Reachable))
+        {
+            var member = pending[index];
+            pending.RemoveAt(index);
+            order.Add(member);
+            available.Add(member.Entry.Node);
+        }
+        return [.. order];
+    }
+
+    static string DescribePaths(ColdMigrationMember member) => member.ReturnPaths is { Length: > 0 } paths
+        ? "Подтверждённые ранее пути " + string.Join(", ", paths.Take(2).Select(path => string.Join(" → ", path))) + "."
+        : "Путь PNT перед остановкой службы не подтверждён.";
 
     async Task Cleanup(ColdMigrationPlan plan, CancellationToken token)
     {
