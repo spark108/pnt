@@ -85,6 +85,13 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         return next;
     }
 
+    internal SignedCoordinatorConfiguration SetRelay(Guid expectedRevision, string node, bool enabled)
+    {
+        var next = CoordinatorState.SetRelay(db, identity, expectedRevision, node, enabled);
+        Publish(next);
+        return next;
+    }
+
     void Publish(SignedCoordinatorConfiguration next)
     {
         while (true)

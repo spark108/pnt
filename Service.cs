@@ -171,7 +171,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
-            CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or
+            CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest or
             CoordinatorTapRequest.Local or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
             CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest or
             CoordinatorAdmissionControl.ConfigureRequest or CoordinatorAdmissionControl.AcceptRequest or CoordinatorAdmissionControl.RejectRequest)
@@ -201,7 +201,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 { reply = new Message(request.Type, Error: error.GetBaseException().Message); }
                 await Peer.Send(peer.Stream, reply, stop.Token);
             }
-            else if (request.Type is CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest)
+            else if (request.Type is CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest)
             {
                 var changed = false;
                 string? error = null;
@@ -216,6 +216,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                         var selectors = request.StoreData?.Deserialize<string[]>(App.Json) ??
                             throw new ArgumentException("Укажите узел и две соседние позиции.");
                         changed = await Topology.Place(selectors, Migration, topologyStorage, routing, stop.Token);
+                    }
+                    else if (request.Type == CoordinatorTopology.LocalRelayRequest)
+                    {
+                        var relay = request.StoreData?.Deserialize<CoordinatorRelayEdit>(App.Json) ??
+                            throw new ArgumentException("Укажите изменение режима реле.");
+                        changed = await Topology.Edit(new(null, null, relay), Migration, topologyStorage, routing, stop.Token);
                     }
                     else
                     {

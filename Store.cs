@@ -394,10 +394,13 @@ sealed partial class Store : IDisposable
             var old = Find<Node>("nodes", value.Id);
             if (Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null)
                 throw new UnauthorizedAccessException("Ожидается подписанное назначение от координатора PNT.");
-            if (CoordinatorState.Load(this)?.Configuration is { } signed &&
-                (old is null || old.Removed != value.Removed || old.Cert != value.Cert ||
-                 !signed.Members.Any(member => member.Node == value.Id && member.Fingerprint == value.Cert)))
-                throw new UnauthorizedAccessException("Состав узлов меняется только через подписанную конфигурацию координатора PNT.");
+            if (CoordinatorState.Load(this)?.Configuration is { } signed)
+            {
+                if (old is null || old.Removed != value.Removed || old.Cert != value.Cert ||
+                    signed.Members.FirstOrDefault(member => member.Node == value.Id && member.Fingerprint == value.Cert) is not { } member)
+                    throw new UnauthorizedAccessException("Состав узлов меняется только через подписанную конфигурацию координатора PNT.");
+                value = value with { RelayEnabled = member.RelayEnabled ?? old.RelayEnabled };
+            }
             if (old?.Removed == true && !value.Removed) return;
             if (old?.Removed == false && value.Removed && value.Version <= old.Version) value = value with { Version = old.Version + 1 };
             Upsert(c, "nodes", value.Id, value.Version, JsonSerializer.Serialize(value, App.Json));
@@ -436,7 +439,19 @@ sealed partial class Store : IDisposable
         while (reader.Read()) { var item = JsonSerializer.Deserialize<T>(reader.GetString(0), App.Json); if (item != null) result.Add(item); }
         return result;
     }
-    public List<Node> Nodes() => remote is null ? All<Node>("nodes") : remote.Call<List<Node>>(nameof(Nodes));
+    public List<Node> Nodes()
+    {
+        if (remote is not null) return remote.Call<List<Node>>(nameof(Nodes));
+        var nodes = All<Node>("nodes");
+        var roster = CoordinatorState.Load(this)?.Configuration.Members;
+        if (roster is null || roster[0].RelayEnabled is null) return nodes;
+        var byId = roster.ToDictionary(member => member.Node, StringComparer.Ordinal);
+        return nodes.Select(node => ProjectRelay(node, byId.GetValueOrDefault(node.Id))).ToList();
+    }
+
+    static Node ProjectRelay(Node node, CoordinatorMember? member) =>
+        member is { RelayEnabled: { } enabled } && member.Fingerprint == node.Cert &&
+        enabled != node.RelayEnabled ? node with { RelayEnabled = enabled } : node;
     public List<VpnServer> VpnServers() => remote is null ? All<VpnServer>("vpn_servers") : remote.Call<List<VpnServer>>(nameof(VpnServers));
     internal VpnDeviceReplica[] VpnDeviceSnapshot()
     {
@@ -540,7 +555,9 @@ sealed partial class Store : IDisposable
     public Node? Self()
     {
         if (remote is not null) return remote.Call<Node?>(nameof(Self));
-        return Get("self") is string id ? Find<Node>("nodes", id) : null;
+        if (Get("self") is not string id || Find<Node>("nodes", id) is not { } node) return null;
+        var member = CoordinatorState.Load(this)?.Configuration.Members.FirstOrDefault(member => member.Node == id);
+        return ProjectRelay(node, member);
     }
     public Node? Resolve(string id)
     {
@@ -549,7 +566,8 @@ sealed partial class Store : IDisposable
         bool Allowed(Node node) => (roster is null || roster.Any(member => member.Node == node.Id && member.Fingerprint == node.Cert)) &&
             !CoordinatorRevocations.Contains(this, node);
         var exact = Find<Node>("nodes", id);
-        if (exact is { Removed: false }) return Allowed(exact) ? exact : null;
+        if (exact is { Removed: false })
+            return Allowed(exact) ? ProjectRelay(exact, roster?.FirstOrDefault(member => member.Node == exact.Id)) : null;
         return Nodes().FirstOrDefault(x => !x.Removed && (x.Name.Equals(id, StringComparison.OrdinalIgnoreCase) || x.Ip == id) &&
             Allowed(x));
     }

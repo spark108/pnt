@@ -1,9 +1,12 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal sealed record CoordinatorParentEdit(string Child, string? Parent, string? ExpectedParent);
-internal sealed record CoordinatorTopologyEdit(CoordinatorPriorityMove? Rank, CoordinatorParentEdit? Placement);
+internal sealed record CoordinatorRelayEdit(string Node, bool Enabled);
+internal sealed record CoordinatorTopologyEdit(CoordinatorPriorityMove? Rank, CoordinatorParentEdit? Placement,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRelayEdit? Relay = null);
 internal sealed record CoordinatorTopologyIntent(string Cluster, Guid Revision, string Sender, Guid Nonce, CoordinatorTopologyEdit Edit);
 internal sealed record SignedCoordinatorTopologyIntent(CoordinatorTopologyIntent Intent, byte[] Certificate, byte[] Signature);
 
@@ -11,6 +14,7 @@ internal sealed partial class CoordinatorTopology
 {
     internal const string LocalPriorityRequest = "local-coordinator-priority";
     internal const string LocalPlacementRequest = "local-coordinator-placement";
+    internal const string LocalRelayRequest = "local-coordinator-relay";
     internal const string EditRequest = "coordinator-topology-edit";
     const string EditReply = "coordinator-topology-edit-result";
 
@@ -46,7 +50,8 @@ internal sealed partial class CoordinatorTopology
         if (updated.Revision == state.Revision && Applied(state, edit)) return false;
         if (updated.Previous != state.Revision || updated.Coordinator != state.Coordinator || !Applied(updated, edit) ||
             edit.Rank is not null && stateReply.Authority?.Move != edit.Rank ||
-            edit.Placement is { } placement && stateReply.Authority?.ParentMove != new CoordinatorParentMove(placement.Child, placement.Parent))
+            edit.Placement is { } placement && stateReply.Authority?.ParentMove != new CoordinatorParentMove(placement.Child, placement.Parent) ||
+            edit.Relay is { } requested && (stateReply.Authority?.Relay?.Node != requested.Node || stateReply.Authority?.Relay?.Enabled != requested.Enabled))
             throw new IOException("Ответ координатора относится к другому изменению топологии.");
         migration.Accept(stateReply, storage);
         if (migration.Current?.Configuration.Revision != updated.Revision)
@@ -76,6 +81,7 @@ internal sealed partial class CoordinatorTopology
     static SignedCoordinatorConfiguration Apply(CoordinatorMigration migration, CoordinatorConfiguration state, CoordinatorTopologyEdit edit)
     {
         if (edit.Rank is { } rank) return migration.Place(state.Revision, rank);
+        if (edit.Relay is { } relay) return migration.SetRelay(state.Revision, relay.Node, relay.Enabled);
         var placement = edit.Placement!;
         if (placement.ExpectedParent is not null && !state.Members.Any(member =>
             member.Node == placement.Child && member.Parent == placement.ExpectedParent))
@@ -87,13 +93,17 @@ internal sealed partial class CoordinatorTopology
     {
         if (edit.Placement is { } placement)
             return state.Members.Any(member => member.Node == placement.Child && member.Parent == placement.Parent);
+        if (edit.Relay is { } relay)
+            return state.Members.Any(member => member.Node == relay.Node && member.RelayEnabled == relay.Enabled);
         var move = edit.Rank!;
         var ordered = state.Members.OrderByDescending(member => member.Priority).Select(member => member.Node).ToArray();
         var index = Array.IndexOf(ordered, move.Node);
         return index > 0 && index < ordered.Length - 1 && ordered[index - 1] == move.After && ordered[index + 1] == move.Before;
     }
 
-    static bool ValidEdit(CoordinatorTopologyEdit? edit) => edit is { Rank: not null, Placement: null } or { Rank: null, Placement: not null };
+    static bool ValidEdit(CoordinatorTopologyEdit? edit) => edit is
+        { Rank: not null, Placement: null, Relay: null } or { Rank: null, Placement: not null, Relay: null } or
+        { Rank: null, Placement: null, Relay: { Node: { Length: 16 } } };
 
     static byte[] EditBytes(CoordinatorTopologyIntent request) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-topology-edit-v1", Intent = request }, App.Json);

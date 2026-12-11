@@ -64,6 +64,82 @@ static partial class CoordinatorChecks
         Console.WriteLine("PASS: signed coordinator transfer, prior authority fencing, chain catch-up and active update interlock");
         CheckSignedParents(directory);
         CheckRolloutHandoffReplay(directory);
+        CheckSignedRelay(directory);
+    }
+
+    static void CheckSignedRelay(string directory)
+    {
+        using var owner = Certificate.Load(Path.Combine(directory, "relay-authority-owner.pfx"));
+        using var follower = Certificate.Load(Path.Combine(directory, "relay-authority-follower.pfx"));
+        using var dependent = Certificate.Load(Path.Combine(directory, "relay-authority-dependent.pfx"));
+        using var candidate = Certificate.Load(Path.Combine(directory, "relay-authority-candidate.pfx"));
+        var ownerId = Certificate.Id(owner);
+        var followerId = Certificate.Id(follower);
+        var dependentId = Certificate.Id(dependent);
+        var candidateId = Certificate.Id(candidate);
+        var candidateFingerprint = Certificate.Fingerprint(candidate);
+        X509Certificate2[] nodes = [owner, follower, dependent];
+        using var coordinator = Create(Path.Combine(directory, "relay-authority-owner.db"), owner, nodes, ownerId, dependentId);
+        using var replica = Create(Path.Combine(directory, "relay-authority-follower.db"), follower, nodes, ownerId, dependentId);
+        using var lagging = Create(Path.Combine(directory, "relay-authority-lagging.db"), dependent, nodes, ownerId, dependentId);
+        coordinator.Put(coordinator.Resolve(dependentId)! with { RelayEnabled = false, Version = App.Now + 1 });
+        var audit = CoordinatorState.Bootstrap(coordinator, owner, Release);
+        CoordinatorState.Activate(coordinator);
+        foreach (var participant in new[] { replica, lagging })
+        {
+            CoordinatorState.Import(participant, audit, ownerId);
+            CoordinatorState.Activate(participant);
+        }
+        Reject<InvalidOperationException>(() => CoordinatorState.SetRelay(coordinator, owner, audit.Configuration.Revision, followerId, false),
+            "Relay settings changed before the cold audit ended");
+        var ready = CoordinatorState.Complete(coordinator, owner, audit.Configuration.Revision);
+        var revision = ready.Configuration.Revision;
+        Require(!JsonSerializer.Serialize(ready, App.Json).Contains("relayEnabled", StringComparison.Ordinal) && CoordinatorState.Accept(replica, ready),
+            "Unsigned relay settings changed legacy configuration serialization or verification");
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.SetRelay(replica, follower, revision, followerId, false),
+            "A follower could change relay settings directly");
+
+        var signed = CoordinatorState.SetRelay(coordinator, owner, revision, followerId, false);
+        var baseline = signed.Authority?.Relay?.Baseline;
+        Require(baseline is { Length: 3 } && baseline.Single(member => member.Node == dependentId).Enabled == false &&
+            signed.Configuration.Members.Single(member => member.Node == dependentId).RelayEnabled == false &&
+            signed.Configuration.Members.Single(member => member.Node == followerId).RelayEnabled == false &&
+            signed.Configuration.Members.Select(member => (member.Node, member.Parent, member.Priority))
+                .SequenceEqual(ready.Configuration.Members.Select(member => (member.Node, member.Parent, member.Priority))) &&
+            CoordinatorState.SetRelay(coordinator, owner, signed.Configuration.Revision, followerId, false).Configuration.Revision == signed.Configuration.Revision,
+            "The first signed relay change lost existing settings or changed placement, or its replay advanced authority");
+        var claim = signed.Authority!.Relay! with { Baseline = [.. baseline!.Reverse()] };
+        var proofBytes = JsonSerializer.SerializeToUtf8Bytes(new
+            { Purpose = "pnt-coordinator-relay-policy-v1", Configuration = signed.Configuration, Relay = claim }, App.Json);
+        var malformed = signed with { Authority = signed.Authority with { Relay = claim }, Signature = CoordinatorMigration.Sign(proofBytes, owner) };
+        var unsigned = signed with { Authority = signed.Authority with { Relay = signed.Authority.Relay! with { Enabled = true } } };
+        Require(!CoordinatorState.Accept(replica, malformed) && !CoordinatorState.Accept(replica, unsigned) && CoordinatorState.Accept(replica, signed),
+            "A missing or reordered relay baseline could be accepted, or a correctly signed policy could not synchronize");
+        var raw = replica.Resolve(dependentId)!;
+        replica.MergeState(new Message("sync", ownerId, Nodes: [raw with { Name = "Updated metadata", RelayEnabled = true, Version = raw.Version + 1 }]))
+            .GetAwaiter().GetResult();
+        Require(replica.Resolve(dependentId) is { Name: "Updated metadata", RelayEnabled: false } &&
+            replica.Nodes().Single(value => value.Id == dependentId).RelayEnabled == false && replica.Self()?.RelayEnabled == false,
+            "Raw metadata could override relay or read paths did not project the same signed policy");
+        Reject<InvalidOperationException>(() => CoordinatorState.SetRelay(coordinator, owner, revision, followerId, true),
+            "A stale relay change could modify the current authority");
+
+        var toggled = CoordinatorState.SetRelay(coordinator, owner, signed.Configuration.Revision, followerId, true);
+        var enrollment = Guid.NewGuid();
+        coordinator.PutJoin(new JoinRequest(candidateId, "New relay", "127.0.0.1", "127.0.0.1", candidateFingerprint, "linux", App.Now,
+            EnrollmentNonce: enrollment));
+        var admitted = CoordinatorState.AdmitMember(coordinator, owner, toggled.Configuration.Revision, candidateId, candidateFingerprint, enrollment);
+        var handed = CoordinatorState.Transfer(coordinator, owner, admitted.Configuration.Revision, followerId);
+        Require(toggled.Authority?.Relay is { Baseline: null, Enabled: true } &&
+            admitted.Configuration.Members.Single(member => member.Node == candidateId).RelayEnabled == true &&
+            handed.Authority?.Steps.Count(step => step.Relay is not null) == 2 && CoordinatorState.Accept(lagging, handed) &&
+            CoordinatorState.Accept(replica, handed) && handed.Configuration.Members.Single(member => member.Node == dependentId).RelayEnabled == false,
+            "Relay settings were replaced during admission, authority transfer or signed replay on an offline member");
+        var latest = handed.Configuration.Revision;
+        CoordinatorUpdateState.Accept(replica, followerId, latest, Guid.NewGuid(), followerId);
+        Reject<InvalidOperationException>(() => CoordinatorState.SetRelay(replica, follower, latest, dependentId, true),
+            "Relay mutation advanced authority while a rollout request was active");
+        Console.WriteLine("PASS: signed relay baseline, authenticated relay changes, legacy serialization and default policy on admission");
     }
 
     static void CheckRolloutHandoffReplay(string directory)

@@ -17,11 +17,15 @@ sealed partial class Store
                 token.ThrowIfCancellationRequested();
                 if (incoming is not { Id: not null, Ip: not null, Name: not null }) continue;
                 nodes.TryGetValue(incoming.Id, out var old);
-                if (roster is not null && (old is null || incoming.Removed != old.Removed ||
-                    !roster.TryGetValue(incoming.Id, out var member) || member.Fingerprint != incoming.Cert)) continue;
                 if (old is not null && old.Cert != incoming.Cert || incoming.Ip.Length > 64 || incoming.Name.Length > 64 ||
                     incoming.Location is {} location && !GeoLocations.Valid(location)) continue;
                 var value = incoming;
+                if (roster is not null)
+                {
+                    if (old is null || incoming.Removed != old.Removed ||
+                        !roster.TryGetValue(incoming.Id, out var member) || member.Fingerprint != incoming.Cert) continue;
+                    value = incoming with { RelayEnabled = member.RelayEnabled ?? old.RelayEnabled };
+                }
                 if (old?.Removed == true && !value.Removed) continue;
                 if (old?.Removed == false && value.Removed && value.Version <= old.Version) value = value with { Version = old.Version + 1 };
                 if (old is not null && value.Version <= old.Version) continue;

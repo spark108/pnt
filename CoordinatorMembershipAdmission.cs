@@ -190,7 +190,8 @@ internal static partial class CoordinatorState
         }
         return NextAuthority(previous, previous.Coordinator, revision) with
         {
-            Members = [.. members, new CoordinatorMember(admission.Node.Id, admission.Node.Cert, last - 1, null)]
+            Members = [.. members, new CoordinatorMember(admission.Node.Id, admission.Node.Cert, last - 1, null,
+                previous.Members[0].RelayEnabled.HasValue ? true : null)]
         };
     }
 
