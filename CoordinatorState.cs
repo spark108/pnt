@@ -7,10 +7,12 @@ namespace Pnt;
 
 internal sealed record CoordinatorMember(string Node, string Fingerprint, int Priority, string? Parent,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? RelayEnabled = null);
+internal sealed record CoordinatorRetiredLegacyWave(string Id, string Commit);
 internal sealed record CoordinatorConfiguration(int Protocol, string Cluster, string Coordinator, string Release,
     Guid Revision, Guid? Previous, long Sequence, string Mode, CoordinatorMember[] Members,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AdministratorKey = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SettingsHash = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SettingsHash = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorRetiredLegacyWave? RetiredLegacyWave = null);
 internal sealed record SignedCoordinatorConfiguration(CoordinatorConfiguration Configuration, byte[] Certificate, byte[] Signature,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorAuthorityProof? Authority = null);
 
@@ -38,6 +40,7 @@ internal static partial class CoordinatorState
             activated = true;
             if (local.Activated) return null;
             RequireLocalMember(db, local.State.Configuration);
+            RequireNoLegacyWave(db, local.State.Configuration.RetiredLegacyWave);
             return Serialize(local with { Activated = true });
         });
         return activated;
@@ -47,10 +50,14 @@ internal static partial class CoordinatorState
         db.ChangeCoordinatorMetadata(old => Read(old) is { Activated: false } local &&
             string.Equals(local.State.Configuration.Release, release, StringComparison.OrdinalIgnoreCase) ? "null" : null);
 
-    internal static SignedCoordinatorConfiguration Bootstrap(Store db, X509Certificate2 identity, string release)
+    internal static SignedCoordinatorConfiguration Bootstrap(Store db, X509Certificate2 identity, string release,
+        string? retireWave = null)
     {
         if (!UpdateRollout.Revision(release)) throw new ArgumentException("Укажите полный SHA Git холодного обновления PNT.");
         release = release.ToLowerInvariant();
+        if (retireWave is not null && (!UpdateRollout.Revision(retireWave) || string.Equals(retireWave, release, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Укажите полный SHA Git прежней волны PNT, отличный от ревизии холодного перехода.");
+        retireWave = retireWave?.ToLowerInvariant();
         var coordinator = Certificate.Id(identity);
         SignedCoordinatorConfiguration? result = null;
         db.ChangeCoordinatorMetadata(old =>
@@ -61,12 +68,19 @@ internal static partial class CoordinatorState
             if (Read(old) is { } local)
             {
                 var saved = local.State.Configuration;
-                if (saved.Cluster != cluster || saved.Coordinator != coordinator || saved.Release != release || saved.Mode != Audit)
+                if (saved.Cluster != cluster || saved.Coordinator != coordinator || saved.Release != release || saved.Mode != Audit ||
+                    saved.RetiredLegacyWave?.Commit != retireWave)
                     throw new InvalidOperationException("На узле уже сохранена другая конфигурация координатора PNT.");
+                RequireNoLegacyWave(db, saved.RetiredLegacyWave);
                 result = local.State;
                 return null;
             }
-            RequireNoLegacyWave(db);
+            var pending = PendingLegacyWave(db);
+            CoordinatorRetiredLegacyWave? retired = null;
+            if (retireWave is null) RequireNoLegacyWave(pending, null);
+            else if (pending is not null && string.Equals(pending.Commit, retireWave, StringComparison.OrdinalIgnoreCase))
+                retired = new(pending.Id.ToLowerInvariant(), retireWave);
+            else throw new InvalidOperationException("Указанный SHA не совпадает с незавершённой волной PNT на этом узле.");
             var parents = NodePlacement.Parents(members, db.NodePlacements());
             if (parents.ContainsKey(coordinator))
                 throw new InvalidOperationException("Для холодного обновления выберите узел без родителя в кластере PNT.");
@@ -74,7 +88,7 @@ internal static partial class CoordinatorState
                 throw new InvalidOperationException("Начальный приоритет 1000 меньше числа узлов кластера PNT.");
             var ranked = Rank(coordinator, members, parents);
             var configuration = new CoordinatorConfiguration(Protocol, cluster, coordinator, release,
-                Guid.NewGuid(), null, 1, Audit, ranked);
+                Guid.NewGuid(), null, 1, Audit, ranked, RetiredLegacyWave: retired);
             result = Sign(configuration, identity);
             return Serialize(new LocalState(result, false));
         });
@@ -89,13 +103,13 @@ internal static partial class CoordinatorState
         db.ChangeCoordinatorMetadata(old =>
         {
             RequireLocalMember(db, configuration);
+            RequireNoLegacyWave(db, configuration.RetiredLegacyWave);
             if (Read(old) is { } local)
             {
                 if (!SameConfiguration(local.State.Configuration, configuration))
                     throw new InvalidOperationException("На узле уже сохранена другая конфигурация координатора PNT.");
                 return null;
             }
-            RequireNoLegacyWave(db);
             return Serialize(new LocalState(incoming, false));
         });
         return incoming;
@@ -183,11 +197,21 @@ internal static partial class CoordinatorState
         return (cluster!, self, members);
     }
 
-    static void RequireNoLegacyWave(Store db)
+    static UpdateNotice? PendingLegacyWave(Store db) =>
+        db.Update() is { Wave: not null } notice &&
+        UpdateRollout.Pending(notice, db.Nodes().ToDictionary(node => node.Id, StringComparer.Ordinal)) ? notice : null;
+
+    static void RequireNoLegacyWave(Store db, CoordinatorRetiredLegacyWave? retired) =>
+        RequireNoLegacyWave(PendingLegacyWave(db), retired);
+
+    static void RequireNoLegacyWave(UpdateNotice? pending, CoordinatorRetiredLegacyWave? retired)
     {
-        if (db.Update() is { Wave: not null } notice &&
-            UpdateRollout.Pending(notice, db.Nodes().ToDictionary(node => node.Id, StringComparer.Ordinal)))
-            throw new InvalidOperationException("Холодное обновление недоступно, пока идёт ранее объявленное волновое обновление PNT.");
+        if (pending is null) return;
+        if (retired is null)
+            throw new InvalidOperationException($"Холодное обновление недоступно, пока не завершена волна PNT {pending.Commit} ({pending.Id}).");
+        if (!string.Equals(pending.Id, retired.Id, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(pending.Commit, retired.Commit, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Незавершённая волна PNT {pending.Commit} ({pending.Id}) не совпадает с подписанным решением координатора.");
     }
 
     static (string Cluster, Node Self, Node[] Members) RequireLocalMember(Store db, CoordinatorConfiguration configuration)
@@ -233,7 +257,8 @@ internal static partial class CoordinatorState
         current is { Mode: Audit, Sequence: 1 } && incoming is { Mode: Ready, Sequence: 2 } &&
         incoming.Previous == current.Revision && incoming.Revision != current.Revision &&
         incoming.Cluster == current.Cluster && incoming.Coordinator == current.Coordinator &&
-        incoming.Release == current.Release && incoming.Members.SequenceEqual(current.Members);
+        incoming.Release == current.Release && incoming.RetiredLegacyWave == current.RetiredLegacyWave &&
+        incoming.Members.SequenceEqual(current.Members);
 
     static bool SameConfiguration(CoordinatorConfiguration left, CoordinatorConfiguration right) =>
         left.Members.SequenceEqual(right.Members) && left with { Members = right.Members } == right;
@@ -248,6 +273,8 @@ internal static partial class CoordinatorState
             value.Members is not { Length: > 0 and <= InitialPriority } ||
             value is not ({ Mode: Audit, Sequence: 1, Previous: null } or { Mode: Ready, Sequence: >= 2, Previous: not null }) ||
             value.Previous == Guid.Empty || value.Previous == value.Revision ||
+            value.RetiredLegacyWave is { } retired && (!Hex(retired.Id, 32) || retired.Id.Any(char.IsAsciiLetterUpper) ||
+                !UpdateRollout.Revision(retired.Commit) || retired.Commit.Any(char.IsAsciiLetterUpper) || retired.Commit == value.Release) ||
             value.AdministratorKey is { } key && (value.Sequence <= 2 || !CoordinatorRevocation.ValidAdministratorKey(key))) return false;
         var byId = new Dictionary<string, CoordinatorMember>(StringComparer.Ordinal);
         var priorities = new HashSet<int>();

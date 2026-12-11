@@ -18,6 +18,7 @@ static partial class CoordinatorChecks
         try
         {
             await Check(temporary.FullName);
+            CheckRetiredLegacyWave(temporary.FullName);
             CheckAuthority(temporary.FullName);
             CheckAdministratorKey(temporary.FullName);
             await CheckRecoverySync(temporary.FullName);
@@ -36,6 +37,72 @@ static partial class CoordinatorChecks
             await CheckActiveRolloutHandoff(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }
+    }
+
+    static void CheckRetiredLegacyWave(string directory)
+    {
+        using var first = Certificate.Load(Path.Combine(directory, "legacy-coordinator.pfx"));
+        using var peer = Certificate.Load(Path.Combine(directory, "legacy-follower.pfx"));
+        var firstId = Certificate.Id(first);
+        var peerId = Certificate.Id(peer);
+        var release = ComponentRelease.Installed ?? throw new Exception("Missing test revision");
+        var oldCommit = release == Release ? new string('c', 40) : Release;
+        var old = new UpdateNotice(Guid.NewGuid().ToString("N"), oldCommit, App.Now,
+            new UpdateWave(firstId, [firstId, peerId]));
+        var leaderDir = Directory.CreateDirectory(Path.Combine(directory, "legacy-coordinator")).FullName;
+        var leaderDb = Path.Combine(leaderDir, "pnt.db");
+        using (var setup = Create(leaderDb, first, [first, peer]))
+            setup.PutUpdate(old);
+
+        Reject<InvalidOperationException>(() => CoordinatorMigration.Bootstrap(leaderDir, first, [release]),
+            "Cold migration silently retired a pending wave");
+        Reject<InvalidOperationException>(() => CoordinatorMigration.Bootstrap(leaderDir, first, [release, "--retire-wave", new('d', 40)]),
+            "Cold migration retired a different commit");
+        Require(CoordinatorMigration.Bootstrap(leaderDir, first, [release, "--retire-wave", oldCommit]) == 0,
+            "The installer did not retire the explicitly approved wave");
+
+        using var leader = new Store(leaderDb);
+        using var follower = Create(Path.Combine(directory, "legacy-follower.db"), peer, [first, peer]);
+        var audit = CoordinatorState.Load(leader) ?? throw new Exception("Missing signed audit state");
+        var retired = new CoordinatorRetiredLegacyWave(old.Id, oldCommit);
+        Require(audit.Configuration.RetiredLegacyWave == retired && leader.Update()?.Id == old.Id &&
+            leader.Self()?.AppliedRollout is null, "Closing the wave did not preserve the real legacy decision and status");
+        Require(CoordinatorState.Bootstrap(leader, first, release, oldCommit).Configuration.Revision == audit.Configuration.Revision,
+            "Repeating the same approved cold transition created a second revision");
+        Reject<InvalidOperationException>(() => CoordinatorState.Bootstrap(leader, first, release),
+            "A retry silently dropped the approved retirement");
+
+        var different = old with { Id = Guid.NewGuid().ToString("N"), Version = old.Version + 1 };
+        follower.PutUpdate(different);
+        Reject<InvalidOperationException>(() => CoordinatorState.Import(follower, audit, firstId),
+            "A different pending event was retired based on the commit alone");
+        var matching = old with { Version = different.Version + 1, Wave = old.Wave! with { Previous = different.Id } };
+        follower.PutUpdate(matching);
+        var altered = audit with { Configuration = audit.Configuration with { RetiredLegacyWave = retired with { Id = different.Id } } };
+        Reject<UnauthorizedAccessException>(() => CoordinatorState.Import(follower, altered, firstId),
+            "Changing the event ID retained a valid signature");
+        CoordinatorState.Import(follower, audit, firstId);
+        Require(CoordinatorState.RollbackUnstarted(follower, release) && follower.Update()?.Id == old.Id &&
+            follower.Self()?.AppliedRollout is null, "An unstarted rollback rewrote the legacy event or its acknowledgement");
+        CoordinatorState.Import(follower, audit, firstId);
+        var newer = different with { Version = matching.Version + 1, Wave = different.Wave! with { Previous = old.Id } };
+        follower.PutUpdate(newer);
+        Reject<InvalidOperationException>(() => CoordinatorState.Activate(follower),
+            "Activation ignored a different pending wave found after import");
+        var restored = matching with { Version = newer.Version + 1, Wave = matching.Wave! with { Previous = newer.Id } };
+        follower.PutUpdate(restored);
+        Require(CoordinatorState.Activate(leader) && CoordinatorState.Activate(follower), "The approved transition was not activated");
+        var ready = CoordinatorState.Complete(leader, first, audit.Configuration.Revision);
+        Require(!CoordinatorState.Accept(follower, Sign(ready.Configuration with { RetiredLegacyWave = null }, first)),
+            "A signed completion changed the approved legacy disposition");
+        Require(CoordinatorState.Accept(follower, ready) && CoordinatorState.Load(follower)?.Configuration.RetiredLegacyWave == retired &&
+            follower.Update()?.Id == old.Id && follower.Self()?.AppliedRollout is null,
+            "The signed retirement or the original unacknowledged event was lost at completion");
+        var transfer = CoordinatorState.Transfer(leader, first, ready.Configuration.Revision, peerId);
+        Require(CoordinatorState.VerifyPartitionBaseline(transfer) && CoordinatorState.Accept(follower, transfer) &&
+            CoordinatorState.Load(follower)?.Configuration.RetiredLegacyWave == retired,
+            "The successor could not verify the historical decision in the signed authority chain");
+        Console.WriteLine("PASS: explicit signed legacy wave retirement, unchanged history and exact activation guard");
     }
 
     static void CheckColdInventory(string directory)

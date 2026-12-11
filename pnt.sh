@@ -28,6 +28,8 @@ Usage: sudo ./pnt.sh <command>
                           and initialize or import its coordinator assignment
   update --cold --cold-inventory FILE
                           Initialize the first coordinator and submit its follower inventory
+  update --cold --retire-wave SHA [--cold-inventory FILE]
+                          Initialize the first coordinator and retire the legacy wave for this full Git SHA
   update --cold --coordinator-config FILE --package FILE --revision SHA --sha256 DIGEST
                           Update an already stopped follower from a verified local kit
   update --check          Check GitHub without installing or stopping the service
@@ -45,6 +47,10 @@ EOF
 die() { printf 'pnt.sh: %s\n' "$*" >&2; exit 1; }
 require_root() { [ "$(id -u)" -eq 0 ] || die 'Run with sudo or as root.'; [ "$(uname -s)" = Linux ] || die 'Debian Linux is required.'; }
 require_command() { command -v "$1" >/dev/null 2>&1 || die "Missing command: $1"; }
+require_wave_revision() {
+    [ "${#1}" -eq 40 ] || die 'Specify the full lowercase Git SHA of the legacy wave.'
+    case "$1" in *[!0123456789abcdef]*) die 'Specify the full lowercase Git SHA of the legacy wave.' ;; esac
+}
 require_access() { [ "$(id -u)" -eq 0 ] || id -Gn | tr ' ' '\n' | grep -qx pnt || die 'Only root or members of pnt may use PNT.'; }
 invoker() { printf '%s\n' "${PNT_INVOKER:-${SUDO_USER:-root}}"; }
 as_invoker() { if [ "$(invoker)" = root ]; then "$@"; else runuser -u "$(invoker)" -- "$@"; fi; }
@@ -397,7 +403,9 @@ prepare_cold_bootstrap() {
     if [ -n "$COLD_CONFIG" ]; then
         bootstrap_result=$("$BIN" _coordinator-bootstrap import "$RELEASE_COMMIT" "$COLD_CONFIG")
     else
-        bootstrap_result=$("$BIN" _coordinator-bootstrap "$RELEASE_COMMIT" --source "$COLD_SOURCE_REPOSITORY")
+        set -- "$RELEASE_COMMIT" --source "$COLD_SOURCE_REPOSITORY"
+        if [ -n "$COLD_RETIRE_WAVE" ]; then set -- "$@" --retire-wave "$COLD_RETIRE_WAVE"; fi
+        bootstrap_result=$("$BIN" _coordinator-bootstrap "$@")
     fi
     case "$bootstrap_result" in
         prepared|existing) COLD_BOOTSTRAP=$bootstrap_result ;;
@@ -743,6 +751,7 @@ worker() {
     COLD_REVISION=''
     COLD_CONFIG=''
     COLD_DIGEST=''
+    COLD_RETIRE_WAVE=''
     PACKAGE_FILE=''
     if [ "$ACTION" = install ]; then PACKAGE_FILE=$EVENT_ID; EVENT_ID=''; fi
     CURRENT_WORKER=${4:-}
@@ -756,8 +765,13 @@ worker() {
     fi
     if [ "$ACTION" = update ] && [ "$EVENT_ID" = --cold ]; then
         COLD=1; COLD_REVISION=${4:-}; COLD_CONFIG=${5:-}
-        PACKAGE_FILE=${6:-}; COLD_DIGEST=${7:-}
+        PACKAGE_FILE=${6:-}; COLD_DIGEST=${7:-}; COLD_RETIRE_WAVE=${8:-}
         printf '%s\n' "$COLD_REVISION" | grep -Eq '^[a-f0-9]{40}$' || die 'Invalid cold update SHA.'
+        if [ -n "$COLD_RETIRE_WAVE" ]; then
+            [ -z "$COLD_CONFIG" ] && [ -z "$PACKAGE_FILE" ] || die 'Only the first coordinator may retire a legacy wave.'
+            require_wave_revision "$COLD_RETIRE_WAVE"
+            [ "$COLD_RETIRE_WAVE" != "$COLD_REVISION" ] || die 'The legacy wave must differ from the cold update revision.'
+        fi
         if [ -n "$COLD_CONFIG" ]; then
             case "$COLD_CONFIG" in /*) ;; *) die 'The coordinator configuration must use an absolute path.' ;; esac
             [ -f "$COLD_CONFIG" ] || die 'The coordinator configuration file is unavailable.'
@@ -1007,17 +1021,31 @@ case "$command_name" in
             fi
             config=''
             inventory=''
-            if [ "$#" -eq 3 ] && [ "$2" = --coordinator-config ]; then
-                config=$(realpath -e -- "$3")
-                [ -f "$config" ] || die 'Specify a coordinator configuration file.'
-            elif [ "$#" -eq 3 ] && [ "$2" = --cold-inventory ]; then
-                inventory=$(realpath -e -- "$3")
-                [ -f "$inventory" ] && [ -r "$inventory" ] || die 'Specify a readable cold migration inventory file.'
-            else
-                [ "$#" -eq 1 ] || die 'Use update --cold [--coordinator-config FILE | --cold-inventory FILE].'
+            retire_wave=''
+            shift
+            if [ "${1:-}" = --retire-wave ]; then
+                retire_wave=${2:-}
+                require_wave_revision "$retire_wave"
+                shift 2
             fi
+            case "$#:${1:-}" in
+                0:) ;;
+                2:--coordinator-config)
+                    [ -z "$retire_wave" ] || die 'Only the first coordinator may retire a legacy wave.'
+                    config=$(realpath -e -- "$2")
+                    [ -f "$config" ] || die 'Specify a coordinator configuration file.' ;;
+                2:--cold-inventory)
+                    inventory=$(realpath -e -- "$2")
+                    [ -f "$inventory" ] && [ -r "$inventory" ] || die 'Specify a readable cold migration inventory file.' ;;
+                *) die 'Use update --cold [--coordinator-config FILE | [--retire-wave SHA] [--cold-inventory FILE]].' ;;
+            esac
             revision=$(cold_checkout_revision)
-            launch_operation update --cold "$revision" "$config"
+            if [ -n "$retire_wave" ]; then
+                [ "$retire_wave" != "$revision" ] || die 'The legacy wave must differ from the cold update revision.'
+                launch_operation update --cold "$revision" '' '' '' "$retire_wave"
+            else
+                launch_operation update --cold "$revision" "$config"
+            fi
             if [ -n "$inventory" ]; then exec "$BIN" node coordinator migrate "$inventory"; fi
             exit $?
         fi

@@ -11,6 +11,7 @@ from worker_checks import SOURCE, function
 
 
 REVISION = "b" * 40
+LEGACY_WAVE = "a" * 40
 SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
 
 
@@ -23,7 +24,8 @@ def shell_path(path):
 
 
 class ColdWorkerChecks(unittest.TestCase):
-    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure="", inventory=False):
+    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure="", inventory=False,
+                   retire_wave=None, rejected=None):
         with tempfile.TemporaryDirectory(prefix="pnt-cold-worker-") as directory:
             root = Path(directory)
             fixture = shell_path(root)
@@ -140,6 +142,11 @@ case "$2" in
     *)
         [ "$2" = "$REVISION" ]
         [ "$3" = --source ] && [ -d "$4" ] && [ "${4##*/}" = cold-source.git ]
+        if [ -n "$RETIRE_WAVE" ]; then
+            [ "$#" -eq 6 ] && [ "$5" = --retire-wave ] && [ "$6" = "$RETIRE_WAVE" ] || exit 95
+        else
+            [ "$#" -eq 4 ]
+        fi
         [ "$FAILURE" != bootstrap ]
         echo "$BOOTSTRAP" ;;
 esac
@@ -164,15 +171,29 @@ esac
                 digest = "0" * 64 if failure == "digest" else hashlib.sha256(kit.read_bytes()).hexdigest()
                 arguments.extend((f"{fixture}/package.tar.gz", digest))
             env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", PNT_INVOKER="root",
-                       REVISION=REVISION, BOOTSTRAP=bootstrap, FAILURE=failure)
-            action = (["update", "--cold", "--cold-inventory", f"{fixture}/inventory"] if inventory else
-                      ["_worker", "update", "cold-test", *arguments])
+                       REVISION=REVISION, BOOTSTRAP=bootstrap, FAILURE=failure, RETIRE_WAVE=retire_wave or "")
+            if inventory or retire_wave is not None:
+                action = ["update", "--cold"]
+                if retire_wave is not None:
+                    action.extend(("--retire-wave", retire_wave))
+                if inventory:
+                    action.extend(("--cold-inventory", f"{fixture}/inventory"))
+                if follower:
+                    action.extend(("--coordinator-config", f"{fixture}/configuration"))
+            else:
+                action = ["_worker", "update", "cold-test", *arguments]
             result = subprocess.run(
                 [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
                  "sh", f"{fixture}/source/pnt.sh", *action],
                 env=env, timeout=30, capture_output=True, text=True,
             )
             log_path = root / "operations/cold-test.log"
+            if rejected:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(rejected, result.stderr)
+                self.assertFalse(log_path.exists())
+                self.assertEqual((root / "app/pnt").read_bytes(), original)
+                return
             self.assertTrue(log_path.exists(), result.stdout + result.stderr)
             log = log_path.read_text(encoding="utf-8")
             worker_code = int((root / "operations/cold-test.result").read_text())
@@ -214,9 +235,10 @@ esac
                 if follower:
                     prepare_event = f"candidate _coordinator-bootstrap {prepare}"
                 else:
+                    suffix = f"/cold-source.git --retire-wave {retire_wave}" if retire_wave else "/cold-source.git"
                     prepare_event, = [event for event in events if
                                       event.startswith(f"candidate _coordinator-bootstrap {prepare} --source ") and
-                                      event.endswith("/cold-source.git")]
+                                      event.endswith(suffix)]
                     self.assertLess(events.index("local-cold-fetch"), events.index("retained-archive"))
                     self.assertLess(events.index("retained-archive"), events.index(prepare_event))
                 if package:
@@ -239,6 +261,20 @@ esac
 
     def test_inventory_submission_failure_preserves_activated_coordinator(self):
         self.run_worker(inventory=True)
+
+    def test_passes_exact_legacy_sha_to_first_coordinator(self):
+        for inventory in (False, True):
+            with self.subTest(inventory=inventory):
+                self.run_worker(retire_wave=LEGACY_WAVE, inventory=inventory)
+
+    def test_rejects_invalid_legacy_sha_before_launch(self):
+        for invalid in ("", LEGACY_WAVE[:7], LEGACY_WAVE[:-1] + "g", LEGACY_WAVE.upper()):
+            with self.subTest(invalid=invalid):
+                self.run_worker(retire_wave=invalid, rejected="full lowercase Git SHA")
+        self.run_worker(retire_wave=REVISION, rejected="must differ from the cold update revision")
+
+    def test_follower_cannot_retire_legacy_wave(self):
+        self.run_worker(follower=True, retire_wave=LEGACY_WAVE, rejected="Only the first coordinator")
 
     def test_follower_imports_assignment_before_start(self):
         self.run_worker(follower=True, bootstrap="existing")

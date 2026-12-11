@@ -104,14 +104,17 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
 
     internal static int Bootstrap(string directory, X509Certificate2 identity, string[] args)
     {
-        var release = args switch
+        var preparation = args switch
         {
-            [var value] => value,
-            [var value, "--source", _] => value,
-            ["import", var value, _] => value,
-            ["verify" or "rollback", var value] => value,
+            [var value] => (value, (string?)null, (string?)null),
+            [var value, "--source", var source] => (value, source, null),
+            [var value, "--retire-wave", var wave] => (value, null, wave),
+            [var value, "--source", var source, "--retire-wave", var wave] => (value, source, wave),
+            ["import", var value, _] => (value, null, null),
+            ["verify" or "rollback", var value] => (value, null, null),
             _ => throw new ArgumentException("Некорректная операция холодного перехода PNT.")
         };
+        var (release, coldSource, retireWave) = preparation;
         if (!UpdateRollout.Revision(release) || ComponentRelease.Installed != release)
             throw new IOException("Бинарник PNT не соответствует точной SHA-ревизии перехода.");
         if (args is ["verify", _])
@@ -161,9 +164,9 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         {
             if (previous is not null && previous.Configuration.Coordinator != Certificate.Id(identity))
                 throw new IOException("На узле уже закреплён другой координатор. Используйте полученное назначение.");
-            if (args is [_, "--source", var source])
-                CoordinatorRelease.RetainColdSource(directory, release, source, CancellationToken.None).GetAwaiter().GetResult();
-            CoordinatorState.Bootstrap(db, identity, release);
+            if (coldSource is not null)
+                CoordinatorRelease.RetainColdSource(directory, release, coldSource, CancellationToken.None).GetAwaiter().GetResult();
+            CoordinatorState.Bootstrap(db, identity, release, retireWave);
         }
         Console.WriteLine(previous is null ? "prepared" : "existing");
         return 0;
