@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Pnt;
 
@@ -37,14 +36,30 @@ static class VpnServerInstaller
         if(process.ExitCode!=0)throw new IOException((await error).Trim());
         return (await output).Trim();
     }
-    public static async Task<int> Setup(string selection)
+    internal static bool ValidSelection(string selection) => selection == "new" ||
+        selection.Length == 24 && selection.All(char.IsAsciiHexDigitLower);
+
+    public static async Task<int> Setup(string selection, CancellationToken token = default)
     {
         LocalAccess.DemandAdministrator();
-        if(selection!="new"&&!Regex.IsMatch(selection,"^[0-9a-f]{24}$"))throw new ArgumentException("Неверный ID конфигурации AmneziaWG.");
+        if (!ValidSelection(selection)) throw new ArgumentException("Неверный ID конфигурации AmneziaWG.");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromMinutes(30));
+        timeout.Token.ThrowIfCancellationRequested();
         var source=Source();using var process=Process(source,false);process.Start();
-        await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new{action="install",selection,source},App.Json));process.StandardInput.Close();
-        using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(30));
-        try{await process.WaitForExitAsync(timeout.Token);}catch{process.Kill(true);throw new IOException("Истекло время установки AmneziaWG.");}
+        try
+        {
+            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { action = "install", selection, source }, App.Json).AsMemory(), timeout.Token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (Exception error)
+        {
+            if (!process.HasExited) process.Kill(true);
+            if (error is OperationCanceledException && !token.IsCancellationRequested)
+                throw new IOException("Истекло время установки AmneziaWG.", error);
+            throw;
+        }
         return process.ExitCode;
     }
     public static string Choose(VpnServerConfiguration[] configurations,TextReader input,TextWriter output)

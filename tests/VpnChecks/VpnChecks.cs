@@ -450,6 +450,19 @@ static class VpnChecks
             { Mode = CoordinatorRolloutRuntime.AuditAdministrator, Restricted = false }, App.Json));
         VpnControl.DemandRuntimeAvailable(db);
         db.WriteCoordinatorRolloutNode(leaseKey, "null");
+        foreach (var action in new[] { "start", "stop", "restart", "reconcile", "unbind-device", "reset-device" })
+            Assert(await Call(action, null) is { Type: "error", Error: "Изменение VPN выполняется по поручению координатора PNT." },
+                $"The legacy VPN request could still execute {action}");
+        Assert(db.VpnServers().Single() == current, "A direct VPN mutation merged unauthorized configuration");
+        foreach (var selection in new[] { "new; hostname", "2f52c32222fc1234c4ff122a\n", "../etc/host", "F2393222222AAAAABC49AAA0" })
+        {
+            try
+            {
+                await VpnControl.ApplyCoordinatedInstall(db, JsonSerializer.SerializeToElement(new VpnInstallSelection(selection), App.Json), timeout.Token);
+                throw new Exception("The typed VPN installer accepted an invalid selection");
+            }
+            catch (ArgumentException) { }
+        }
         Console.WriteLine("PASS: VPN audit preserves usage, rejects provider changes and waits for the current VPN operation");
     }
 }

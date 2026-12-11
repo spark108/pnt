@@ -61,6 +61,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     public async Task Run()
     {
         nodeOperations = new(db, cert, Migration, routing, ApplyNodeOperation,
+            executionTimeout: kind => kind == VpnControl.InstallOperation ? TimeSpan.FromMinutes(32) : TimeSpan.FromMinutes(3),
             storage: Storage, reportReceived: ReceiveNodeOperationReport,
             fetchDeparture: FetchDeparture);
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;

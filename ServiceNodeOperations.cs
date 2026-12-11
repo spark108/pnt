@@ -22,6 +22,10 @@ sealed partial class Service
                 return null;
             case ProxyControl.SettingsOperation:
                 return await proxy.ApplyCoordinatedSettings(operation.Payload, token);
+            case VpnControl.RuntimeOperation:
+                return await VpnControl.ApplyCoordinatedRuntime(db, cert, operation.Payload, token, Rollout);
+            case VpnControl.InstallOperation:
+                return await VpnControl.ApplyCoordinatedInstall(db, operation.Payload, token, Rollout);
             case NodeManagement.PruneOperation when operation.Payload is { ValueKind: JsonValueKind.String } node:
                 if (Migration?.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
                     current.Coordinator != id || !Migration.SystemWrites)

@@ -59,8 +59,9 @@ static class VpnDevices
         try
         {
             var state=Access(db,client,null,"state-device");
+            if (expectedEpoch is not null && state.Epoch != expectedEpoch)
+                throw new IOException("Узел ещё не подтвердил полученную ревизию привязки VPN.");
             if(state.Epoch.Length==0)return;
-            if(expectedEpoch is not null&&state.Epoch!=expectedEpoch)return;
             if(db.Get("vpn_profile_epoch:"+client.Id)==state.Epoch)return;
             await VpnAdapter.Run("reset",client.Id,[],token);
             db.Set("vpn_profile_epoch:"+client.Id,state.Epoch);
@@ -70,12 +71,14 @@ static class VpnDevices
     internal static async Task Unbind(Store db,X509Certificate2 cert,VpnClient client)
     {
         if(client.Removed)throw new ArgumentException("Клиент отозван.");
-        var reset=Access(db,client,null,"unbind-device");
+        var resettingNode = client.DeviceAuthority ?? Certificate.Id(cert);
+        var result = await VpnControl.ChangeRuntime(db, cert, resettingNode, new("unbind-device", client.Id));
+        var reset = result?.Deserialize<VpnDeviceState>(App.Json) ?? throw new IOException("Узел не подтвердил сброс привязки VPN.");
         using var slots=new SemaphoreSlim(4);
         await Task.WhenAll(db.VpnServers().Where(s=>!s.Removed).Select(async server=>
         {
             await slots.WaitAsync();
-            try{await VpnControl.Query(db,cert,server.Id,new("reset-device",client.Id,client.Cert,DeviceEpoch:reset.Epoch));}
+            try{await VpnControl.ChangeRuntime(db,cert,server.Id,new("reset-device",client.Id,reset.Epoch));}
             catch(Exception e){Console.Error.WriteLine("Сброс VPN-профиля на "+server.Id+" ожидает выполнения: "+e.Message);}
             finally{slots.Release();}
         }));

@@ -91,7 +91,7 @@ static class App
                 WindowsStorageShell.Install();
                 return 0;
             }
-            if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_vpn-server-setup" or "_node-provision") return await Execute(a);
+            if (a.Length > 0 && a[0] is "_vpn-client" or "_prepare-access" or "_node-provision") return await Execute(a);
             LocalAccess.Demand();
             var clustered = (a.Length == 0 || a[0] is "help" or "--help" or "-h" or "-?" ||
                              a[0] == "node" && (a.Length == 1 || a.Any(arg => arg is "--help" or "-h" or "-?"))) &&
@@ -128,13 +128,6 @@ static class App
             LocalAccess.Demand();
             if (a is ["proxy", "tracetest", var pid]) { await ProcessNetworkTrace.Run(pid); return 0; }
             if(a is ["_prepare-access"]){LocalAccess.Prepare();return 0;}
-            if (a is ["_vpn-server-setup", var selection])
-            {
-                LocalAccess.DemandAdministrator();
-                using var checkCert = LoadServiceCertificate();
-                using var check = Store.Connect(checkCert);
-                return await VpnControl.SetupServer(check, selection);
-            }
             if (a is ["node", "coordinator", "revoke-sign", var cluster, var node, var fingerprint, var keyFile, var output])
             {
                 CoordinatorAdministration.SignRevocation(cluster, node, fingerprint, keyFile, output);
@@ -774,7 +767,8 @@ static class App
         return password.ToString();
     }
 
-    internal static async Task<string> Broadcast(Store db, X509Certificate2 cert, VpnServer[]? vpnServers = null)
+    internal static async Task<string> Broadcast(Store db, X509Certificate2 cert, VpnServer[]? vpnServers = null,
+        VpnDeviceReplica[]? vpnDevices = null)
     {
         var self = db.Self()!;
         var state = CoordinatorState.Load(db);
@@ -782,7 +776,8 @@ static class App
         var message = new Message("sync", self.Id, Nodes: db.Nodes().ToArray(),
             Rules: legacy ? db.Rules().ToArray() : null, Pings: db.Pings().ToArray(), Web: legacy ? db.Web() : null,
             Cesium: legacy ? db.Cesium() : null, Ftp: legacy ? db.Ftp() : null,
-            Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: legacy ? vpnServers : null, ProxyGroups: legacy ? db.ProxyGroupSnapshot() : null,
+            Tap: db.TapConfig(), TapAddresses: db.TapPool(), VpnServers: legacy ? vpnServers : null, VpnDevices: vpnDevices,
+            ProxyGroups: legacy ? db.ProxyGroupSnapshot() : null,
             NodePlacements: db.NodePlacements(), Coordinator: state, CoordinatorTapMap: CoordinatorTap.Published(db),
             CoordinatorRevocations: CoordinatorRevocations.Published(db), CoordinatorPartitionRelay: CoordinatorPartitionEdits.Active(db),
             CoordinatorPartitionRank: CoordinatorPartitionRankState.Active(db), CoordinatorTickets: CoordinatorTickets.Published(db),
