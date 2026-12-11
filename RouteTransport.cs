@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
@@ -15,6 +16,7 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
 
     public async Task<Peer> Connect(string target, Action<string>? progress = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         var self = Certificate.Id(cert);
         if (target == self)
         {
@@ -32,22 +34,22 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                 .OrderBy(r=>policy.Rank(r.Path)).ThenByDescending(r=>r.Primary).ThenBy(r=>r.Ms))
             {
                 cancellation.ThrowIfCancellationRequested();
+                Peer peer;
                 try
                 {
                     progress?.Invoke("Соединение по маршруту: " + string.Join(" → ", route.Path.Select(Name)));
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                     limit.CancelAfter(TimeSpan.FromSeconds(8));
-                    var peer = await OpenPath(route.Path, Guid.NewGuid().ToString("N"), limit.Token);
-                    db.ChangeRoutes(target, old => old.Select(r => r.Path.SequenceEqual(route.Path)
-                        ? r with { Updated = App.Now, Successes = r.Successes+1,
-                            Primary = true } : r with{Primary=false}).ToList());
-                    peer.RouteReady=peer.RouteReady! with {PingMs=route.Ms};return peer;
+                    peer = await OpenPath(route.Path, Guid.NewGuid().ToString("N"), limit.Token);
                 }
                 catch when (!cancellation.IsCancellationRequested)
                 {
-                    db.ChangeRoutes(target, old => old.Select(r => r.Path.SequenceEqual(route.Path)
-                        ? r with { Updated = 0, Failures = r.Failures+1, Streak = 0, Primary = false } : r).ToList());
+                    RecordCache(() => db.TryChangeRoutes(target, old => old.Select(r => r.Path.SequenceEqual(route.Path)
+                        ? r with { Updated = 0, Failures = r.Failures + 1, Streak = 0, Primary = false } : r).ToList(), cancellation), cancellation);
+                    continue;
                 }
+                return CompleteOpen(peer, route.Ms, () => db.TryChangeRoutes(target, old => old.Select(r => r.Path.SequenceEqual(route.Path)
+                    ? r with { Updated = App.Now, Successes = r.Successes + 1, Primary = true } : r with { Primary = false }).ToList(), cancellation), cancellation);
             }
             if (pass == 0)
             {
@@ -56,6 +58,30 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
             }
         }
         throw new IOException("Нет подтверждённого маршрута к узлу.");
+    }
+
+    internal static Peer CompleteOpen(Peer peer, double latency, Action recordSuccess, CancellationToken cancellation)
+    {
+        try
+        {
+            RecordCache(recordSuccess, cancellation);
+            peer.RouteReady = peer.RouteReady! with { PingMs = latency };
+            return peer;
+        }
+        catch
+        {
+            peer.Dispose();
+            throw;
+        }
+    }
+
+    static void RecordCache(Action record, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        try { record(); }
+        // The cache describes the route and has no bearing on an already authenticated channel.
+        catch (Exception error) when (error is IOException or SqliteException or InvalidOperationException) { }
+        cancellation.ThrowIfCancellationRequested();
     }
 
     async Task<Peer> OpenPath(string[] path, string requestId, CancellationToken token)
@@ -106,17 +132,21 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                 {
                     await slots.WaitAsync(budget.Token); entered=true;
                     using var peer = await OpenPath(path,Guid.NewGuid().ToString("N"),budget.Token);
-                    return (Path: path, Ms: await LatencyProbe.Measure(peer,self,target,budget.Token,1));
+                    return (Path: path, Ms: (double?)await LatencyProbe.Measure(peer,self,target,budget.Token,1));
                 }
-                catch { return (Path: path, Ms: double.PositiveInfinity); }
+                // The shared scan deadline does not establish that this path is unavailable.
+                catch (OperationCanceledException) when (budget.IsCancellationRequested) { return (Path: path, Ms: (double?)null); }
+                catch { return (Path: path, Ms: (double?)double.PositiveInfinity); }
                 finally { if(entered) slots.Release(); }
             }));
             cancellation.ThrowIfCancellationRequested();
             members = ActiveMembers().ToDictionary(n => n.Id);
+            var eligible = measured.Where(probe => probe.Path.All(members.ContainsKey)).ToArray();
             db.ChangeRoutes(target, old => RouteCache.Apply(old.Where(route => route.Path.All(members.ContainsKey)), target,
-                measured.Where(m => double.IsFinite(m.Ms) && m.Path.All(members.ContainsKey)),
+                eligible.Where(probe => probe.Ms is { } ms && double.IsFinite(ms)).Select(probe => (probe.Path, probe.Ms.GetValueOrDefault())),
                 n => members.TryGetValue(n, out var member) && member.BehindNat,
-                n => members.TryGetValue(n, out var member) && !member.RelayEnabled));
+                n => members.TryGetValue(n, out var member) && !member.RelayEnabled,
+                completed: eligible.Where(probe => probe.Ms.HasValue).Select(probe => probe.Path)));
             scanTimes[target] = App.Now;
         }
         finally { gate.Release(); }

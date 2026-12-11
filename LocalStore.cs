@@ -18,11 +18,29 @@ sealed class LocalStore(X509Certificate2 certificate, int port) : IDisposable
         lock (gate) return Exchange<T>(operation, arguments).GetAwaiter().GetResult();
     }
 
+    internal bool TryCall<T>(string operation, CancellationToken cancellation, out T result, params object?[] arguments)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!Monitor.TryEnter(gate))
+        {
+            result = default!;
+            return false;
+        }
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            result = Exchange<T>(operation, arguments, cancellation).GetAwaiter().GetResult();
+            return true;
+        }
+        finally { Monitor.Exit(gate); }
+    }
+
     internal void Call(string operation, params object?[] arguments) => Call<object?>(operation, arguments);
 
-    async Task<T> Exchange<T>(string operation, object?[] arguments)
+    async Task<T> Exchange<T>(string operation, object?[] arguments, CancellationToken cancellation = default)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
         Message response;
         try
         {
@@ -36,6 +54,7 @@ sealed class LocalStore(X509Certificate2 certificate, int port) : IDisposable
         {
             peer?.Dispose();
             peer = null;
+            cancellation.ThrowIfCancellationRequested();
             throw new IOException("Нет доступа к локальному хранилищу. Проверьте, что служба PNT запущена и обновлена. " + e.Message);
         }
         if (response.Error is { } error) throw new IOException(error);
@@ -98,7 +117,10 @@ sealed partial class Store
                     throw new UnauthorizedAccessException("Закрепление сертификата координатора требует локальных прав администратора PNT.");
                 Set(key, Arg<string>(1));
                 break;
-            case nameof(ReplaceRoutes): return ReplaceRoutes(Arg<string>(0), Arg<string?>(1), Arg<List<CachedRoute>>(2));
+            case nameof(ReplaceRoutes):
+                return args.GetArrayLength() > 3
+                    ? TryReplaceRoutes(Arg<string>(0), Arg<string?>(1), Arg<List<CachedRoute>>(2), Arg<long>(3))
+                    : ReplaceRoutes(Arg<string>(0), Arg<string?>(1), Arg<List<CachedRoute>>(2));
             case nameof(ReplaceCesium): return ReplaceCesium(Arg<string?>(0), Arg<CesiumConfig>(1));
             case nameof(MergeProxyGroups): return MergeProxyGroups(Arg<ProxyGroup[]>(0));
             case nameof(PutLink): PutLink(Arg<PingReport>(0)); break;

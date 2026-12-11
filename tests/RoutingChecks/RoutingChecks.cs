@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
 
 namespace Pnt;
 
@@ -51,12 +53,27 @@ static class RoutingChecks
         }
     }
 
-    public static async Task Main()
+    public static async Task Main(string[] args)
     {
         var folder = Path.Combine(Path.GetTempPath(),"pnt-routing-check-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         Environment.SetEnvironmentVariable("PNT_DATA_DIR",folder);
         Environment.SetEnvironmentVariable("PNT_MANAGE_FIREWALL","0");
+        CheckCacheBookkeeping();
+        CheckIncompleteRefresh();
+        await CheckBoundedWriter(folder);
+        using (var rpc = Certificate.Load(Path.Combine(folder, "cache-rpc.pfx")))
+        {
+            await CheckBusyRpcAndSingleCas(rpc);
+            await CheckRpcDeadline(rpc, cancelByCaller: false);
+            await CheckRpcDeadline(rpc, cancelByCaller: true);
+        }
+        if (args is ["--cache-only"])
+        {
+            Console.WriteLine("PASS: live channel with failed persistence, incomplete refresh, measured failure, bounded writer and RPC, cancellation, and single CAS");
+            Directory.Delete(folder, true);
+            return;
+        }
         using var a = Certificate.Load(Path.Combine(folder,"a.pfx"));
         using var b = Certificate.Load(Path.Combine(folder,"b.pfx"));
         using var c = Certificate.Load(Path.Combine(folder,"c.pfx"));
@@ -159,4 +176,197 @@ static class RoutingChecks
         Console.WriteLine("PASS: discovery, persisted backups, fixed dispatch, deadlines, failover, background refresh, hysteresis, cancellation, concurrent streams reuse TLS");
         // The OS temp directory is retained for diagnostics; it contains only test identities.
     }
+
+    static void CheckCacheBookkeeping()
+    {
+        using var stream = new MemoryStream();
+        using var peer = new Peer(stream, "fingerprint", "target") { RouteReady = new Message("ready", Hops: ["source", "target"]) };
+        var route = RouteTransport.CompleteOpen(peer, 42, () => throw new SqliteException("Injected cache failure", 5), default);
+        Assert(ReferenceEquals(route, peer) && stream.CanWrite && route.RouteReady?.PingMs == 42,
+            "Failed persistence discarded a confirmed route");
+
+        using var cancelledStream = new MemoryStream();
+        using var cancelledPeer = new Peer(cancelledStream, "fingerprint", "target") { RouteReady = peer.RouteReady };
+        using var cancel = new CancellationTokenSource();
+        try
+        {
+            RouteTransport.CompleteOpen(cancelledPeer, 42, () =>
+            {
+                cancel.Cancel();
+                throw new IOException("Injected local store timeout");
+            }, cancel.Token);
+            throw new Exception("Cancellation was ignored after opening a route");
+        }
+        catch (OperationCanceledException) { }
+        Assert(!cancelledStream.CanWrite, "Cancelled caller leaked the opened channel");
+
+        using var deniedStream = new MemoryStream();
+        using var deniedPeer = new Peer(deniedStream, "fingerprint", "target") { RouteReady = peer.RouteReady };
+        try
+        {
+            RouteTransport.CompleteOpen(deniedPeer, 42, () => throw new UnauthorizedAccessException(), default);
+            throw new Exception("Authorization failure was ignored");
+        }
+        catch (UnauthorizedAccessException) { }
+        Assert(!deniedStream.CanWrite, "Rejected caller leaked the opened channel");
+    }
+
+    static void CheckIncompleteRefresh()
+    {
+        var now = App.Now;
+        var direct = new CachedRoute("target", ["source", "target"], 10, now - 1_000, 5, 1, 3, true);
+        var failed = new CachedRoute("target", ["source", "relay", "target"], 15, now - 1_000, 4, 2, 2);
+        var omitted = new CachedRoute("target", ["source", "omitted", "target"], 30, now - 2_000, 8, 2, 4);
+        var expired = new CachedRoute("target", ["source", "expired", "target"], 1, now - RouteCache.FreshFor - 1_000, 5, 6, 2);
+        string[] successful = ["source", "backup", "target"];
+        var routes = RouteCache.Apply([direct, failed, omitted], "target", [(successful, 50)], completed: [failed.Path, successful]);
+
+        Assert(routes.Single(item => item.Path.SequenceEqual(direct.Path)) == direct && routes.Single(item => item.Primary) == direct,
+            "Scan deadline changed a fresh route that was not measured");
+        Assert(routes.Single(item => item.Path.SequenceEqual(failed.Path)) == failed with { Updated = 0, Streak = 0, Failures = 3 },
+            "A completed failure must make a route stale");
+        Assert(routes.Single(item => item.Path.SequenceEqual(omitted.Path)) == omitted,
+            "A fresh route omitted from the selected candidates was invalidated");
+        Assert(RouteCache.Apply([expired], "target", [], completed: []).Single() == expired,
+            "A skipped stale route must stay expired without counting a failure");
+        Assert(routes.Single(item => item.Path.SequenceEqual(successful)) is { Updated: > 0, Ms: 50, Successes: 1, Streak: 1 },
+            "Successful probe was not recorded alongside skipped routes");
+    }
+
+    static async Task CheckBoundedWriter(string folder)
+    {
+        using var store = new Store(Path.Combine(folder, "cache-writer.db"));
+        var enqueue = typeof(Store).GetMethod("QueueWrite", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .MakeGenericMethod(typeof(bool)).CreateDelegate<Func<Func<SqliteConnection, bool>, CancellationToken, Task<bool>>>(store);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var writer = enqueue(_ =>
+        {
+            entered.SetResult();
+            return release.Wait(TimeSpan.FromSeconds(10));
+        }, default);
+        Task<bool>[] queued = [];
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Run(() => store.TryChangeRoutes("queued", AddRoute, default)).WaitAsync(TimeSpan.FromSeconds(2));
+            // One canceled optional update is already queued behind the held writer.
+            queued = Enumerable.Range(0, 255).Select(_ => enqueue(_ => true, default)).ToArray();
+            await Task.Run(() => store.TryChangeRoutes("full", AddRoute, default)).WaitAsync(TimeSpan.FromSeconds(2));
+            var result = await Task.Run(() => store.Dispatch("ReplaceRoutes", JsonSerializer.SerializeToElement(
+                new object?[] { "full", null, AddRoute([]), App.Now + 200 }, App.Json))).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert(result is false && !writer.IsCompleted, "An optional route update waited for the saturated writer");
+        }
+        finally { release.Set(); }
+        await Task.WhenAll(queued.Prepend(writer));
+        Assert(store.Routes("queued").Count == 0 && store.Routes("full").Count == 0,
+            "Route mutations survived their expired write deadlines");
+    }
+
+    static List<CachedRoute> AddRoute(List<CachedRoute> old) => [.. old, new CachedRoute("target", ["source", "target"], 10, App.Now, 1, 0, 1)];
+
+    static async Task CheckBusyRpcAndSingleCas(X509Certificate2 cert)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var store = Store.Connect(cert, ((IPEndPoint)listener.LocalEndpoint).Port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = Serve();
+        var busy = Task.Run(() => store.Get("held"));
+        try
+        {
+            await entered.Task.WaitAsync(timeout.Token);
+            await Task.Run(() => store.TryChangeRoutes("busy", AddRoute, default)).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert(!busy.IsCompleted, "Optional update interrupted the shared peer while the RPC lock was held");
+        }
+        finally { release.TrySetResult(); }
+        Assert(await busy == "held-response", "The in-flight RPC did not survive optional cache bookkeeping");
+        await Task.Run(() => store.TryChangeRoutes("racing", AddRoute, default)).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert(store.Get("barrier") == "same-peer", "Failed optional CAS replaced an otherwise healthy RPC peer");
+        await server;
+
+        async Task Serve()
+        {
+            using var socket = await listener.AcceptTcpClientAsync(timeout.Token);
+            using var peer = await Peer.Accept(socket, cert);
+            await ReadRpc(peer, "Get", "held", timeout.Token);
+            entered.SetResult();
+            await release.Task.WaitAsync(timeout.Token);
+            await ReplyRpc(peer, "held-response", timeout.Token);
+            await ReadRpc(peer, "Get", "routes:racing", timeout.Token);
+            await ReplyRpc(peer, "[]", timeout.Token);
+            var replace = await ReadRpc(peer, "ReplaceRoutes", "racing", timeout.Token);
+            Assert(replace.StoreData!.Value[1].GetString() == "[]", "Optional CAS did not compare the value actually read");
+            await ReplyRpc(peer, false, timeout.Token);
+            await ReadRpc(peer, "Get", "barrier", timeout.Token);
+            await ReplyRpc(peer, "same-peer", timeout.Token);
+        }
+    }
+
+    static async Task CheckRpcDeadline(X509Certificate2 cert, bool cancelByCaller)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var store = Store.Connect(cert, ((IPEndPoint)listener.LocalEndpoint).Port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource();
+        var replacing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = Serve();
+        Assert(store.Get("warm") == "ready", "Could not warm the test RPC connection");
+        var optional = Task.Run(() => store.TryChangeRoutes("slow", AddRoute, cancellation.Token));
+        await replacing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        if (cancelByCaller)
+        {
+            cancellation.Cancel();
+            try
+            {
+                await optional.WaitAsync(TimeSpan.FromSeconds(2));
+                throw new Exception("In-flight optional RPC ignored caller cancellation");
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        }
+        else await optional.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert(store.Get("reconnect") == "recovered", "Expired optional RPC left a partially used peer in the connection pool");
+        await server;
+
+        async Task Serve()
+        {
+            using (var socket = await listener.AcceptTcpClientAsync(timeout.Token))
+            using (var peer = await Peer.Accept(socket, cert))
+            {
+                await ReadRpc(peer, "Get", "warm", timeout.Token);
+                await ReplyRpc(peer, "ready", timeout.Token);
+                await ReadRpc(peer, "Get", "routes:slow", timeout.Token);
+                var readAt = App.Now;
+                await Task.Delay(70, timeout.Token);
+                await ReplyRpc(peer, "[]", timeout.Token);
+                var replace = await ReadRpc(peer, "ReplaceRoutes", "slow", timeout.Token);
+                Assert(replace.StoreData!.Value[3].GetInt64() <= readAt + 250,
+                    "CAS created a new deadline after the read");
+                replacing.SetResult();
+                try
+                {
+                    Assert(await Peer.Read(peer.Stream, timeout.Token) is null, "Expired RPC kept its interrupted peer open");
+                }
+                catch (IOException) { }
+            }
+            using var next = await listener.AcceptTcpClientAsync(timeout.Token);
+            using var recovered = await Peer.Accept(next, cert);
+            await ReadRpc(recovered, "Get", "reconnect", timeout.Token);
+            await ReplyRpc(recovered, "recovered", timeout.Token);
+        }
+    }
+
+    static async Task<Message> ReadRpc(Peer peer, string operation, string key, CancellationToken token)
+    {
+        var request = await Peer.Read(peer.Stream, token);
+        Assert(request?.Type == LocalStore.RequestType && request.Command == operation &&
+            request.StoreData!.Value[0].GetString() == key, $"Expected {operation} for {key}");
+        return request!;
+    }
+
+    static Task ReplyRpc<T>(Peer peer, T value, CancellationToken token) =>
+        Peer.Send(peer.Stream, new Message("local-store-result", StoreData: JsonSerializer.SerializeToElement(value, App.Json)), token);
 }

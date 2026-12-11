@@ -139,39 +139,80 @@ sealed partial class Store : IDisposable
             pending.Dispose();
         }
     }
-    public List<CachedRoute> Routes(string target) => JsonSerializer.Deserialize<List<CachedRoute>>(Get("routes:" + target) ?? "[]", App.Json) ?? [];
+    public List<CachedRoute> Routes(string target) => ReadRoutes(Get("routes:" + target));
+    static List<CachedRoute> ReadRoutes(string? value) => JsonSerializer.Deserialize<List<CachedRoute>>(value ?? "[]", App.Json) ?? [];
+    const int RouteCacheBudgetMs = 250;
+
+    internal void TryChangeRoutes(string target, Func<List<CachedRoute>, List<CachedRoute>> change, CancellationToken cancellation)
+    {
+        var deadline = App.Now + RouteCacheBudgetMs;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(RouteCacheBudgetMs));
+        var token = budget.Token;
+        var key = "routes:" + target;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            if (remote is null)
+                QueueChangeMeta(key, old => JsonSerializer.Serialize(change(ReadRoutes(old)), App.Json), token)
+                    .WaitAsync(token).GetAwaiter().GetResult();
+            else if (remote.TryCall<string?>(nameof(Get), token, out var old, key))
+                remote.TryCall<bool>(nameof(ReplaceRoutes), token, out _, target, old, change(ReadRoutes(old)), deadline);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested && !cancellation.IsCancellationRequested) { }
+    }
+
     public void ChangeRoutes(string target, Func<List<CachedRoute>, List<CachedRoute>> change)
     {
         var key = "routes:" + target;
-        List<CachedRoute> Changed(string? old) => change(JsonSerializer.Deserialize<List<CachedRoute>>(old ?? "[]", App.Json) ?? []);
         if (remote is null)
         {
-            ChangeMeta(key, old => JsonSerializer.Serialize(Changed(old), App.Json));
+            ChangeMeta(key, old => JsonSerializer.Serialize(change(ReadRoutes(old)), App.Json));
             return;
         }
         while (true)
         {
             var old = Get(key);
-            if (remote.Call<bool>(nameof(ReplaceRoutes), target, old, Changed(old))) return;
+            if (remote.Call<bool>(nameof(ReplaceRoutes), target, old, change(ReadRoutes(old)))) return;
         }
     }
 
     bool ReplaceRoutes(string target, string? expected, List<CachedRoute> routes) =>
         ChangeMeta("routes:" + target, old => old == expected ? JsonSerializer.Serialize(routes, App.Json) : null);
 
-    bool ChangeMeta(string key, Func<string?, string?> change) => Write(c =>
+    bool TryReplaceRoutes(string target, string? expected, List<CachedRoute> routes, long deadline)
     {
+        var now = App.Now;
+        if (deadline <= now || deadline > now + RouteCacheBudgetMs) return false;
+        using var budget = new CancellationTokenSource(TimeSpan.FromMilliseconds(deadline - now));
+        var token = budget.Token;
+        try
+        {
+            return QueueChangeMeta("routes:" + target, old => old == expected ? JsonSerializer.Serialize(routes, App.Json) : null, token)
+                .WaitAsync(token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
+    }
+
+    bool ChangeMeta(string key, Func<string?, string?> change) => QueueChangeMeta(key, change).GetAwaiter().GetResult();
+
+    Task<bool> QueueChangeMeta(string key, Func<string?, string?> change, CancellationToken cancellation = default) => QueueWrite(c =>
+    {
+        cancellation.ThrowIfCancellationRequested();
         using var tx = c.BeginTransaction(deferred: false);
         using var read = c.CreateCommand(); read.Transaction = tx;
         read.CommandText = "SELECT v FROM meta WHERE k=$k"; read.Parameters.AddWithValue("$k", key);
         var value = change(read.ExecuteScalar() as string);
         if (value is null) return false;
+        cancellation.ThrowIfCancellationRequested();
         using var write = c.CreateCommand(); write.Transaction = tx;
         write.CommandText = "INSERT INTO meta(k,v) VALUES($k,$v) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
         write.Parameters.AddWithValue("$k", key); write.Parameters.AddWithValue("$v", value);
-        write.ExecuteNonQuery(); tx.Commit();
+        write.ExecuteNonQuery();
+        cancellation.ThrowIfCancellationRequested();
+        tx.Commit();
         return true;
-    });
+    }, cancellation);
     public void PutLink(PingReport link)
     {
         if (remote is not null) { remote.Call(nameof(PutLink), link); return; }
