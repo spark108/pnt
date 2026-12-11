@@ -10,6 +10,7 @@ namespace Pnt;
 record ProxyRule(string Destination, string Exit, int Priority = 1, string? Group = null);
 record ProxySettings(bool Enabled, ProxyRule[] Rules);
 record ProxyStatus(bool Enabled, int Active, ProxyRule[] Rules, string? Error, int? Destinations = null);
+record ProxySettingsChange(string Action, string? Destination, string? Exit, bool IgnoreExisting = true);
 record ProxyProof(byte[] Certificate, byte[] Signature);
 record ProxyEvent(DateTimeOffset Time, string Id, string State, string Protocol, string Destination, int Port,
     string Exit, long Sent = 0, long Received = 0, string? Error = null)
@@ -25,6 +26,10 @@ static class ProxyControl
     internal const string Remote = "proxy-control";
     internal const string Open = "proxy-open";
     internal const string StateKey = "proxy_settings";
+    internal const string SettingsOperation = "proxy-settings";
+
+    internal static bool ChangesSettings(string? action) =>
+        action is "enable" or "disable" or "add" or "remove" or "priority-up" or "priority-down";
 
     internal static string[] NormalizeList(string value)
     {
@@ -116,6 +121,19 @@ static class ProxyControl
             _ => null
         } : null;
         var exit = destination is not null ? args[2] : null;
+        if (groupRequest is null && ChangesSettings(action))
+        {
+            if (CoordinatorState.Load(db) is not null)
+            {
+                var change = new ProxySettingsChange(action, destination, exit);
+                var result = await CoordinatorNodeOperations.Request(certificate, recipient, SettingsOperation,
+                    JsonSerializer.SerializeToElement(change, App.Json));
+                ShowStatus(result?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования."), action, exitFilter);
+                return;
+            }
+            if (recipient != self)
+                throw new IOException("Изменение правил прокси другого узла требует действующего координатора PNT.");
+        }
         var request = groupRequest ?? new Message(recipient == self ? Local : Remote, self, Name: destination, Target: recipient, Via: exit, Command: action);
         using var cancel = new CancellationTokenSource();
         ConsoleCancelEventHandler handler = (_, e) => { e.Cancel = true; cancel.Cancel(); };
@@ -153,23 +171,27 @@ static class ProxyControl
                     Console.WriteLine(data.Deserialize<ProxyEvent>(App.Json));
                 return;
             }
-            var status = reply.StoreData?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования.");
-            if (action == "list")
-            {
-                var rules = status.Rules.Where(rule => exitFilter is null || rule.Exit.Equals(exitFilter, StringComparison.OrdinalIgnoreCase));
-                CliOutput.Table(["Назначение", "Узел выхода", "Приоритет"], rules.Select(rule => new CliCell[]
-                    { rule.Destination, rule.Exit, rule.Priority.ToString(CultureInfo.InvariantCulture) }));
-            }
-            Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");
-            if (status.Error is not null)
-            {
-                if (action is "add" or "remove" or "priority-up" or "priority-down" or "enable" or "disable") throw new IOException(status.Error);
-                Console.WriteLine(status.Error);
-            }
+            ShowStatus(reply.StoreData?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования."), action, exitFilter);
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (OperationCanceledException) { throw new IOException($"Истекло время ожидания ответа прокси от узла {recipient}."); }
         finally { Console.CancelKeyPress -= handler; }
+    }
+
+    static void ShowStatus(ProxyStatus status, string action, string? exitFilter)
+    {
+        if (action == "list")
+        {
+            var rules = status.Rules.Where(rule => exitFilter is null || rule.Exit.Equals(exitFilter, StringComparison.OrdinalIgnoreCase));
+            CliOutput.Table(["Назначение", "Узел выхода", "Приоритет"], rules.Select(rule => new CliCell[]
+                { rule.Destination, rule.Exit, rule.Priority.ToString(CultureInfo.InvariantCulture) }));
+        }
+        Console.WriteLine(status.Enabled ? $"Проксирование включено для {status.Active} маршрутов." : "Проксирование выключено.");
+        if (status.Error is not null)
+        {
+            if (ChangesSettings(action)) throw new IOException(status.Error);
+            Console.WriteLine(status.Error);
+        }
     }
 
     static Message GroupRequest(string[] args, string self) => args switch

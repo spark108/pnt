@@ -20,6 +20,8 @@ sealed partial class Service
             case NodeManagement.TapRestartOperation when operation.Payload is null && operation.Actor == id:
                 await tap.Restart(token);
                 return null;
+            case ProxyControl.SettingsOperation:
+                return await proxy.ApplyCoordinatedSettings(operation.Payload, token);
             case NodeManagement.PruneOperation when operation.Payload is { ValueKind: JsonValueKind.String } node:
                 if (Migration?.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
                     current.Coordinator != id || !Migration.SystemWrites)

@@ -63,6 +63,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         nodeOperations = new(db, cert, Migration, routing, ApplyNodeOperation,
             storage: Storage, reportReceived: ReceiveNodeOperationReport,
             fetchDeparture: FetchDeparture);
+        proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
         if (Migration is { } authority)
             db.SubmitCoordinatorSettings = edits => (Topology is { } topology && CoordinatorPartitionSettings.LocalView(db) is { } partition
                 ? topology.EditPartitionSettings(partition, edits, authority, Storage, routing, stop.Token)
@@ -651,7 +652,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 break;
             case ProxyControl.Remote or ProxyControl.Open when routed:
                 if (!ProxyControl.Authorized(db, request) ||
-                    request.Type == ProxyControl.Remote && request.Command is not ("add" or "remove" or "list"))
+                    request.Type == ProxyControl.Remote && request.Command != "list")
                 {
                     await Peer.Send(stream, new Message("error", Error: "Запрос прокси не авторизован.", RequestId: request.RequestId));
                     break;

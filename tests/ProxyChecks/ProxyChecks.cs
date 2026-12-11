@@ -701,7 +701,8 @@ static class ProxyChecks
         var runtime = new ProxyService.Runtime(
             (_, _) => throw new InvalidOperationException("The routed proxy fixture must not capture host traffic"),
             hosts, TimeSpan.FromSeconds(15), () => [IPAddress.Loopback, IPAddress.Parse(original.Ip), IPAddress.Parse(exit.Ip)]);
-        var service = new Service(exitDb, b, new ProxyService(exitDb, b, runtime), 0);
+        var hostedProxy = new ProxyService(exitDb, b, runtime);
+        var service = new Service(exitDb, b, hostedProxy, 0);
         var serviceWork = service.Run();
         var port = service.ControlPort;
         MultiplexPool.Register(original.Id, (_, _, _) => Task.CompletedTask);
@@ -734,8 +735,24 @@ static class ProxyChecks
                 Check(result.Type == "proxy-result" && result.Error is null, result.Error ?? "Remote proxy operation failed");
                 return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
             }
-            var added = await Remote(request);
-            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net", Priority: 1 }], "Remote rule not stored");
+            async Task<Message> LocalReply(Message message)
+            {
+                using var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port);
+                await Peer.Send(local.Stream, message with { Type = ProxyControl.Local, Id = exit.Id }, token);
+                return await Peer.Read(local.Stream, token) ?? throw new IOException("No local proxy result");
+            }
+            async Task<ProxyStatus> Local(Message message)
+            {
+                var result = await LocalReply(message);
+                Check(result.Type == "proxy-result" && result.Error is null, result.Error ?? "Local proxy operation failed");
+                return result.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
+            }
+            Check((await RemoteReply(request)).Error is not null && ProxyControl.Read(exitDb).Rules.Length == 0,
+                "An authenticated peer could still write through the legacy read endpoint");
+            var coordinated = JsonSerializer.SerializeToElement(new ProxySettingsChange("add", request.Name, request.Via), App.Json);
+            await hostedProxy.ApplyCoordinatedSettings(coordinated, token);
+            var added = await Remote(request with { Command = "list" });
+            Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net", Priority: 1 }], "Typed rule not stored");
             exitDb.Set(ProxyControl.StateKey, JsonSerializer.Serialize(new { enabled = false,
                 rules = new[] { new { destination = "*.example.net", exit = original.Id } } }, App.Json));
             var listed = await Remote(request with { Command = "list" });
@@ -744,11 +761,11 @@ static class ProxyChecks
             var third = new Node("bbbbbbbbbbbbbbbb", "third", "127.0.0.3", "test", App.Now);
             exitDb.Put(backup);
             exitDb.Put(third);
-            await Remote(request with { Via = backup.Id });
-            var three = await Remote(request with { Via = third.Id });
+            await Local(request with { Via = backup.Id });
+            var three = await Local(request with { Via = third.Id });
             Check(three.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(original.Id, 1), (backup.Id, 2), (third.Id, 3)]),
                 "Adding backups did not retain existing exits in priority order");
-            Check((await Remote(request with { Via = backup.Id })).Rules.SequenceEqual(three.Rules), "Adding an existing exit changed priorities");
+            Check((await Local(request with { Via = backup.Id })).Rules.SequenceEqual(three.Rules), "Adding an existing exit changed priorities");
             await ProxyControl.Command(exitDb, b, ["priority-up", "*.example.net", third.Id], port);
             var promoted = await Remote(request with { Command = "list" });
             Check(promoted.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(original.Id, 1), (third.Id, 2), (backup.Id, 3)]),
@@ -769,7 +786,7 @@ static class ProxyChecks
             var filtered = output.ToString();
             Check(filtered.Contains("Приоритет") && filtered.Contains(backup.Id) && !filtered.Contains(original.Id) && !filtered.Contains(third.Id),
                 "List did not filter by exit");
-            var remaining = await Remote(request with { Command = "remove" });
+            var remaining = await Local(request with { Command = "remove" });
             Check(remaining.Rules.Select(rule => (rule.Exit, rule.Priority)).SequenceEqual([(third.Id, 1), (backup.Id, 2)]),
                 "Removing a preferred exit did not compact priorities");
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
@@ -778,23 +795,23 @@ static class ProxyChecks
                 var disabled = (await Peer.Read(local.Stream, token))!.StoreData!.Value.Deserialize<ProxyStatus>(App.Json)!;
                 Check(!disabled.Enabled && disabled.Rules.SequenceEqual(remaining.Rules), "Disable did not preserve rules");
             }
-            await Remote(request with { Command = "remove", Via = backup.Id });
-            Check((await Remote(request with { Command = "remove", Via = third.Id })).Rules.Length == 0, "Remote rule not removed");
+            await Local(request with { Command = "remove", Via = backup.Id });
+            Check((await Local(request with { Command = "remove", Via = third.Id })).Rules.Length == 0, "Local rule not removed");
             const string destinations = "92.12.21.47/24, Godish.RU., *.adm.ru, godish.ru";
             await ProxyControl.Command(exitDb, b, ["add", destinations, original.Id], port);
-            var bulk = await Remote(request with { Name = destinations });
+            var bulk = await Remote(request with { Command = "list" });
             Check(bulk.Rules.Select(rule => rule.Destination).SequenceEqual(["*.adm.ru", "92.12.21.0/24", "godish.ru"]) &&
                 bulk.Rules.All(rule => rule.Exit == original.Id && rule.Priority == 1), "Comma-separated proxy rules were not normalized or deduplicated");
-            var withBackup = await Remote(request with { Name = "godish.ru, extra.example", Via = backup.Id });
+            var withBackup = await Local(request with { Name = "godish.ru, extra.example", Via = backup.Id });
             Check(withBackup.Rules.Any(rule => rule is { Destination: "godish.ru", Exit: "aaaaaaaaaaaaaaaa", Priority: 2 }) &&
                 withBackup.Rules.Any(rule => rule is { Destination: "extra.example", Priority: 1 }), "Batch add assigned incorrect priorities");
             foreach (var invalid in new[] { "new.example,,unused.example", "new.example,127.0.0.1" })
             {
-                Check((await RemoteReply(request with { Name = invalid })).Error is not null, "Invalid proxy batch was accepted");
+                Check((await LocalReply(request with { Name = invalid })).Error is not null, "Invalid proxy batch was accepted");
                 Check((await Remote(request with { Command = "list" })).Rules.SequenceEqual(withBackup.Rules), "Invalid proxy batch saved partial rules");
             }
             foreach (var rule in withBackup.Rules)
-                await Remote(request with { Command = "remove", Name = rule.Destination, Via = rule.Exit });
+                await Local(request with { Command = "remove", Name = rule.Destination, Via = rule.Exit });
             using (var local = await Peer.ConnectRaw("127.0.0.1", exit.Cert, b, token, port))
             {
                 await Peer.Send(local.Stream, new Message(ProxyControl.Local, Command: "enable"), token);

@@ -18,6 +18,7 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     readonly string self = Certificate.Id(certificate);
     readonly RouteTransport routing = new(db, certificate);
     internal TapService? Tap { get; set; }
+    internal Func<string, JsonElement?, CancellationToken, Task<JsonElement?>>? SubmitSettingsOperation { get; set; }
     readonly SemaphoreSlim mutations = new(1, 1);
     readonly Channel<bool> groupRefresh = Channel.CreateBounded<bool>(1);
     internal Action? GroupChanged { get; set; }
@@ -112,6 +113,31 @@ sealed class ProxyService(Store db, X509Certificate2 certificate, ProxyService.R
     }
 
     internal async Task<ProxyStatus> Command(Message request, CancellationToken token, bool ignoreExisting = true)
+    {
+        if (!ProxyControl.ChangesSettings(request.Command)) return await ApplyCommand(request, token, ignoreExisting);
+        if (request.Type != ProxyControl.Local)
+            throw new UnauthorizedAccessException("Изменение прокси другого узла разрешает координатор PNT.");
+        if (CoordinatorState.Load(db) is null) return await ApplyCommand(request, token, ignoreExisting);
+        var submit = SubmitSettingsOperation ?? throw new IOException("Служба координации изменений PNT недоступна.");
+        var change = new ProxySettingsChange(request.Command!, request.Name, request.Via, ignoreExisting);
+        var result = await submit(ProxyControl.SettingsOperation, JsonSerializer.SerializeToElement(change, App.Json), token);
+        var state = result?.Deserialize<ProxyStatus>(App.Json) ?? throw new IOException("Нет состояния проксирования.");
+        return state with { Rules = (await ApplyCommand(new(ProxyControl.Local, Command: "status"), token, true)).Rules };
+    }
+
+    internal async Task<JsonElement?> ApplyCoordinatedSettings(JsonElement? payload, CancellationToken token)
+    {
+        if (payload?.Deserialize<ProxySettingsChange>(App.Json) is not { } change || !ProxyControl.ChangesSettings(change.Action) ||
+            (change.Action is "enable" or "disable" ? change.Destination is not null || change.Exit is not null :
+                string.IsNullOrWhiteSpace(change.Destination) || string.IsNullOrWhiteSpace(change.Exit)))
+            throw new ArgumentException("Некорректное поручение PNT для прокси.");
+        var status = await ApplyCommand(new(ProxyControl.Local, self, Target: self, Name: change.Destination, Via: change.Exit, Command: change.Action),
+            token, change.IgnoreExisting);
+        if (status.Error is { } error) throw new IOException(error);
+        return JsonSerializer.SerializeToElement(status with { Rules = [] }, App.Json);
+    }
+
+    async Task<ProxyStatus> ApplyCommand(Message request, CancellationToken token, bool ignoreExisting)
     {
         await mutations.WaitAsync(token);
         try
