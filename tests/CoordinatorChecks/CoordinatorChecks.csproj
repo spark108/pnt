@@ -14,6 +14,7 @@
     <Compile Include="CoordinatorAuthorityChecks.cs"/>
     <Compile Include="CoordinatorPartitionEditsChecks.cs"/>
     <Compile Include="CoordinatorPartitionRelayIntegration.cs"/>
+    <Compile Include="CoordinatorRelayPreparationChecks.cs"/>
     <Compile Include="CoordinatorPartitionRankChecks.cs"/>
     <Compile Include="CoordinatorTicketsChecks.cs"/>
     <Compile Include="CoordinatorSettingsChecks.cs"/>

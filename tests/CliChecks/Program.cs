@@ -134,7 +134,16 @@ Require((await Invoke("vpn", "server", "Amsterdam", "split", "on", "invalid")).C
     "VPN split on accepted an unknown mode");
 await Invoke("vpn", "client", "on", "*,-aaaaaaaaaaaaaaaa", "*,-2222222222222222");
 Require(executed is ["vpn", "client", "allow", "*,-aaaaaaaaaaaaaaaa", "*,-2222222222222222"], "VPN on lost the access selectors");
-foreach(var action in new[]{"enable","disable","status"}){await Invoke("node","relay",action);Require(executed!.SequenceEqual(new[]{"node","relay",action}),"Local relay mode command failed");await Invoke("node","relay",action,"target");Require(executed!.Last()=="target","Relay target missing");}
+foreach (var (action, dispatch) in new[] { ("on", "enable"), ("off", "disable"), ("enable", "enable"),
+    ("disable", "disable"), ("status", "status") })
+{
+    await Invoke("node", "relay", action);
+    Require(executed is not null && executed.SequenceEqual(["node", "relay", dispatch]),
+        "Relay without a node ID must target the current node");
+    await Invoke("node", "relay", action, "target");
+    Require(executed is not null && executed.SequenceEqual(["node", "relay", dispatch, "target"]),
+        "The optional relay target did not reach the handler");
+}
 await Invoke("vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*");Require(executed!.SequenceEqual(new[]{"vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*"}),"Client exclusion changed in CLI parser");
 await Invoke("vpn","client","allow","aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb","*,-2222222222222222,-3333333333333333");Require(executed![3].Contains(',')&&executed[4].Contains("-3333333333333333"),"List/exclusion arguments lost");
 nodeHelp=await Invoke("node","--help");

@@ -22,6 +22,7 @@ static class NodeManagement
         if(args.Length>1||action is not ("enable" or "disable" or "status"))throw new ArgumentException("pnt node relay on|off|status [node]");
         var selector=args.FirstOrDefault();
         var node = db.Resolve(selector ?? db.Get("self")!) ?? throw new ArgumentException("Узел не найден.");
+        var coordinated = false;
         if (action != "status")
         {
             var enabled = action == "enable";
@@ -29,19 +30,28 @@ static class NodeManagement
             if (mode == CoordinatorState.Audit) throw new IOException("Изменение реле приостановлено на время холодного перехода PNT.");
             if (mode == CoordinatorState.Ready)
             {
+                coordinated = true;
                 LocalAccess.DemandAdministrator();
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.LocalRelayRequest,
                     Secret: StorageControl.ReadLocalAuthority(App.Dir),
-                    StoreData: JsonSerializer.SerializeToElement(new CoordinatorRelayEdit(node.Id, enabled), App.Json)), TimeSpan.FromSeconds(48));
+                    StoreData: JsonSerializer.SerializeToElement(new CoordinatorRelayEdit(node.Id, enabled), App.Json)), TimeSpan.FromSeconds(120));
                 node = db.Resolve(node.Id) ?? throw new IOException("Узел вышел из действующего состава PNT.");
             }
-            else node = SetRelay(db, selector, enabled);
+            else if (node.Id == db.Get("self")) node = SetRelay(db, selector, enabled);
+            else throw new IOException("Изменение режима реле другого узла требует действующего координатора PNT.");
         }
         CliOutput.Table(["ID","Узел","Транзит"],[[node.Id,node.Name,new(node.RelayEnabled?"включён":"только резерв",node.RelayEnabled?"green":"yellow")]]);
+        if (action == "status" && node.Id == db.Get("self") &&
+            CoordinatorTopology.LocalRelayPreference(db) is { } preference && preference.Enabled != node.RelayEnabled &&
+            CoordinatorState.Load(db)?.Configuration.Revision == preference.Revision)
+            Console.WriteLine($"Сохранённая локальная настройка реле: {(preference.Enabled ? "on" : "off")}. Действующий режим транзита указан в таблице.");
         if (action != "status")
         {
-            var scope = CoordinatorPartitionEdits.Active(db) is null ? "Настройка отправлена кластеру" : "Временная настройка передана узлам связной части";
-            Console.WriteLine(scope + ": " + await App.Broadcast(db, cert) + ". Новые маршруты предпочитают обычные реле; открытые потоки не разрываются.");
+            if (coordinated)
+                Console.WriteLine(CoordinatorPartitionEdits.Active(db) is null ? "Настройка подтверждена координатором PNT."
+                    : "Временная настройка подтверждена координатором связной части PNT.");
+            else
+                Console.WriteLine("Настройка отправлена кластеру: " + await App.Broadcast(db, cert) + ".");
         }
     }
     internal static bool ConfirmReboot(Node target,bool force,TextReader input,TextWriter output)

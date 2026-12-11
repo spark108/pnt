@@ -100,6 +100,8 @@ Use node placement for VMs and containers that run on another PNT node. Each chi
 
 All nodes, including existing members, default to ordinary transit. `node relay off [node]` makes the selected node an **emergency relay**: new routes use it as an intermediate only when no ordinary route can be established. Its own commands and incoming endpoint connections remain available. Without `[node]`, the current node is selected; `*` supports confirmed bulk changes. The setting is persisted and synchronized across the cluster. Cached/discovered routes prefer ordinary relays even if emergency routes have lower latency. Ordinary paths are searched before emergency fallback, and regain preference after recovery. Discovery and synchronization still reach emergency relays; this is a routing preference, not a firewall ban. Existing streams are allowed to finish. `node list` shows a relay column; `node routes` marks emergency transit. Update all members so older software does not ignore the policy.
 
+In a coordinated cluster, a node applies its own relay setting locally and reports the signed result to the coordinator. A request for another node goes to the coordinator, which issues the instruction and checks the target's signed response before publishing its relay state.
+
 ## Remote commands
 
 ```sh

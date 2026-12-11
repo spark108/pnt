@@ -472,7 +472,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 break;
             case CoordinatorTopology.EditRequest:
                 await Peer.Send(stream, Topology is { } topologyEdit && Migration is { } editAuthority
-                    ? topologyEdit.ReceiveEdit(request, editAuthority)
+                    ? await topologyEdit.ReceiveEdit(request, editAuthority, Storage, routing, stop.Token)
+                    : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
+                break;
+            case CoordinatorTopology.RelayReadinessRequest:
+                await Peer.Send(stream, Topology is { } relayPreparation && Migration is { } relayPreparationAuthority
+                    ? relayPreparation.ReceiveRelayPreparation(request, relayPreparationAuthority)
                     : new Message("error", Error: "Координатор не настроен.", RequestId: request.RequestId), stop.Token);
                 break;
             case CoordinatorSettingsRouting.Request:
@@ -665,6 +670,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
                 CoordinatorSettingsRouting.Request or CoordinatorTopology.PartitionSettingsRequest or CoordinatorTopology.PartitionSettingsReport or
                 CoordinatorTickets.RemoteList or CoordinatorTickets.RemoteResolve or CoordinatorTopology.EditRequest or
+                CoordinatorTopology.RelayReadinessRequest or
                 CoordinatorTopology.PartitionRankRequest or CoordinatorTopology.PartitionRankReport or CoordinatorTopology.PartitionRelayRequest or CoordinatorTopology.PartitionRelayScopeRequest or CoordinatorTopology.PartitionRelayReport or
                 CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote or
                 CoordinatorTopology.RolloutCheckRequest or CoordinatorTopology.RolloutStageRequest or CoordinatorTopology.RolloutActivateRequest))
