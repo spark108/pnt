@@ -14,7 +14,18 @@ internal sealed partial class StorageControl : IDisposable
     internal const string Request = "storage-local";
     const string Result = "storage-local-result";
     const string Ready = "storage-local-ready";
+    const string ReportPending = "coordinator-report-pending";
+    const string ReportFailed = "coordinator-report-failed";
     const string Authority = "authority.key";
+    enum AdministrativeAction
+    {
+        VolumeBalance, VolumeAdd, VolumeLimit, VolumeMode, VolumeRemove, VolumeDrain,
+        Reserve, Mount, Unmount, Scrub, GcTemporary, Repair, SyncRestore,
+        AreaCreate, AreaJoin, AreaRemove, NodeAdmit, NodeRevoke, PolicyPriority, PolicySet, PolicyClear
+    }
+
+    static readonly HashSet<string> NodeReportKinds = Enum.GetValues<AdministrativeAction>()
+        .Select(ReportKind).ToHashSet(StringComparer.Ordinal);
     readonly string directory;
     readonly string node;
     readonly X509Certificate2? identity;
@@ -238,10 +249,13 @@ internal sealed partial class StorageControl : IDisposable
             (defaultVolume is not null || files is not null || File.Exists(Path.Combine(directory, "metadata", "storage.db"))); }
     }
 
-    internal async Task Serve(Stream stream, Message request, CancellationToken token, StorageNetwork? network = null)
+    internal async Task Serve(Stream stream, Message request, CancellationToken token, StorageNetwork? network = null,
+        Func<string, JsonElement?, CancellationToken, Task<bool>>? reportOwnOperation = null)
     {
         Message result;
         StorageFrames? download = null;
+        AdministrativeAction? operation = null;
+        JsonElement? scope = null;
         var entered = false;
         try
         {
@@ -250,6 +264,8 @@ internal sealed partial class StorageControl : IDisposable
             var args = request.StoreData?.Deserialize<string[]>(App.Json);
             if (args is not { Length: > 0 and <= 16 } || args.Any(arg => arg is null || arg.Length > 4096))
                 throw new ArgumentException("Недопустимая команда Storage.");
+            operation = AdministrativeOperation(args);
+            if (operation is not null && AuditReadOnly) throw new StorageAuditReadOnlyException();
             var (localBlocks, localFiles) = Enter(token);
             entered = true;
             object value;
@@ -331,6 +347,8 @@ internal sealed partial class StorageControl : IDisposable
                 value = await localFiles.ResolveDistributed(Area(resolveOptions), resolvePath, OptionalId(resolveOptions, "--use"), network, token);
             else value = Execute(localBlocks, localFiles, args, token);
             result = new Message(Result, StoreData: JsonSerializer.SerializeToElement(value, App.Json));
+            if (operation is not null && reportOwnOperation is not null)
+                scope = ReportScope(args, value);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -340,8 +358,76 @@ internal sealed partial class StorageControl : IDisposable
         {
             if (entered) Leave();
         }
+        if (result.Error is null && operation is { } action && reportOwnOperation is not null)
+        {
+            try
+            {
+                if (!await reportOwnOperation(ReportKind(action), scope, token))
+                    result = result with { Name = ReportPending };
+            }
+            catch (Exception) when (!token.IsCancellationRequested)
+            {
+                result = result with { Name = ReportFailed };
+            }
+        }
         if (download is not null) await download.Finish(token);
         await Peer.Send(stream, result, token);
+    }
+
+    static string ReportKind(AdministrativeAction action) => "storage-" + JsonNamingPolicy.KebabCaseLower.ConvertName(action.ToString());
+
+    internal static bool IsNodeReportKind(string kind) => NodeReportKinds.Contains(kind);
+
+    static AdministrativeAction? AdministrativeOperation(string[] args) => args switch
+    {
+        ["volume", "balance", _] => AdministrativeAction.VolumeBalance,
+        ["volume", "add", _, ..] => AdministrativeAction.VolumeAdd,
+        ["volume", "limit", _, _, ..] => AdministrativeAction.VolumeLimit,
+        ["volume", "mode", _, _] => AdministrativeAction.VolumeMode,
+        ["volume", "remove", _, "--confirm"] => AdministrativeAction.VolumeRemove,
+        ["volume", "drain", _, "--confirm"] => AdministrativeAction.VolumeDrain,
+        ["reserve", _] => AdministrativeAction.Reserve,
+        ["mount", "enable", _] => AdministrativeAction.Mount,
+        ["unmount", _] => AdministrativeAction.Unmount,
+        ["scrub"] or ["scrub", "--volume", _] => AdministrativeAction.Scrub,
+        ["gc", "--temporary"] => AdministrativeAction.GcTemporary,
+        ["repair", ..] => AdministrativeAction.Repair,
+        ["sync", "restore", _] => AdministrativeAction.SyncRestore,
+        ["area", "create", _, ..] => AdministrativeAction.AreaCreate,
+        ["area", "join", _, _] => AdministrativeAction.AreaJoin,
+        ["area", "remove", _, "--confirm"] => AdministrativeAction.AreaRemove,
+        ["node", "admit", _, ..] => AdministrativeAction.NodeAdmit,
+        ["node", "revoke", _, ..] => AdministrativeAction.NodeRevoke,
+        ["policy", "priority", _, _, ..] => AdministrativeAction.PolicyPriority,
+        ["policy", "set", _, _, ..] => AdministrativeAction.PolicySet,
+        ["policy", "clear", _, ..] => AdministrativeAction.PolicyClear,
+        _ => null
+    };
+
+    // Report configuration state without exposing result data or local paths.
+    static JsonElement? ReportScope(string[] args, object value)
+    {
+        object? scope = value switch
+        {
+            StorageVolume volume => new { Volume = volume.Id, volume.Mode, volume.Limit, volume.Reserve, volume.SystemReserve },
+            StorageDrain drain => new { drain.Volume, drain.Moved, drain.Remaining, Completed = drain.Remaining == 0 && drain.Error is null },
+            StoragePoolSpace space => new { space.ReservePercent },
+            StorageMountStatus mount => new { mount.Area, mount.Enabled, mount.Mounted },
+            StorageArea area => new { Area = area.Id, area.Policy },
+            _ => args switch
+            {
+                ["volume", "balance", var balance] => new { Mode = balance },
+                ["volume", "remove", var removed, "--confirm"] => new { Volume = Id(removed) },
+                ["scrub", "--volume", var volume] => new { Volume = Id(volume) },
+                ["node", "admit" or "revoke", var member, .. var options] => new
+                {
+                    Node = member.ToLowerInvariant(),
+                    Synchronization = args[1] == "admit" && options.Contains("--sync", StringComparer.Ordinal)
+                },
+                _ => null
+            }
+        };
+        return scope is null ? null : JsonSerializer.SerializeToElement(scope, App.Json);
     }
 
     StorageFileInfo[] ListStorage(StorageFileSystem files, string path, string[] options, CancellationToken token)
@@ -601,7 +687,11 @@ internal sealed partial class StorageControl : IDisposable
             return 0;
         }
         CheckResult(response);
-        var payload = response!.StoreData ?? throw new IOException("Ядро PNT не вернуло данные Storage.");
+        if (response!.Name == ReportPending)
+            Console.Error.WriteLine("Настройка Storage применена локально. Отчёт координатору ожидает отправки.");
+        else if (response.Name == ReportFailed)
+            Console.Error.WriteLine("Настройка Storage применена локально. Сохранить отчёт координатору не удалось.");
+        var payload = response.StoreData ?? throw new IOException("Ядро PNT не вернуло данные Storage.");
         if (args is ["status"] or ["volume", "list"])
         {
             var status = payload.Deserialize<StorageStatus>(App.Json)!;

@@ -62,7 +62,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     {
         nodeOperations = new(db, cert, Migration, routing, ApplyNodeOperation,
             executionTimeout: kind => kind == VpnControl.InstallOperation ? TimeSpan.FromMinutes(32) : TimeSpan.FromMinutes(3),
-            storage: Storage, reportReceived: ReceiveNodeOperationReport,
+            storage: Storage, reportReceived: ReceiveNodeOperationReport, allowLocalReport: StorageControl.IsNodeReportKind,
             fetchDeparture: FetchDeparture);
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
         if (Migration is { } authority)
@@ -366,7 +366,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             }
             else if (request.Type == StorageControl.Request)
             {
-                if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token, storageNetwork);
+                if (Storage is { } storage) await storage.Serve(peer.Stream, request, stop.Token, storageNetwork,
+                    nodeOperations is { } administration ? administration.ReportLocal : null);
                 else await Peer.Send(peer.Stream, new Message("error", Error: "Локальное хранилище PNT недоступно."));
             }
             else if (request.Type == ProxyControl.Local)

@@ -45,7 +45,7 @@ internal sealed class StorageMounts(StorageControl core, StorageNetwork network,
         try
         {
             if (stopped) throw new IOException("Служба монтирования PNT Storage остановлена.");
-            var area = core.UseFiles(files => files.SetMount(name, enabled), token);
+            var area = core.UseFiles(files => files.UserMutation(() => files.SetMount(name, enabled)), token);
             if (enabled) Refresh(token);
             else Unmount(area.Id);
             return Status(area, enabled);

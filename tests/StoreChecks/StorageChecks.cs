@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace Pnt;
 
@@ -109,6 +110,7 @@ static class StorageChecks
         }
         await CheckDefaultVolume(root);
         await CheckAuditFreeze(root);
+        await CheckAdministrativeReports(root);
         await CheckPinnedEvacuation(root);
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         await CheckFileCoverage(root);
@@ -632,6 +634,71 @@ static class StorageChecks
         using var restarted = new StorageBlockStore(metadata, mount, "balance", 0);
         Require(restarted.BalanceMode() == "priority", "The local balance mode was lost on restart.");
         Console.WriteLine("PASS: local volume affinity, free-space balancing, deduplication and file reservations.");
+    }
+
+    static async Task CheckAdministrativeReports(string root)
+    {
+        var data = Directory.CreateDirectory(Path.Combine(root, "report-data")).FullName;
+        var installation = Directory.CreateDirectory(Path.Combine(root, "report-installation")).FullName;
+        var volume = Directory.CreateDirectory(Path.Combine(root, "private-volume-path")).FullName;
+        var frozen = false;
+        using var core = new StorageControl(data, "aaaaaaaaaaaaaaaa", installationDirectory: installation, auditReadOnly: () => frozen);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var authority = StorageControl.ReadLocalAuthority(data);
+        var operations = new List<(string Kind, JsonElement? Scope)>();
+        Task<bool> Report(string kind, JsonElement? scope, CancellationToken cancellation)
+        {
+            Require(StorageControl.IsNodeReportKind(kind) && !StorageControl.IsNodeReportKind("storage-unknown"),
+                "The Storage report allowlist differs from CLI mutations.");
+            if (kind == "storage-area-create")
+                Require(core.UseFiles(files => files.Area("reports").Id, cancellation) == scope?.GetProperty("area").GetGuid(),
+                    "The Storage area was reported before local application.");
+            operations.Add((kind, scope));
+            if (kind == "storage-reserve") throw new IOException("Injected report persistence failure.");
+            return Task.FromResult(false);
+        }
+
+        async Task<Message> Execute(string? credential, params string[] args)
+        {
+            using var stream = new MemoryStream();
+            await core.Serve(stream, new Message(StorageControl.Request, Secret: credential,
+                StoreData: JsonSerializer.SerializeToElement(args, App.Json)), token, reportOwnOperation: Report);
+            stream.Position = 0;
+            return await Peer.Read(stream, token) ?? throw new IOException("Storage did not return a result.");
+        }
+
+        var created = await Execute(authority, "area", "create", "reports");
+        Require(created is { Error: null, Name: "coordinator-report-pending" } && operations.Single().Kind == "storage-area-create",
+            "A local Storage change lost its result or pending report state.");
+        var added = await Execute(authority, "volume", "add", volume);
+        var volumeReport = operations.Last();
+        Require(added.Error is null && volumeReport.Kind == "storage-volume-add" &&
+            volumeReport.Scope?.GetProperty("volume").GetGuid() == added.StoreData?.GetProperty("id").GetGuid() &&
+            volumeReport.Scope?.GetRawText().Contains("private-volume-path", StringComparison.Ordinal) == false,
+            "The report missed the affected volume or disclosed its private path.");
+        var reserve = await Execute(authority, "reserve", "25");
+        Require(reserve is { Error: null, Name: "coordinator-report-failed" } &&
+            (await Execute(authority, "reserve")).StoreData?.GetProperty("reservePercent").GetInt32() == 25,
+            "A report failure masked the applied local Storage reserve.");
+        const string peer = "bbbbbbbbbbbbbbbb";
+        Require((await Execute(authority, "node", "admit", peer, "--area", "reports", "--sync")).Error is null &&
+            operations.Last().Kind == "storage-node-admit" && operations.Last().Scope?.GetProperty("node").GetString() == peer,
+            "Local Storage authorization was not reported for the granted peer.");
+
+        var administrativeCount = operations.Count;
+        Require((await Execute(authority, "mkdir", "/ordinary")).Error is null &&
+            (await Execute(authority, "gc", "--dry-run")).Error is null &&
+            (await Execute(null, "reserve", "10")).Error is not null &&
+            (await Execute(authority, "reserve", "invalid")).Error is not null,
+            "Ordinary or unauthorized Storage operations changed behavior.");
+        core.ChangeAuditState(() => frozen = true);
+        Require((await Execute(authority, "reserve", "10")).Error == new StorageAuditReadOnlyException().Message &&
+            (await Execute(authority, "mount", "enable", "general")).Error == new StorageAuditReadOnlyException().Message &&
+            (await Execute(authority, "reserve")).StoreData?.GetProperty("reservePercent").GetInt32() == 25 &&
+            operations.Count == administrativeCount,
+            "Read-only, rejected or ordinary Storage commands produced an administrative report.");
+        Console.WriteLine("PASS: Storage reports after local application, redacts private paths and preserves results when delivery is pending or fails.");
     }
 
     static async Task CheckAuditFreeze(string root)
