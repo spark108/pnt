@@ -69,11 +69,11 @@ pnt node reject <new-node-id>
 pnt node list
 pnt node list <source-node>
 pnt node list --tap
-pnt node list --tap -v
+pnt node list --tap -v -p
 pnt node list -t -i
 pnt node routes [node]
-pnt node relay enable [node]
-pnt node relay disable [node]
+pnt node relay on [node]
+pnt node relay off [node]
 pnt node relay status [node]
 pnt node parent set <parent> [child]
 pnt node parent clear [child]
@@ -90,7 +90,7 @@ pnt node <id> reboot -f
 
 Verify identities/certificates before approval. Bootstrap uses trust on first use: compare the pinned certificate from `node status` through a trusted channel. Pending requests expire after ten minutes. Invitations are available under `pnt node invite`.
 
-`pnt node list -v` adds the PNT version to either view, including in interactive mode. An em dash indicates that the node has yet to report its version.
+`pnt node list -v` adds the PNT version to either view, including in interactive mode. An em dash indicates that the node has yet to report its version. `pnt node list -p` adds priority as the first column in either view. The list orders branches and siblings from highest to lowest priority and places children beneath their parent.
 
 A NAT node needs outbound access to a known member, without inbound port mapping. There is no public rendezvous service or UDP hole punching. Confirmed direct paths take priority; alternatives consider NAT transit, latency and stability.
 
@@ -98,7 +98,7 @@ The default node list shows transport IPs, PNT RTT, and intermediate hops. The `
 
 Use node placement for VMs and containers that run on another PNT node. Each child has one parent. The cluster synchronizes placement, rejects cycles when assigning a parent, and shows children directly under their parent in both node list views. RTT remains measured. An omitted child or parent argument selects the current node. In a wave, a participating host updates before its guests. Each guest also requires recent confirmation from its participating ancestors. The initiator has already updated when it announces the wave. Launch the wave from the host or an independent node to update a whole placement tree in host-first order. Changes to placement take effect in the next wave.
 
-All nodes, including existing members, default to ordinary transit. `node relay disable [node]` makes the selected node an **emergency relay**: new routes use it as an intermediate only when no ordinary route can be established. Its own commands and incoming endpoint connections remain available. Without `[node]`, the current node is selected; `*` supports confirmed bulk changes. The setting is persisted and synchronized across the cluster. Cached/discovered routes prefer ordinary relays even if emergency routes have lower latency. Ordinary paths are searched before emergency fallback, and regain preference after recovery. Discovery and synchronization still reach emergency relays; this is a routing preference, not a firewall ban. Existing streams are allowed to finish. `node list` shows a relay column; `node routes` marks emergency transit. Update all members so older software does not ignore the policy.
+All nodes, including existing members, default to ordinary transit. `node relay off [node]` makes the selected node an **emergency relay**: new routes use it as an intermediate only when no ordinary route can be established. Its own commands and incoming endpoint connections remain available. Without `[node]`, the current node is selected; `*` supports confirmed bulk changes. The setting is persisted and synchronized across the cluster. Cached/discovered routes prefer ordinary relays even if emergency routes have lower latency. Ordinary paths are searched before emergency fallback, and regain preference after recovery. Discovery and synchronization still reach emergency relays; this is a routing preference, not a firewall ban. Existing streams are allowed to finish. `node list` shows a relay column; `node routes` marks emergency transit. Update all members so older software does not ignore the policy.
 
 ## Remote commands
 
@@ -122,12 +122,12 @@ On Linux, a directly launched `bash` uses `~/.pnt_bash_history` in the service a
 Quote `*` in Unix shells to prevent filename expansion:
 
 ```sh
-pnt vpn client allow '*' node-name
-pnt vpn client allow '*' '*'
-pnt vpn client allow '*,-<client_id>' '*'
-pnt vpn client allow '<client_id>,<client2_id>' '*,-<node_id>,-<node2_id>'
+pnt vpn client on '*' node-name
+pnt vpn client on '*' '*'
+pnt vpn client on '*,-<client_id>' '*'
+pnt vpn client on '<client_id>,<client2_id>' '*,-<node_id>,-<node2_id>'
 pnt vpn client create NewClient --servers '*' --out=/tratsuk.pnt
-pnt vpn client deny '*' node-name
+pnt vpn client off '*' node-name
 pnt vpn client unbind '*'
 pnt sh '*' 'hostname'
 pnt node '*' reboot
@@ -137,7 +137,7 @@ A comma joins explicit IDs/names; `*` selects the available set; `-id` excludes 
 
 PNT shows selected objects and operation count, then requires interactive **Y/N** confirmation. Only `Y` proceeds. `N`, empty input and EOF cancel before tasks run. Redirected stdin cannot confirm a selection; there is no bypass flag.
 
-- Multiple selectors form all combinations. `allow '*' '*'` grants each active client every registered VPN server. `--servers '*'` creates one client with that list, without subscribing to future nodes.
+- Multiple selectors form all combinations. `on '*' '*'` grants each active client every registered VPN server. `--servers '*'` creates one client with that list, without subscribing to future nodes.
 - General selectors include active members, including temporarily unreachable ones. Removed nodes/revoked clients are excluded. VPN-server operations select registered VPN nodes; `vpn status '*'` and `vpn server install '*'` select Linux nodes.
 - `node kick '*'`, `node remove '*'` and `node routes '*'` exclude the current node. `node accept '*'` / `reject '*'` select pending requests. Reboot handles the current node last with the common Y/N confirmation.
 - Selection is fixed before confirmation. Tasks/output run sequentially; failures are reported, remaining tasks continue, and any failure produces a nonzero exit code.
@@ -166,8 +166,8 @@ pnt vpn client rename alice NewName
 pnt vpn client show alice
 pnt vpn client get alice
 pnt vpn client get alice --out=alice-copy.pnt
-pnt vpn client allow alice vpn-2
-pnt vpn client deny alice vpn-2
+pnt vpn client on alice vpn-2
+pnt vpn client off alice vpn-2
 pnt vpn client handshake alice [node]
 pnt vpn client unbind <client-id>
 pnt vpn client revoke alice
@@ -195,20 +195,20 @@ pnt forward add --listen edge-1:8443 --via exit-1 --to 192.0.2.50:443
 pnt forward list
 pnt forward show <id>
 pnt forward remove <id>
-pnt web enable
-pnt web disable
+pnt web on
+pnt web off
 ```
 
 TCP streams travel through PNT routes to a node or an external IP reached from the exit. The web interface also selects entry/exit addresses and interfaces. UDP forwarding and a general L3 network are not implemented.
 
-`web enable` asks for a password and synchronizes settings across the cluster. Open `https://<node-ip>:8016/`, username `admin`; disabling clears the password. A generated certificate is used. The full-window globe shows geolocated nodes, direct links/latency, VPN markers and selected routes. Locations support manual overrides. A collapsible sidebar, node rename/properties menus and a forwarding page provide management.
+`web on` asks for a password and synchronizes settings across the cluster. Open `https://<node-ip>:8016/`, username `admin`; disabling clears the password. A generated certificate is used. The full-window globe shows geolocated nodes, direct links/latency, VPN markers and selected routes. Locations support manual overrides. A collapsible sidebar, node rename/properties menus and a forwarding page provide management.
 
 ```sh
 pnt cesium token
 pnt cesium add <asset-id> [name]
 pnt cesium list
-pnt cesium enable <asset-id>
-pnt cesium disable <asset-id>
+pnt cesium on <asset-id>
+pnt cesium off <asset-id>
 pnt cesium remove <asset-id>
 pnt cesium status
 ```
@@ -222,9 +222,9 @@ The optional [TAP transport](TAP.md) adds a private Ethernet segment between clu
 ## Cluster file access over FTPS
 
 ```sh
-pnt ftp enable
+pnt ftp on
 pnt ftp status
-pnt ftp disable
+pnt ftp off
 ```
 
 Enable/disable settings propagate to all members, including newly enrolled nodes. Offline members apply changes after synchronization. The gateway runs inside the PNT service, without a separate FTP server. Update all participating nodes before enabling it.
@@ -288,7 +288,7 @@ Back up the database, certificate and VPN state together. Keep identities unique
 
 ```sh
 pnt --help
-pnt vpn client allow --help
+pnt vpn client on --help
 pnt help forward add
 dotnet build -c Release
 dotnet run --project tests/CliChecks -c Release

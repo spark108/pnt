@@ -31,6 +31,6 @@ static class FtpControl
             Console.WriteLine("SHA-256 сертификата этого узла: "+Certificate.Fingerprint(cert));
             Console.WriteLine("Состояние слушателя: "+(db.Get("ftp_listener")??"ещё не объявлено службой")+" (обновлено: "+(db.Get("ftp_listener_time")??"—")+").");
         }
-        else throw new ArgumentException("pnt ftp enable|disable|status");
+        else throw new ArgumentException("pnt ftp on|off|status");
     }
 }

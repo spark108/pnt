@@ -47,7 +47,8 @@ static class CommandLine
             groups[path] = command;
         }
         void Leaf(string path, string description, (string Name, string Description)[]? parameters = null,
-            (string Name, string Description, bool Required)[]? options = null, string[]? flags = null, string? dispatch = null, bool hidden = false)
+            (string Name, string Description, bool Required)[]? options = null, string[]? flags = null,
+            string? dispatch = null, bool hidden = false, string? legacy = null)
         {
             var split = path.LastIndexOf(' ');
             var parent = split < 0 ? "" : path[..split];
@@ -131,7 +132,7 @@ static class CommandLine
             });
             command.SetAction(async (result, cancellation) =>
             {
-                var values = (dispatch ?? path).Split(' ').ToList();
+                var values = (dispatch ?? legacy ?? path).Split(' ').ToList();
                 if (scopedProxyGroup) values.Insert(2, result.GetValue(proxyGroupName)!);
                 foreach (var argument in arguments)
                 {
@@ -146,6 +147,7 @@ static class CommandLine
             });
             command.Hidden = hidden;
             groups[parent].Subcommands.Add(command);
+            if (legacy is not null) Leaf(legacy, description, parameters, options, flags, dispatch, hidden: true);
         }
         Group("node", "Узлы, подключение и управление кластером.");
         groups["node"].Arguments.Add(nodeTarget);
@@ -169,8 +171,8 @@ static class CommandLine
         Leaf("node list", "Показать узлы по приоритету, пинг и транспортные маршруты.", [("from?", "ID или имя узла, от лица которого показать пинг.")], flags:["--tap","--interactive","--version","--priority"], dispatch:"nodes", hidden:!clustered);
         Leaf("node routes", "Показать основные и резервные маршруты.", [("node?", "ID, имя или IP конечного узла.")], dispatch:"routes", hidden:!clustered);
         Group("node relay", "Участие узла в транзите; выключенный транзит используется только как резерв.");groups["node relay"].Hidden=!clustered;
-        Leaf("node relay enable", "Включить обычный транзит (по умолчанию у всех узлов).",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
-        Leaf("node relay disable", "Использовать узел для транзита только при отсутствии обычного маршрута.",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
+        Leaf("node relay on", "Включить обычный транзит (по умолчанию у всех узлов).",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered, legacy:"node relay enable");
+        Leaf("node relay off", "Использовать узел для транзита только при отсутствии обычного маршрута.",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered, legacy:"node relay disable");
         Leaf("node relay status", "Показать режим транзита узла.",[("node?","Узел; по умолчанию текущий. * выбирает все узлы с подтверждением Y/N.")],hidden:!clustered);
         Group("node parent", "Родительский узел размещения."); groups["node parent"].Hidden = !clustered;
         Leaf("node parent set", "Назначить родительский узел.", [("parent", "ID, имя или IP родителя."), ("child?", "Дочерний узел. По умолчанию текущий.")], hidden:!clustered);
@@ -363,8 +365,8 @@ static class CommandLine
             [("destination", "Домен, маска *.example.com, IP, подсеть CIDR или «Group: имя»."), ("node_id", "Узел выхода.")], dispatch: "proxy priority-down");
         Leaf("proxy list", "Показать сохранённые правила.", [("target_node_id?", "Узел применения правила. По умолчанию текущий.")],
             options: [("--out", "Показать правила только для указанного узла выхода.", false)]);
-        Leaf("proxy enable", "Включить проксирование на текущем узле.");
-        Leaf("proxy disable", "Выключить проксирование, сохранив правила.");
+        Leaf("proxy on", "Включить проксирование на текущем узле.", legacy:"proxy enable");
+        Leaf("proxy off", "Выключить проксирование, сохранив правила.", legacy:"proxy disable");
         Leaf("proxy status", "Показать состояние проксирования на текущем узле.");
         Leaf("proxy trace", "Показать события проксирования в реальном времени.");
         Group("proxy dns", "Интеграция DNS прокси с локальным резолвером.");
@@ -395,18 +397,18 @@ static class CommandLine
         Leaf("tap map", "Получить карту TAP-адресов и последнее изменение в JSON.", flags: ["--json"]);
         Leaf("tap watch", "Наблюдать подтверждённые смены TAP-адреса в JSON Lines.", [("id?", "ID узла. По умолчанию текущий узел.")]);
         Leaf("tap restart", "Перезапустить TAP на текущем узле.");
-        Leaf("tap enable", "Включить TAP или сменить его подсеть без смены номеров узлов.", options: [("--subnet", "IPv4-подсеть /24. По умолчанию последняя сохранённая или 37.0.0.0/24.", false)]);
-        Leaf("tap disable", "Выключить TAP, сохранив адресацию.");
-        Leaf("ftp enable", "Включить FTPS на всех узлах: TCP 440, пассивный диапазон 44100–44131.");
-        Leaf("ftp disable", "Выключить FTPS на всех узлах и закрыть сеансы.");
+        Leaf("tap on", "Включить TAP или сменить его подсеть без смены номеров узлов.", options: [("--subnet", "IPv4-подсеть /24. По умолчанию последняя сохранённая или 37.0.0.0/24.", false)], legacy:"tap enable");
+        Leaf("tap off", "Выключить TAP, сохранив адресацию.", legacy:"tap disable");
+        Leaf("ftp on", "Включить FTPS на всех узлах: TCP 440, пассивный диапазон 44100–44131.", legacy:"ftp enable");
+        Leaf("ftp off", "Выключить FTPS на всех узлах и закрыть сеансы.", legacy:"ftp disable");
         Leaf("ftp status", "Показать настройки FTPS и сертификат текущего узла.");
         Group("web", "Веб-интерфейс всех узлов кластера.");
         Group("cesium", "Датасеты Cesium ion на глобусе.");
         Leaf("cesium token", "Сохранить токен Cesium ion; без аргумента — скрытый ввод. clear удаляет токен.", [("token?", "Токен Cesium ion либо clear.")]);
         Leaf("cesium add", "Подключить датасет по ID Cesium ion.", [("id", "Числовой ID ассета."),("name?", "Отображаемое имя.")]);
         Leaf("cesium remove", "Удалить датасет с глобуса.", [("id", "ID ассета.")]);
-        Leaf("cesium enable", "Включить датасет.", [("id", "ID ассета.")]);
-        Leaf("cesium disable", "Выключить датасет.", [("id", "ID ассета.")]);
+        Leaf("cesium on", "Включить датасет.", [("id", "ID ассета.")], legacy:"cesium enable");
+        Leaf("cesium off", "Выключить датасет.", [("id", "ID ассета.")], legacy:"cesium disable");
         Leaf("cesium list", "Показать подключённые датасеты.");
         Leaf("cesium status", "Показать состояние настройки Cesium без токена.");
         Group("vpn", "VPN-серверы и доступ клиентов.");
@@ -425,8 +427,8 @@ static class CommandLine
              ("--package", "Путь к готовому комплекту для удалённой установки.", false)]);
         Leaf("update", "Отправить координатору заявку на обновление PNT.", flags: ["--check"]);
         Leaf("serve", "Запустить фоновую службу узла.");
-        Leaf("web enable", "Включить веб-интерфейс на порту 8016. Пароль запрашивается отдельно.");
-        Leaf("web disable", "Отключить веб-интерфейс и сбросить пароль.");
+        Leaf("web on", "Включить веб-интерфейс на порту 8016. Пароль запрашивается отдельно.", legacy:"web enable");
+        Leaf("web off", "Отключить веб-интерфейс и сбросить пароль.", legacy:"web disable");
         Leaf("forward add", "Создать проброс TCP-порта.", options:
         [
             ("--listen", "Узел входа и порт: <node>:<port> или *:<port>.", true),
@@ -451,9 +453,11 @@ static class CommandLine
                 if (result.GetValue(splitTarget) is not null) result.AddError("Сервер перед подкомандой указывается только для split.");
             });
         Group("vpn server split", "Политика раздельного туннелирования: pnt vpn server <server> split <команда>.");
-        foreach (var action in new[] { "enable", "disable", "set", "add", "remove", "show" })
+        foreach (var (name, action) in new (string Name, string Action)[]
+            { ("on", "enable"), ("off", "disable"), ("set", "set"), ("add", "add"), ("remove", "remove"),
+              ("show", "show"), ("enable", "enable"), ("disable", "disable") })
         {
-            var command = new Command(action, action switch
+            var command = new Command(name, action switch
             {
                 "enable" => "Включить выбранный режим.",
                 "disable" => "Отключить политику, сохранив список.",
@@ -461,7 +465,7 @@ static class CommandLine
                 "add" => "Добавить адреса в список.",
                 "remove" => "Удалить точные записи из списка.",
                 _ => "Показать режим и список адресов."
-            });
+            }) { Hidden = name is "enable" or "disable" };
             var mode = action == "enable" ? new Argument<string>("mode")
             {
                 Arity = ArgumentArity.ExactlyOne,
@@ -492,8 +496,8 @@ static class CommandLine
         Leaf("vpn client list", "Показать VPN-клиентов и состояние доступа.");
         Leaf("vpn client rename", "Переименовать VPN-клиента, сохранив его идентичность и права.", [("client", "ID или имя клиента."),("new_name", "Новое уникальное имя клиента.")]);
         Leaf("vpn client show", "Показать свойства и права клиента.", [("client", "ID или имя клиента.")]);
-        Leaf("vpn client allow", "Разрешить клиентам VPN-серверы. Селекторы требуют Y/N.", [("client", "ID/имя, список через запятую или *,-client_id."), ("node", "VPN-серверы: ID/имя, список или *,-node_id,-node2_id.")]);
-        Leaf("vpn client deny", "Запретить клиенту VPN-сервер.", [("client", "ID или имя клиента."), ("node", "ID или имя сервера.")]);
+        Leaf("vpn client on", "Разрешить клиентам VPN-серверы. Селекторы требуют Y/N.", [("client", "ID/имя, список через запятую или *,-client_id."), ("node", "VPN-серверы: ID/имя, список или *,-node_id,-node2_id.")], legacy:"vpn client allow");
+        Leaf("vpn client off", "Запретить клиенту VPN-сервер.", [("client", "ID или имя клиента."), ("node", "ID или имя сервера.")], legacy:"vpn client deny");
         Leaf("vpn client unbind", "Сбросить привязку устройства; следующее подключение привяжет новое устройство.", [("client", "ID клиента.")]);
         Leaf("vpn client revoke", "Отозвать доступ клиента ко всем серверам.", [("client", "ID или имя клиента.")]);
         Leaf("vpn client handshake", "Показать рукопожатие и счётчики трафика клиента.", [("client", "ID или имя клиента."), ("node?", "Проверять только указанный сервер.")]);

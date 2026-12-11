@@ -214,7 +214,7 @@ static class VpnControl
                 }
                 CliOutput.Table(["Сервер","Рукопожатие (UTC)","Принято","Отправлено"],handshakeRows);
                 break;
-            default:throw new ArgumentException("Неверная команда. pnt vpn status|start|stop|restart; pnt vpn server install|rename|list|status|remove; pnt vpn client create|get|unbind|list|show|rename|allow|deny|revoke|handshake");
+            default:throw new ArgumentException("Неверная команда. pnt vpn status|start|stop|restart; pnt vpn server install|rename|list|status|remove; pnt vpn client create|get|unbind|list|show|rename|on|off|revoke|handshake");
         }
     }
     static async Task ServerStatus(Store db,X509Certificate2 cert,Node target)

@@ -19,7 +19,7 @@ static class NodeManagement
     internal static async Task Relay(Store db,X509Certificate2 cert,string action,string[] args)
     {
         if(!Active(db))throw new IOException("Узел не состоит в активном кластере.");
-        if(args.Length>1||action is not ("enable" or "disable" or "status"))throw new ArgumentException("pnt node relay enable|disable|status [node]");
+        if(args.Length>1||action is not ("enable" or "disable" or "status"))throw new ArgumentException("pnt node relay on|off|status [node]");
         var selector=args.FirstOrDefault();
         var node = db.Resolve(selector ?? db.Get("self")!) ?? throw new ArgumentException("Узел не найден.");
         if (action != "status")

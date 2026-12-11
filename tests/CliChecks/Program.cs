@@ -101,6 +101,39 @@ Require((await Invoke("node","init")).Code!=0&&executed is null,"Init accepted a
 var freshRoot=root;
 var memberRoot=CommandLine.Build(args=>{executed=args;return Task.FromResult(17);},clustered:true);
 root=memberRoot;
+foreach (var (group, beforeOn, beforeOff, parameters) in new (string[], string, string, string[])[]
+{
+    (["node", "relay"], "enable", "disable", ["target"]),
+    (["proxy"], "enable", "disable", []),
+    (["tap"], "enable", "disable", []),
+    (["ftp"], "enable", "disable", []),
+    (["web"], "enable", "disable", []),
+    (["cesium"], "enable", "disable", ["123"]),
+    (["vpn", "client"], "allow", "deny", ["client", "target"]),
+    (["vpn", "server", "Amsterdam", "split"], "enable", "disable", [])
+})
+{
+    var help = await Invoke([.. group, "--help"]);
+    var tokens = help.Output.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+    Require(help.Code == 0 && executed is null && tokens.Contains("on") && tokens.Contains("off") &&
+        !tokens.Contains(beforeOn) && !tokens.Contains(beforeOff), "Help must show on/off and hide compatibility commands: " + string.Join(' ', group));
+
+    var onParameters = group[^1] == "split" ? new[] { "only-listed" } : parameters;
+    foreach (var (entry, original, suffix) in new[] { ("on", beforeOn, onParameters), ("off", beforeOff, parameters),
+        (beforeOn, beforeOn, onParameters), (beforeOff, beforeOff, parameters) })
+    {
+        await Invoke([.. group, entry, .. suffix]);
+        Require(executed is not null && executed.SequenceEqual([.. group, original, .. suffix]),
+            "Toggle dispatch changed the existing action or its operands: " + string.Join(' ', group) + " " + entry);
+    }
+}
+await Invoke("tap", "on", "--subnet", "10.234.42.0/24");
+Require(executed is ["tap", "enable", "--subnet", "10.234.42.0/24"], "TAP on lost the optional subnet");
+Require((await Invoke("tap", "off", "--subnet", "10.234.42.0/24")).Code != 17 && executed is null, "TAP off accepted a subnet");
+Require((await Invoke("vpn", "server", "Amsterdam", "split", "on", "invalid")).Code != 17 && executed is null,
+    "VPN split on accepted an unknown mode");
+await Invoke("vpn", "client", "on", "*,-aaaaaaaaaaaaaaaa", "*,-2222222222222222");
+Require(executed is ["vpn", "client", "allow", "*,-aaaaaaaaaaaaaaaa", "*,-2222222222222222"], "VPN on lost the access selectors");
 foreach(var action in new[]{"enable","disable","status"}){await Invoke("node","relay",action);Require(executed!.SequenceEqual(new[]{"node","relay",action}),"Local relay mode command failed");await Invoke("node","relay",action,"target");Require(executed!.Last()=="target","Relay target missing");}
 await Invoke("vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*");Require(executed!.SequenceEqual(new[]{"vpn","client","allow","*,-aaaaaaaaaaaaaaaa","*"}),"Client exclusion changed in CLI parser");
 await Invoke("vpn","client","allow","aaaaaaaaaaaaaaaa,bbbbbbbbbbbbbbbb","*,-2222222222222222,-3333333333333333");Require(executed![3].Contains(',')&&executed[4].Contains("-3333333333333333"),"List/exclusion arguments lost");

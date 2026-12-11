@@ -23,8 +23,8 @@ PNT installs AmneziaWG when needed or attaches an existing selected configuratio
 pnt vpn client create alice --servers node-name,another-node --out alice.pnt
 pnt vpn client list
 pnt vpn client show alice
-pnt vpn client allow alice another-node
-pnt vpn client deny alice another-node
+pnt vpn client on alice another-node
+pnt vpn client off alice another-node
 pnt vpn client handshake alice
 pnt vpn client handshake alice node-name
 pnt vpn client revoke alice

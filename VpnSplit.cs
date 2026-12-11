@@ -75,7 +75,7 @@ static class VpnSplit
         }
         if (targets.Length > 256) throw new ArgumentException("В списке допускается до 256 записей.");
         if (mode is not null && targets.Length == 0)
-            throw new ArgumentException("Для активной политики нужен хотя бы один адрес. Чтобы очистить список, сначала выполните split disable.");
+            throw new ArgumentException("Для активной политики нужен хотя бы один адрес. Чтобы очистить список, сначала выполните split off.");
         return new(mode, targets, Math.Max(App.Now, (previous?.Version ?? 0) + 1), Guid.NewGuid().ToString("N"));
     }
 

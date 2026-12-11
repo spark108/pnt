@@ -70,7 +70,7 @@ static class CesiumControl
                 CliOutput.Table(["ID","Название","Тип","Состояние"],(db.Cesium()?.Assets??[]).Select(a=>new CliCell[]{a.Id.ToString(),a.Name,a.Type,new(a.Enabled?"включён":"выключен",a.Enabled?"green":"grey")}));break;
             case ["status"]:
                 var config=db.Cesium();Console.WriteLine("Токен: "+(string.IsNullOrEmpty(config?.Token)?"не задан":"настроен"));Console.WriteLine("Датасетов: "+(config?.Assets.Length??0));break;
-            default:throw new ArgumentException("pnt cesium token [токен|clear]; add <ID> [имя]; remove|enable|disable <ID>; list; status");
+            default:throw new ArgumentException("pnt cesium token [токен|clear]; add <ID> [имя]; remove|on|off <ID>; list; status");
         }
     }
 }
