@@ -473,6 +473,23 @@ sealed partial class Store : IDisposable
             Upsert(c, "nodes", value.Id, value.Version, JsonSerializer.Serialize(value, App.Json));
         });
     }
+
+    internal Node ChangeOwnNode(Func<Node, Node> change)
+    {
+        if (remote is not null) throw new UnauthorizedAccessException("Локальное состояние узла меняет служба PNT.");
+        return Write(connection =>
+        {
+            if (Get("left") == "1" || Self() is not { Removed: false } current || CoordinatorRevocations.Contains(this, current))
+                throw new UnauthorizedAccessException("Узел не состоит в активном кластере PNT.");
+            var next = change(current);
+            if (next.Id != current.Id || next.Cert != current.Cert || next.Removed != current.Removed || next.RelayEnabled != current.RelayEnabled)
+                throw new UnauthorizedAccessException("Операция не может менять подписанные свойства участника PNT.");
+            if (next == current) return current;
+            next = next with { Version = Math.Max(App.Now, current.Version + 1) };
+            Upsert(connection, "nodes", current.Id, next.Version, JsonSerializer.Serialize(next, App.Json));
+            return next;
+        });
+    }
     public void Put(Rule value)
     {
         if (remote is not null) { remote.Call(nameof(Rule), value); return; }

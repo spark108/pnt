@@ -115,6 +115,8 @@ sealed partial class Store
                 var key = Arg<string>(0);
                 if (key == CoordinatorEnrollment.BootstrapKey)
                     throw new UnauthorizedAccessException("Закрепление сертификата координатора требует локальных прав администратора PNT.");
+                if (key == ProxyControl.StateKey && CoordinatorState.Load(this) is not null)
+                    throw new UnauthorizedAccessException("Настройку прокси меняет операция управления узлом PNT.");
                 Set(key, Arg<string>(1));
                 break;
             case nameof(ReplaceRoutes):
@@ -134,7 +136,11 @@ sealed partial class Store
             case nameof(RemoveFtpUpload): RemoveFtpUpload(Arg<string>(0)); break;
             case nameof(PutCesium): PutCesium(Arg<CesiumConfig>(0)); break;
             case nameof(PutWeb): PutWeb(Arg<WebConfig>(0)); break;
-            case nameof(Node): Put(Arg<Node>(0)); break;
+            case nameof(Node):
+                if (CoordinatorState.Load(this) is not null)
+                    throw new UnauthorizedAccessException("Состояние подписанного узла меняется через операции управления PNT.");
+                Put(Arg<Node>(0));
+                break;
             case nameof(Rule): Put(Arg<Rule>(0)); break;
             case nameof(Nodes): return Nodes();
             case nameof(NodePlacements): return NodePlacements();

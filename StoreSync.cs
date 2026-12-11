@@ -12,6 +12,7 @@ sealed partial class Store
             using var batch = new SyncBatch(connection);
             var nodes = batch.Read<Node>("nodes").ToDictionary(n => n.Id);
             var roster = CoordinatorState.Load(this)?.Configuration.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
+            var self = batch.Scalar("SELECT v FROM meta WHERE k='self'") as string;
             foreach (var incoming in message.Nodes ?? [])
             {
                 token.ThrowIfCancellationRequested();
@@ -25,6 +26,9 @@ sealed partial class Store
                     if (old is null || incoming.Removed != old.Removed ||
                         !roster.TryGetValue(incoming.Id, out var member) || member.Fingerprint != incoming.Cert) continue;
                     value = incoming with { RelayEnabled = member.RelayEnabled ?? old.RelayEnabled };
+                    if (incoming.Id == self)
+                        value = value with { Name = old.Name, Location = old.Location, Updating = old.Updating,
+                            UpdatingSince = old.UpdatingSince, SupportsCoordinatedDeparture = old.SupportsCoordinatedDeparture };
                 }
                 if (old?.Removed == true && !value.Removed) continue;
                 if (old?.Removed == false && value.Removed && value.Version <= old.Version) value = value with { Version = old.Version + 1 };
@@ -87,7 +91,6 @@ sealed partial class Store
             }
             foreach (var report in message.Links ?? []) Link(report);
             var traffic = batch.Times("link_traffic");
-            var self = batch.Scalar("SELECT v FROM meta WHERE k='self'") as string;
             foreach (var report in message.Traffic ?? [])
             {
                 if (report.Source == self || report.Source == report.Target || !Known(report.Source) || !Known(report.Target) ||

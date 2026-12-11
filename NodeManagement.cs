@@ -5,7 +5,13 @@ namespace Pnt;
 
 static class NodeManagement
 {
-    static readonly SemaphoreSlim rebootGate=new(1,1);
+    internal const string RebootOperation = "node-reboot";
+    internal const string LeaveOperation = "node-leave";
+    internal const string PruneOperation = "node-prune";
+    internal const string NameOperation = "node-name";
+    internal const string MaintenanceOperation = "node-maintenance";
+    internal const string TapRestartOperation = "tap-restart";
+
     static bool Active(Store db)=>db.Get("cluster") is not null&&db.Get("left")!="1"&&db.Self() is {Removed:false};
     internal static Node SetRelay(Store db,string? selector,bool enabled)
     {
@@ -116,42 +122,38 @@ static class NodeManagement
         if(target.Platform is not ("linux" or "windows"))throw new PlatformNotSupportedException("Перезагрузка поддерживается на Linux и Windows.");
         if(Console.IsInputRedirected)throw new IOException("Для подтверждения перезагрузки нужен интерактивный терминал.");
         if(!selectionConfirmed&&!ConfirmReboot(target,force,Console.In,Console.Out)){Console.WriteLine("Перезагрузка отменена.");return;}
-        using var peer=await new RouteTransport(db,cert).Connect(target.Id,message=>Console.Error.WriteLine(message));
-        Message reply;
-        try
-        {
-            var task=await RouteTransport.SendTask(peer,new Message("node-reboot",db.Get("self"),Target:target.Id,Force:force));
-            reply=await RouteTransport.ReadResult(peer,task.RequestId,TimeSpan.FromSeconds(20));
-        }
-        catch(Exception e){throw new IOException("Подтверждение перезагрузки не получено; задача повторно не отправлялась. "+e.Message);}
-        if(reply.Type!="node-reboot-scheduled"||reply.Id!=target.Id||reply.Target!=target.Id||reply.Force!=force)
-            throw new IOException(reply.Error??"Узел не подтвердил запрошенный режим перезагрузки.");
-        Console.WriteLine("Узел подтвердил "+(force?"принудительную перезагрузку":"перезагрузку")+" ОС через 5 секунд.");
+        await CoordinatorNodeOperations.Request(cert, target.Id, RebootOperation, JsonSerializer.SerializeToElement(force, App.Json));
+        Console.WriteLine("Узел подтвердил, что "+(force?"принудительная перезагрузка":"перезагрузка")+" ОС запланирована.");
     }
-    internal static async Task ReceiveReboot(Store db,string self,Stream stream,Message request,Func<string,bool,Task> schedule)
+
+    internal static async Task<JsonElement?> ApplyOperation(Store db, CoordinatorNodeOperation operation,
+        Func<string, bool, Task> schedule)
     {
-        if(request.Target!=self||request.RequestId is not {Length:32}||!request.RequestId.All(Uri.IsHexDigit)||
-            request.Deadline<=App.Now||request.Deadline>App.Now+60_000||db.Self()?.Removed!=false||db.Get("left")=="1"||
-            request.Id is null||db.Resolve(request.Id) is null)
+        if (!Active(db) || db.Self() is not { } self || self.Id != operation.Target)
+            throw new UnauthorizedAccessException("Операция не относится к действующему локальному узлу PNT.");
+        switch (operation.Kind)
         {
-            await Peer.Send(stream,new Message("error",Error:"Недопустимый или просроченный запрос перезагрузки.",RequestId:request.RequestId));return;
+            case RebootOperation when operation.Payload is { ValueKind: JsonValueKind.True or JsonValueKind.False } force &&
+                operation.RequestId != Guid.Empty:
+                await schedule(operation.RequestId.ToString("N"), force.GetBoolean());
+                break;
+            case NameOperation when operation.Payload is { ValueKind: JsonValueKind.String } name:
+                var value = name.GetString();
+                if (string.IsNullOrWhiteSpace(value) || value.Length > 64 || value.Any(char.IsControl))
+                    throw new ArgumentException("Имя должно содержать от 1 до 64 видимых символов.");
+                db.ChangeOwnNode(current => current with { Name = value });
+                break;
+            case MaintenanceOperation when operation.Payload is { ValueKind: JsonValueKind.True or JsonValueKind.False } mode:
+                var updating = mode.GetBoolean();
+                db.ChangeOwnNode(current => current with { Updating = updating, UpdatingSince = updating ? App.Now : 0 });
+                break;
+            case LeaveOperation when operation.Payload is null && operation.RequestId != Guid.Empty:
+                CoordinatorState.PrepareDeparture(db);
+                break;
+            default:
+                throw new ArgumentException("Неподдерживаемая операция или неверные параметры управления узлом PNT.");
         }
-        await rebootGate.WaitAsync();
-        try
-        {
-            var previous=db.Get("last_reboot_request");
-            var operation=request.RequestId+":"+request.Force;
-            if(previous?.StartsWith(request.RequestId+":",StringComparison.Ordinal)==true&&previous!=operation)
-                throw new IOException("Повторный запрос изменяет режим перезагрузки.");
-            if(previous!=operation)
-            {
-                await schedule(request.RequestId,request.Force);
-                db.Set("last_reboot_request",operation);
-            }
-            await Peer.Send(stream,new Message("node-reboot-scheduled",self,Target:self,RequestId:request.RequestId,Force:request.Force));
-        }
-        catch(Exception e){await Peer.Send(stream,new Message("error",Error:"Не удалось запланировать перезагрузку: "+e.Message,RequestId:request.RequestId));}
-        finally{rebootGate.Release();}
+        return null;
     }
     internal static Node Leave(Store db)
     {
@@ -160,27 +162,34 @@ static class NodeManagement
         db.Put(departed);db.Set("left","1");return departed;
     }
 
-    internal static void ApplyDeparture(Store db,Node target,Message reply)
+    internal static async Task LeaveCommand(Store db, X509Certificate2 cert)
     {
-        var departed=reply.Nodes?.SingleOrDefault();
-        if(reply.Type!="node-left"||reply.Id!=target.Id||reply.Target!=target.Id||departed is null||
-            departed.Id!=target.Id||departed.Cert!=target.Cert||!departed.Removed||departed.Version<=target.Version)
-            throw new IOException(reply.Error??"Узел не подтвердил добровольный выход; принудительное исключение не выполнено.");
-        db.Put(departed);
+        if (CoordinatorState.Load(db) is null)
+        {
+            Leave(db);
+            Console.WriteLine("Локальный выход зарегистрирован.");
+            return;
+        }
+        await CoordinatorNodeOperations.Request(cert, Certificate.Id(cert), LeaveOperation);
+        Console.WriteLine("Запрос на добровольный выход обработан локально.");
     }
 
     internal static async Task Kick(Store db,X509Certificate2 cert,string destination)
     {
         var target=db.Resolve(destination)??throw new Exception("Узел не найден.");
         if(target.Id==db.Get("self"))throw new Exception("Для текущего узла используйте pnt node leave.");
-        using(var peer=await new RouteTransport(db,cert).Connect(target.Id,message=>Console.Error.WriteLine(message)))
-        {
-            var task=await RouteTransport.SendTask(peer,new Message("node-leave",db.Get("self"),Target:target.Id));
-            Message reply;
-            try{reply=await RouteTransport.ReadResult(peer,task.RequestId,TimeSpan.FromSeconds(15));}
-            catch(Exception e){throw new IOException("Подтверждение выхода не получено; проверьте pnt node list. Задача повторно не отправлена.",e);}
-            ApplyDeparture(db,target,reply);
-        }
-        Console.WriteLine("Узел подтвердил добровольный выход. Изменение отправлено кластеру: "+await App.Broadcast(db,cert));
+        await CoordinatorNodeOperations.Request(cert, target.Id, LeaveOperation);
+        Console.WriteLine("Координатор подтвердил добровольный выход узла.");
+    }
+
+    internal static async Task Prune(Store db, X509Certificate2 cert, string selector)
+    {
+        var coordinator = CoordinatorState.Load(db)?.Configuration.Coordinator ??
+            throw new IOException("Исключение требует действующего координатора PNT.");
+        var target = db.Nodes().FirstOrDefault(member => member.Id.Equals(selector, StringComparison.OrdinalIgnoreCase)) ??
+            db.Resolve(selector) ?? throw new ArgumentException("Для отозванного участника укажите его ID.");
+        if (target.Id == Certificate.Id(cert)) throw new ArgumentException("Используйте pnt node leave.");
+        await CoordinatorNodeOperations.Request(cert, coordinator, PruneOperation, JsonSerializer.SerializeToElement(target.Id, App.Json));
+        Console.WriteLine("Координатор исключил отозванный узел из подписанного состава.");
     }
 }

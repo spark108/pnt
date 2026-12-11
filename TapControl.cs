@@ -55,7 +55,7 @@ static class TapControl
     {
         if (args is ["restart"])
         {
-            await RestartLocal(cert);
+            await CoordinatorNodeOperations.Request(cert, Certificate.Id(cert), NodeManagement.TapRestartOperation);
             Console.WriteLine("Локальный TAP перезапущен.");
             return;
         }

@@ -239,6 +239,7 @@ sealed partial class Store
             ("$json", JsonSerializer.Serialize(request with { Status = "accepted" }, App.Json)), ("$id", request.Id));
 
         internal void SetState(string serialized) => Metadata(CoordinatorState.Key, serialized);
+        internal void RecordOwnDeparture() => Metadata("left", "1");
 
         internal void StartAdmission(string cluster, string self, string keyHash, string fingerprint, SignedCoordinatorRevocation[] revoked)
         {

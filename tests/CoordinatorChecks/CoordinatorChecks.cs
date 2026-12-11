@@ -26,6 +26,7 @@ static partial class CoordinatorChecks
             CheckPartitionAuthority(temporary.FullName);
             CheckPartitionRelayEdits(temporary.FullName);
             await CheckRelayPreparation(temporary.FullName);
+            await CheckNodeOperations(temporary.FullName);
             await CheckPartitionRelayRejoin(temporary.FullName);
             CheckPartitionRankReconciliation(temporary.FullName);
             await CheckCoordinatorTickets(temporary.FullName);

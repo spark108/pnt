@@ -62,7 +62,9 @@ static class SelectorChecks
         Assert(shell.Count==3&&shell.Commands().All(a=>a[^1]=="*.log")&&shell.Commands().Select(a=>a[1]).Contains(windows),"Shell wildcard altered command text or omitted a platform");
         Assert(CommandSelectors.Create(db,["sh",linux,"echo","*"]) is null,"Remote shell literal was treated as selector");
         Assert(CommandSelectors.Create(db,["name","*"]) is null&&CommandSelectors.Create(db,["create","cluster","*"]) is null,"Names or keys were expanded");
-        Assert(Plan(db,"node","kick","*").Count==2&&Plan(db,"cluster","remove","*").Commands().All(a=>a[2]!=self),"Mass removal selected current node");
+        Assert(Plan(db,"node","kick","*").Count==2,"Voluntary mass departure selected current node");
+        try { Plan(db, "cluster", "remove", "*"); throw new Exception("Unsigned bulk removal was accepted"); }
+        catch (ArgumentException error) { Assert(error.Message.Contains("координатора"), "Bulk removal failed without explaining the authority requirement"); }
         var reboot=Plan(db,"node","*","reboot","-f");
         Assert(reboot.Count==3&&reboot.Commands().Last()[1]==self&&reboot.Commands().All(a=>a[^1]=="-f"),"Reboot did not preserve force or schedule self last");
         foreach(var command in new[]{new[]{"vpn","status","*"},new[]{"vpn","start","*"},new[]{"vpn","stop","*"},new[]{"vpn","restart","*"},new[]{"vpn","server","install","*"},new[]{"vpn","server","remove","*"},new[]{"vpn","server","rename","*","Shared"}})

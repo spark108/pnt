@@ -4,7 +4,7 @@ namespace Pnt;
 
 static class CommandSelectors
 {
-    enum Kind { Node, OtherNode, VpnServer, LinuxNode, Client, PendingNode }
+    enum Kind { Node, OtherNode, RevokedNode, VpnServer, LinuxNode, Client, PendingNode }
     record Position(int Index,Kind Kind,bool Endpoint=false);
     record Choice(string Value,string Label);
     record Slot(int Index,Choice[] Values);
@@ -26,7 +26,7 @@ static class CommandSelectors
             case ["node",_,"reboot",..]: positions.Add(new(1,Kind.Node));break;
             case ["node","kick",_]: positions.Add(new(2,Kind.OtherNode));break;
             case ["node","relay",var action,_] when action is "enable" or "disable" or "status": positions.Add(new(3,Kind.Node));break;
-            case ["cluster","remove",_]: positions.Add(new(2,Kind.OtherNode));break;
+            case ["cluster","remove",_]: positions.Add(new(2,Kind.RevokedNode));break;
             case ["cluster",var action,_] when action is "accept" or "reject": positions.Add(new(2,Kind.PendingNode));break;
             case ["vpn",var action,_] when action is "status" or "start" or "stop" or "restart":
                 positions.Add(new(2,action=="status"?Kind.LinuxNode:Kind.VpnServer));break;
@@ -61,6 +61,8 @@ static class CommandSelectors
         {
             if(kind==Kind.Client)return db.VpnClients().Where(c=>!c.Removed).OrderBy(c=>c.Id).Select(c=>new Choice(c.Id,"Клиент: "+c.Name+" ("+c.Id+")")).ToArray();
             if(kind==Kind.PendingNode)return Enrollment.Requests(db).Where(r=>r.Status=="pending").OrderBy(r=>r.Id).Select(r=>new Choice(r.Id,"Заявка узла: "+r.Name+" ("+r.Id+")")).ToArray();
+            if (kind == Kind.RevokedNode)
+                return RevokedMembers().Select(n => new Choice(n.Id, "Отозванный узел: " + n.Name + " (" + n.Id + ")")).ToArray();
             var servers=db.VpnServers().Where(s=>!s.Removed).Select(s=>s.Id).ToHashSet();
             var nodes=db.Nodes().Where(n=>!n.Removed&&(kind!=Kind.OtherNode||n.Id!=db.Get("self"))&&
                 (kind!=Kind.LinuxNode||n.Platform=="linux")&&(kind!=Kind.VpnServer||servers.Contains(n.Id)));
@@ -68,11 +70,27 @@ static class CommandSelectors
             else nodes=nodes.OrderBy(n=>n.Id);
             return nodes.Select(n=>new Choice(n.Id,"Узел: "+n.Name+" ("+n.Id+")")).ToArray();
         }
+        Node[] RevokedMembers()
+        {
+            var state = CoordinatorState.Load(db)?.Configuration ??
+                throw new ArgumentException("Исключение требует действующего координатора PNT.");
+            var revocations = CoordinatorRevocations.Load(db).Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
+            var members = state.Members.Where(member => member.Node != db.Get("self") && revocations.Contains((member.Node, member.Fingerprint)))
+                .Select(member => member.Node).ToHashSet();
+            return db.Nodes().Where(member => members.Contains(member.Id)).OrderBy(member => member.Id).ToArray();
+        }
         string Resolve(Position position,string? selected=null)
         {
             var value=selected??Host(position);
             if(position.Kind==Kind.Client)return VpnControl.FindClient(db,value).Id;
             if(position.Kind==Kind.PendingNode)return Choices(position.Kind).FirstOrDefault(c=>c.Value==value)?.Value??throw new ArgumentException("Заявка не найдена.");
+            if (position.Kind == Kind.RevokedNode)
+            {
+                var revoked = RevokedMembers();
+                return revoked.FirstOrDefault(node => node.Id.Equals(value, StringComparison.OrdinalIgnoreCase))?.Id ??
+                    revoked.FirstOrDefault(node => node.Name.Equals(value, StringComparison.OrdinalIgnoreCase) || node.Ip == value)?.Id ??
+                    throw new ArgumentException("Узел отсутствует среди участников с подписанным отзывом.");
+            }
             var node=db.Resolve(value);
             if(node is null)
             {

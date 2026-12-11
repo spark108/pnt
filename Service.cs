@@ -49,6 +49,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     Task vpnWork = Task.CompletedTask;
     Task vpnUsageWork = Task.CompletedTask;
     Task ticketSyncWork = Task.CompletedTask;
+    CoordinatorNodeOperations? nodeOperations;
     readonly WebPanel web = new(db, cert, proxyService, webPort);
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = proxyService;
@@ -59,6 +60,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
 
     public async Task Run()
     {
+        nodeOperations = new(db, cert, Migration, routing, ApplyNodeOperation,
+            storage: Storage, reportReceived: ReceiveNodeOperationReport,
+            fetchDeparture: FetchDeparture);
         if (Migration is { } authority)
             db.SubmitCoordinatorSettings = edits => (Topology is { } topology && CoordinatorPartitionSettings.LocalView(db) is { } partition
                 ? topology.EditPartitionSettings(partition, edits, authority, Storage, routing, stop.Token)
@@ -89,6 +93,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
             ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
+        var nodeReportWork = RunNodeReports(nodeOperations, stop.Token);
         var updateWork = Rollout is { } rollout && Migration is { } migration && Storage is { } updateStorage
             ? Task.Run(() => rollout.Run(migration, updateStorage, components, routing, stop.Token))
             : Task.CompletedTask;
@@ -124,6 +129,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
             await FinishMaintenance(maintenanceWork);
+            await nodeReportWork;
             await updateWork;
             await coldWork;
             await authorityWork;
@@ -175,6 +181,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
         if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
+            CoordinatorNodeOperations.LocalRequest or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest or
@@ -187,6 +194,14 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == CoordinatorNodeOperations.LocalRequest)
+            {
+                var needsAdministrator = CoordinatorNodeOperations.RequiresLocalAdministrator(request.Name);
+                var reply = (!needsAdministrator || Storage?.HasLocalAuthority(request.Secret) == true) && nodeOperations is { } administration
+                    ? await administration.Command(request, stop.Token)
+                    : new Message(request.Type, Error: "Операция требует локальных прав администратора PNT.");
+                await Peer.Send(peer.Stream, reply, stop.Token);
+            }
             else if (request.Type is CoordinatorAdmissionControl.ConfigureRequest or CoordinatorAdmissionControl.AcceptRequest or CoordinatorAdmissionControl.RejectRequest)
                 await Peer.Send(peer.Stream, ManageEnrollment(request), stop.Token);
             else if (request.Type is CoordinatorAdministration.PinRequest or CoordinatorAdministration.RevokeRequest or
@@ -359,6 +374,14 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             return;
         }
         if (CoordinatorRevocations.Contains(db, db.Self())) return;
+        if (request.Type == DepartureStateRequest)
+        {
+            var state = CoordinatorState.Load(db);
+            var found = request.Id == peer.RemoteId && request.Target == id && Guid.TryParseExact(request.Name, "N", out var operation) &&
+                state is not null && CoordinatorState.MayFetchDeparture(state, peer.RemoteId, peer.RemoteFingerprint, operation);
+            await Peer.Send(peer.Stream, new Message(DepartureStateRequest, Id: id, Coordinator: found ? state : null), stop.Token);
+            return;
+        }
         if (request.Type is "enroll" or "join" or "enroll-v2")
         {
             if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
@@ -413,7 +436,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     async Task RestartTap(Stream stream)
     {
         string? error = null;
-        try { await tap.Restart(stop.Token); }
+        try
+        {
+            if (nodeOperations is { } administration)
+                await administration.RunLocal(NodeManagement.TapRestartOperation, null, stop.Token);
+            else await tap.Restart(stop.Token);
+        }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
         catch (Exception e) { error = e.GetBaseException().Message; }
         await Peer.Send(stream, new Message(TapControl.RestartReply, Error: error), stop.Token);
@@ -602,12 +630,14 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 }
                 else await RelayRequest(stream, request);
                 break;
-            case "node-reboot":
-                await NodeManagement.ReceiveReboot(db,id,stream,request,HostReboot.Schedule);break;
-            case "node-leave":
-                if(request.Target!=id){await Peer.Send(stream,new Message("error",Error:"Неверный узел назначения.",RequestId:request.RequestId));break;}
-                var departed=NodeManagement.Leave(db);
-                await Peer.Send(stream,new Message("node-left",id,Target:id,Nodes:[departed],RequestId:request.RequestId));break;
+            case CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest when routed:
+                await Peer.Send(stream, nodeOperations is { } administration
+                    ? await administration.Receive(request, stop.Token)
+                    : new Message("error", Error: "Управление узлами PNT недоступно.", RequestId: request.RequestId), stop.Token);
+                break;
+            case "node-reboot" or "node-leave":
+                await Peer.Send(stream, new Message("error", Error: "Операцию над другим узлом назначает координатор PNT.", RequestId: request.RequestId));
+                break;
             case "interfaces":
                 if (request.Target == id)
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
@@ -664,7 +694,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (task is null) return;
         if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now || path.Any(node => db.Resolve(node) is null) ||
             task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or
-                "vpn-admin" or "latency-open" or "node-leave" or "node-reboot" or "file-session" or "tap-status" or "tap-vpn" or
+                "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or
+                CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
                 ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
@@ -880,14 +911,14 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
 
     void PublishUpdateState()
     {
-        if (db.Self() is not { Removed: false } own) return;
+        if (db.Self() is not { Removed: false } own || CoordinatorRevocations.Contains(db, own)) return;
         var installed = ComponentRelease.Installed;
         var version = ComponentRelease.InstalledVersion;
         var applied = db.Get("update_applied");
-        if (own.Platform != App.Platform || own.SoftwareRevision != installed || own.SoftwareVersion != version || own.AppliedRollout != applied)
-            db.Put(own with { Platform = App.Platform, SoftwareRevision = installed, AppliedRollout = applied,
-                SoftwareVersion = version,
-                Version = Math.Max(App.Now, own.Version + 1) });
+        if (own.Platform != App.Platform || own.SoftwareRevision != installed || own.SoftwareVersion != version ||
+            own.AppliedRollout != applied || !own.SupportsCoordinatedDeparture)
+            db.ChangeOwnNode(current => current with { Platform = App.Platform, SoftwareRevision = installed,
+                SoftwareVersion = version, AppliedRollout = applied, SupportsCoordinatedDeparture = true });
     }
 
     void LaunchPendingUpdate()

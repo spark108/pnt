@@ -151,7 +151,7 @@ static class CommandLine
         }
         Group("node", "Узлы, подключение и управление кластером.");
         groups["node"].Arguments.Add(nodeTarget);
-        var reboot=new Command("reboot","Перезагрузить ОС: pnt node <id> reboot [-f]. Требует подтверждения.");
+        var reboot=new Command("reboot","Запланировать перезагрузку ОС. Свой узел сообщает результат, чужому поручение выдаёт координатор. Требует подтверждения.");
         var forceReboot=new Option<bool>("-f"){Description="Принудительная перезагрузка; подтверждение остаётся обязательным."};
         reboot.Options.Add(forceReboot);
         reboot.Validators.Add(result=>
@@ -186,17 +186,17 @@ static class CommandLine
         Leaf("node accept", "Принять заявку нового узла.", [("id", "ID заявки либо * в кластере без координатора.")],
             options: [("--fingerprint", "Подтверждённый SHA-256 сертификата кандидата.", false)], dispatch:"cluster accept", hidden:!clustered);
         Leaf("node reject", "Отклонить заявку нового узла.", [("id", "ID заявки либо * для всех ожидающих заявок.")], dispatch:"cluster reject", hidden:!clustered);
-        Leaf("node kick", "Попросить узел добровольно выйти и сообщить об этом кластеру.", [("node", "ID, имя или IP узла.")], hidden:!clustered);
-        Leaf("node remove", "Исключить другой узел из кластера.", [("node", "ID, имя или IP узла.")], dispatch:"cluster remove", hidden:!clustered);
-        Leaf("node leave", "Отключить текущий узел от кластера.", dispatch:"cluster leave", hidden:!clustered);
-        Leaf("node invite create", "Создать приглашение для IP.", [("ip", "IPv4 приглашаемого узла.")], dispatch:"cluster add", hidden:!clustered);
+        Leaf("node kick", "Через координатора запросить добровольный выход узла.", [("node", "ID, имя или IP узла.")], hidden:!clustered);
+        Leaf("node remove", "Попросить координатора исключить участника с подписанным отзывом.", [("node", "ID отозванного узла.")], dispatch:"cluster remove", hidden:!clustered);
+        Leaf("node leave", "Подтвердить добровольный выход текущего узла координатору.", dispatch:"cluster leave", hidden:!clustered);
+        Leaf("node invite create", "Создать приглашение для IP в кластере без координатора.", [("ip", "IPv4 приглашаемого узла.")], dispatch:"cluster add", hidden:!clustered);
         Leaf("node invite accept", "Вступить в кластер по приглашению.", [("invite", "Ключ приглашения.")], dispatch:"accept cluster", hidden:clustered);
         Leaf("node invite list", "Показать выданные приглашения.", dispatch:"cluster invites", hidden:!clustered);
         Leaf("node invite revoke", "Отозвать приглашение.", [("id", "ID приглашения.")], dispatch:"cluster invite revoke", hidden:!clustered);
         Group("node update", "Служебные события обновления кластера.");
         Group("node maintenance", "Статус обслуживания текущего узла.");
-        Leaf("node update announce", "Объявить коммит обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
-        Leaf("node update applied", "Подтвердить применение обновления.", [("id", "ID события.")], dispatch:"cluster update applied");
+        Leaf("node update announce", "Объявить коммит в кластере со старым протоколом обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
+        Leaf("node update applied", "Подтвердить обновление в кластере со старым протоколом.", [("id", "ID события.")], dispatch:"cluster update applied");
         Leaf("node update status", "Показать ход обновления и состояния узлов.", dispatch:"cluster update status");
         Leaf("node update resolve", "Подтвердить восстановление узла, который был пропущен при обновлении.",
             [("node", "ID или имя восстановленного узла.")], dispatch:"cluster update resolve");

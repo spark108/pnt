@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 
 namespace Pnt;
 static class NodeChecks
@@ -14,27 +15,28 @@ static class NodeChecks
         var member=new Node(id,"target","127.0.0.1",Certificate.Fingerprint(cert),App.Now+60000);
         target.Set("self",id);target.Set("cluster","test");target.Put(member);requester.Put(member);
         var scheduled=0;
-        async Task<Message> Reboot(Message request,bool fail=false)
+        async Task Reboot(CoordinatorNodeOperation operation)
         {
-            using var stream=new MemoryStream();
-            await NodeManagement.ReceiveReboot(target,id,stream,request,(key,force)=>{
-                if(fail)throw new IOException("test scheduler failure");
-                Assert(key==request.RequestId&&force==request.Force,"Scheduler arguments differ");
-                scheduled++;return Task.CompletedTask;
+            await NodeManagement.ApplyOperation(target, operation, (key, force) =>
+            {
+                Assert(key==operation.RequestId.ToString("N")&&force==operation.Payload?.GetBoolean(),"Scheduler arguments differ");
+                scheduled++;
+                return Task.CompletedTask;
             });
-            stream.Position=0;return (await Peer.Read(stream))!;
         }
-        var request=new Message("node-reboot",id,Target:id,RequestId:Guid.NewGuid().ToString("N"),Deadline:App.Now+20000);
-        var ack=await Reboot(request);
-        Assert(ack.Type=="node-reboot-scheduled"&&ack.Id==id&&ack.Target==id&&ack.RequestId==request.RequestId&&!ack.Force&&scheduled==1,"Normal reboot acknowledgement failed");
-        Assert((await Reboot(request)).Type=="node-reboot-scheduled"&&scheduled==1,"Duplicate reboot scheduled twice");
-        Assert((await Reboot(request with{Force=true})).Type=="error"&&scheduled==1,"Duplicate request changed reboot mode");
-        var forced=request with{RequestId=Guid.NewGuid().ToString("N"),Force=true};
-        Assert((await Reboot(forced)).Force&&scheduled==2,"Forced reboot was not forwarded");
-        foreach(var invalid in new[]{request with{Target="other"},request with{Id="outsider"},request with{RequestId="bad"},request with{Deadline=App.Now-1},request with{Deadline=App.Now+120000}})
-            Assert((await Reboot(invalid)).Type=="error"&&scheduled==2,"Invalid reboot reached scheduler");
-        var failure=request with{RequestId=Guid.NewGuid().ToString("N")};
-        Assert((await Reboot(failure,true)).Type=="error"&&target.Get("last_reboot_request")==forced.RequestId+":True","Scheduler failure persisted success");
+        var request = new CoordinatorNodeOperation(id, NodeManagement.RebootOperation, JsonSerializer.SerializeToElement(false, App.Json))
+            { RequestId = Guid.NewGuid(), Actor = id };
+        await Reboot(request);
+        Assert(scheduled==1,"Prepared reboot did not reach the scheduler");
+        await Reboot(request with { RequestId = Guid.NewGuid(), Payload = JsonSerializer.SerializeToElement(true, App.Json) });
+        Assert(scheduled==2,"Forced reboot was not forwarded");
+        foreach (var invalid in new[] { request with { Target = "other" }, request with { RequestId = Guid.Empty },
+            request with { Payload = JsonSerializer.SerializeToElement("reboot", App.Json) } })
+        {
+            try { await Reboot(invalid); throw new Exception("Invalid reboot reached scheduler"); }
+            catch (Exception error) when (error is UnauthorizedAccessException or ArgumentException) { }
+        }
+        Assert(scheduled==2,"Invalid reboot changed scheduler state");
         Assert(!target.Self()!.Removed&&target.Get("left") is null,"Reboot changed cluster membership");
         foreach(var force in new[]{false,true})
         {
@@ -43,30 +45,27 @@ static class NodeChecks
             using var prompt=new StringWriter();
             Assert(NodeManagement.ConfirmReboot(member,force,new StringReader(id.ToUpperInvariant()+"\n"),prompt),"Valid ID confirmation rejected");
             Assert(!force||prompt.ToString().Contains("Принудительная"),"Forced reboot prompt omitted force");
-            var linux=HostReboot.Plan(false,force,request.RequestId!);
+            var linux=HostReboot.Plan(false,force,request.RequestId.ToString("N"));
             Assert(!linux.UseShellExecute&&linux.FileName=="/usr/bin/systemd-run"&&linux.ArgumentList.Contains("--on-active=5s")&&linux.ArgumentList.Contains("/usr/bin/systemctl")&&linux.ArgumentList.Contains("reboot")&&linux.ArgumentList.Contains("--force")==force,"Unsafe Linux reboot plan");
-            var windows=HostReboot.Plan(true,force,request.RequestId!);
+            var windows=HostReboot.Plan(true,force,request.RequestId.ToString("N"));
             var command=windows.ArgumentList.Last();
             Assert(windows.CreateNoWindow&&!windows.UseShellExecute&&windows.ArgumentList.Contains("Hidden")&&command.Contains("Start-Sleep -Seconds 5")&&command.Contains("/r /t 0")&&command.Contains(" /f")==force,"Unsafe Windows reboot plan");
         }
         try{HostReboot.Plan(false,true,"bad;reboot");throw new Exception("Invalid scheduler ID accepted");}catch(ArgumentException){}
         var service=new Service(target,cert);var dispatch=typeof(Service).GetMethod("Dispatch",BindingFlags.NonPublic|BindingFlags.Instance)!;
-        async Task<Message> Send(string destination)
+        async Task<Message> Send(string type)
         {
             using var stream=new MemoryStream();
-            await (Task)dispatch.Invoke(service,[stream,new Message("node-leave","requester",Target:destination,RequestId:"kick-test"),true])!;
+            await (Task)dispatch.Invoke(service,[stream,new Message(type,"requester",Target:id,RequestId:Guid.NewGuid().ToString("N"),
+                Deadline:App.Now+20_000),true])!;
             stream.Position=0;return (await Peer.Read(stream))!;
         }
-        var wrong=await Send("other");Assert(wrong.Type=="error"&&!target.Self()!.Removed&&target.Get("left") is null,"Wrong destination removed the node");
-        var reply=await Send(id);Assert(reply.Type=="node-left"&&reply.RequestId=="kick-test"&&target.Self()!.Removed&&target.Get("left")=="1","Remote node did not voluntarily leave before confirmation");
-        Assert(reply.Nodes![0].Version>member.Version,"Clock skew prevented departure propagation");
-        foreach(var invalid in new[]{reply with{Id="other"},reply with{Type="error",Nodes=null},reply with{Nodes=[member]},reply with{Nodes=[reply.Nodes![0] with{Cert="wrong"}]}})
-        {
-            try{NodeManagement.ApplyDeparture(requester,member,invalid);throw new Exception("Invalid confirmation accepted");}catch(IOException){}
-            Assert(!requester.Nodes().Single().Removed,"Target removed without valid confirmation");
-        }
-        NodeManagement.ApplyDeparture(requester,member,reply);Assert(requester.Nodes().Single().Removed,"Confirmed node not removed from cluster state");
-        Console.WriteLine("PASS: reboot confirmation, validation, deduplication, OS scheduling plans (no actual reboot); voluntary departure, addressed tasks, confirmation validation, clock skew and removal only after acknowledgement.");
+        foreach (var type in new[] { "node-reboot", "node-leave" })
+            Assert((await Send(type)).Type=="error"&&!target.Self()!.Removed&&target.Get("left") is null,"Direct routed node mutation bypassed the coordinator");
+        var departed = NodeManagement.Leave(target);
+        Assert(departed.Removed && departed.Version > member.Version && target.Get("left")=="1" && !requester.Nodes().Single().Removed,
+            "Legacy local-node departure did not stay local or handle clock skew");
+        Console.WriteLine("PASS: reboot confirmation, input validation, OS scheduling plans, rejection of direct remote node mutations and legacy local departure.");
         await CheckPlacement(folder, requester);
         CheckPriorityPlacement(folder, cert);
     }

@@ -12,7 +12,8 @@ namespace Pnt;
 
 record Node(string Id, string Name, string Ip, string Cert, long Version, bool Removed = false,
     bool Updating = false, long UpdatingSince = 0, bool BehindNat = false, string Platform = "linux", NodeLocation? Location = null,bool RelayEnabled=true,
-    string? SoftwareRevision = null, string? AppliedRollout = null, string? SoftwareVersion = null);
+    string? SoftwareRevision = null, string? AppliedRollout = null, string? SoftwareVersion = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool SupportsCoordinatedDeparture = false);
 record JoinRequest(string Id, string Name, string Ip, string ObservedIp, string Cert, string Platform, long Created, string Status = "pending", bool BehindNat = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? EnrollmentNonce = null);
 record Rule(string Id, string In, int InPort, string? Via, string To, int ToPort, long Version, bool Removed = false,
@@ -371,10 +372,7 @@ static class App
                 Console.WriteLine("Полномочия координатора восстановлены. Синхронизация " + await Broadcast(db, cert) + ".");
                 break;
             case ["node", "coordinator", "prune", var prunedNode]:
-                LocalAccess.DemandAdministrator();
-                await CoordinatorMigration.Request(cert, new Message(CoordinatorAdministration.RemoveRequest,
-                    Target: prunedNode.ToLowerInvariant(), Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(20));
-                Console.WriteLine("Подписанный состав обновлён. Синхронизация " + await Broadcast(db, cert) + ".");
+                await NodeManagement.Prune(db, cert, prunedNode);
                 break;
             case ["node", "coordinator", "place", var moveNode, var afterNode, var beforeNode]:
                 LocalAccess.DemandAdministrator();
@@ -464,6 +462,8 @@ static class App
                 Console.WriteLine($"Кластер создан. ID узла: {me}"); break;
             case ["cluster", "add", var ip]:
                 Active(db);
+                if (CoordinatorState.Load(db) is not null)
+                    throw new IOException("Для подключения используйте подписанный приём pnt node join --fingerprint и pnt node accept --fingerprint.");
                 if (!IPAddress.TryParse(ip, out _)) throw new Exception("Ожидается IP-адрес.");
                 var inviteId = Guid.NewGuid().ToString("N");
                 var expires = Now + 3600_000;
@@ -479,10 +479,8 @@ static class App
                 break;
             case ["cluster", "remove", var node]:
                 Active(db);
-                var removed = db.Resolve(node) ?? throw new Exception("Узел не найден.");
-                if (removed.Id == me) throw new Exception("Используйте pnt node leave.");
-                db.Put(removed with { Removed = true, Version = Now });
-                Console.WriteLine("Узел исключён."); break;
+                await NodeManagement.Prune(db, cert, node);
+                break;
             case ["node",var rebootNode,"reboot"]:
                 Active(db);await NodeManagement.Reboot(db,cert,rebootNode,false,selectionConfirmed);break;
             case ["node",var rebootNode,"reboot","-f"]:
@@ -490,7 +488,7 @@ static class App
             case ["node", "kick", var targetNode]:
                 Active(db);await NodeManagement.Kick(db,cert,targetNode);break;
             case ["cluster", "leave"]:
-                Active(db);NodeManagement.Leave(db);Console.WriteLine("Выход зарегистрирован."); break;
+                Active(db);await NodeManagement.LeaveCommand(db, cert); break;
             case ["cluster", "nodes"]: PrintNodes(db, null); break;
             case ["cluster", "nodes", var fromNode]: PrintNodes(db, fromNode); break;
             case ["nodes", .. var listOptions]:
@@ -515,9 +513,14 @@ static class App
             case ["cluster", "invites"]:
                 CliOutput.Table(["ID","IP","Действует до (UTC)","Статус"],db.Invites().Select(i=>new CliCell[]{i.Id,i.Ip,
                     DateTimeOffset.FromUnixTimeMilliseconds(i.Expires).ToString("u"),new(i.Used?"использовано":i.Expires<Now?"истекло":"активно",i.Used||i.Expires<Now?"grey":"green")}));break;
-            case ["cluster", "invite", "revoke", var id]: db.Revoke(id); break;
+            case ["cluster", "invite", "revoke", var id]:
+                if (CoordinatorState.Load(db) is not null)
+                    throw new IOException("Запросы подписанного приёма отклоняются через pnt node reject.");
+                db.Revoke(id); break;
             case ["cluster", "update", "announce", var commit]:
                 Active(db);
+                if (CoordinatorState.Load(db) is not null)
+                    throw new IOException("В кластере с координатором используйте pnt update.");
                 if (!string.Equals(ComponentRelease.Installed, commit, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(db.Self()?.SoftwareRevision, commit, StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Объявлять волну может узел с уже установленной целевой версией PNT.");
@@ -573,6 +576,8 @@ static class App
                 Console.WriteLine("Узел подтвердил целевую ревизию. Восстановление записано в план обновления.");
                 break;
             case ["cluster", "update", "applied", var updateId]:
+                if (CoordinatorState.Load(db) is not null)
+                    throw new IOException("Координатор принимает результат от подписанного установщика PNT.");
                 if (updateId.Length != 32 || !updateId.All(Uri.IsHexDigit)) throw new Exception("Некорректный ID события обновления.");
                 if (db.Update() is { Wave: not null } rollout)
                 {
@@ -607,9 +612,10 @@ static class App
                 await Broadcast(db, cert);
                 Console.WriteLine("Веб интерфейс выключен; пароль сброшен. Изменение отправлено узлам."); break;
             case ["name", .. var words] when words.Length > 0:
-                Active(db); var name = string.Join(' ', words).Trim();
-                if (name.Length is < 1 or > 64) throw new Exception("Имя: от 1 до 64 символов.");
-                db.Put(db.Self()! with { Name = name, Version = Now }); break;
+                Active(db);
+                await CoordinatorNodeOperations.Request(cert, me, NodeManagement.NameOperation,
+                    JsonSerializer.SerializeToElement(string.Join(' ', words).Trim(), Json));
+                break;
             case ["forward", "add", .. var options]: AddRule(db, options); break;
             case ["forward", "list"]:
                 CliOutput.Table(["ID","Протокол","Вход","Через","Выход"],db.Rules().Where(r=>!r.Removed)
@@ -746,11 +752,9 @@ static class App
     static async Task SetMaintenance(Store db, X509Certificate2 cert, bool updating)
     {
         Active(db);
-        var self = db.Self()!;
-        db.Put(self with { Updating = updating, UpdatingSince = updating ? Now : 0,
-            Version = Math.Max(Now, self.Version + 1) });
-        var notified = await Broadcast(db, cert);
-        Console.WriteLine($"Статус {(updating ? "update" : "рабочий")} сохранён; оповещено узлов: {notified}.");
+        await CoordinatorNodeOperations.Request(cert, Certificate.Id(cert), NodeManagement.MaintenanceOperation,
+            JsonSerializer.SerializeToElement(updating, Json));
+        Console.WriteLine($"Локальный статус {(updating ? "update" : "рабочий")} сохранён.");
     }
 
     static string ReadPassword()

@@ -41,6 +41,9 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
     internal void Start()
     {
         if (Current?.Configuration is not { } state) return;
+        if (db.Get("left") == "1" && db.Self() is { Removed: true } departed && departed.Id == local &&
+            departed.Cert == Certificate.Fingerprint(identity) && state.Members.All(member => member.Node != local))
+            return;
         var fingerprint = Certificate.Fingerprint(identity);
         if (db.Get("cluster") != state.Cluster || db.Get("left") == "1" ||
             db.Self() is not { Removed: false } own || own.Id != local || own.Cert != fingerprint ||
