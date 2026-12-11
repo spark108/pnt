@@ -17,7 +17,7 @@ Usage: sudo ./pnt.sh <command>
 
   install                 Install PNT on this Debian server
   install --package FILE  Install from a verified PNT release kit
-  install -r root@ip      Install on another server and join it to this cluster
+  install -r root@ip      Install on another server and prepare cluster enrollment
   install -r root@ip --package FILE
                           Transfer a local release kit to the remote server
   update                  Request an update plan from the PNT coordinator
@@ -511,6 +511,31 @@ update_local() {
 
 remote_ssh() { ssh -S "$SSH_SOCKET" -o BatchMode=yes "$REMOTE_HOST" "$@"; }
 
+canonical_ipv4() {
+    case "$1" in ''|*[!0123456789.]*) return 1 ;; esac
+    octet='(0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq "^$octet(\.$octet){3}$"
+}
+
+remote_enrollment_target() {
+    enrollment=$("$BIN" _node-provision enrollment) || die 'Не удалось определить режим вступления в PNT.'
+    case "$enrollment" in
+        legacy) enrollment_mode=legacy ;;
+        'ready '*)
+            endpoint=${enrollment#ready }
+            coordinator_ip=${endpoint% *}
+            coordinator_fingerprint=${endpoint##* }
+            canonical_ipv4 "$coordinator_ip" || die 'Получен некорректный IPv4 координатора PNT.'
+            case "$coordinator_fingerprint" in
+                ''|*[!0123456789abcdefABCDEF]*) die 'Получен некорректный SHA-256 координатора PNT.' ;;
+            esac
+            [ "${#coordinator_fingerprint}" -eq 64 ] || die 'Получен неполный SHA-256 координатора PNT.'
+            enrollment_mode=ready
+            ;;
+        *) die 'Получен неизвестный режим вступления в PNT.' ;;
+    esac
+}
+
 remote_install_target() {
     identity=$(remote_ssh '. /etc/os-release; printf "%s:%s:%s\n" "$ID" "$VERSION_ID" "$(uname -m)"')
     case "$identity" in
@@ -587,6 +612,7 @@ prepare_remote_package() {
 send_remote_package() {
     digest=$(sha256sum < "$archive" | cut -d ' ' -f1)
     staging=$(remote_ssh 'umask 077; mktemp -d /var/tmp/pnt-package.XXXXXXXX')
+    case "$staging" in *[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/.-]*) die 'Недопустимый путь временного каталога на сервере.' ;; esac
     printf '%s\n' "$staging" | grep -Eq '^/var/tmp/pnt-package\.[a-zA-Z0-9]{8}$' || die 'Недопустимый путь временного каталога на сервере.'
     REMOTE_STAGE=$staging
     remote_ssh "umask 077; cat > '$staging/release.tar.gz'" < "$archive"
@@ -608,6 +634,9 @@ install_remote() {
     REMOTE_HOST=$1
     SSH_SOCKET=$2
     remote_ip=${REMOTE_HOST#root@}
+    canonical_ipv4 "$remote_ip" || die 'Invalid IPv4 address.'
+    remote_enrollment_target
+    initial_enrollment_mode=$enrollment_mode
     step 'Связь с удалённым сервером установлена' remote_ssh true
     if remote_ssh 'test -x /usr/local/bin/pnt && pnt node status --require-cluster >/dev/null 2>&1'; then
         die 'The remote server already belongs to a cluster.'
@@ -616,6 +645,15 @@ install_remote() {
     prepare_remote_package
     send_remote_package
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
+    remote_enrollment_target
+    if [ "$enrollment_mode" = ready ]; then
+        step 'Настроена заявка на подписанное вступление в PNT' \
+            remote_ssh "pnt node join $coordinator_ip --fingerprint $coordinator_fingerprint" </dev/null
+        printf '%s\n' "На координаторе ($coordinator_ip) выполните pnt node requests и подтвердите заявку: pnt node accept <ID> --fingerprint <SHA-256>." \
+            'Используйте ID и отпечаток, показанные выше. Установленный узел ожидает подтверждения.'
+        return
+    fi
+    [ "$initial_enrollment_mode" = legacy ] || die 'Подписанная конфигурация координатора PNT стала недоступна.'
     begin_stage 'Параметры подключения переданы через SSH'
     # Keep the cluster credential off command lines, disk and operation logs.
     remote_identity=$(remote_ssh 'pnt _node-provision identity')
@@ -915,12 +953,8 @@ start_remote_install() {
     require_command ssh
     host=$1
     shift
-    printf '%s\n' "$host" | grep -Eq '^root@([0-9]{1,3}\.){3}[0-9]{1,3}$' || die 'Use root@IPv4.'
-    ip=${host#root@}
-    old_ifs=$IFS
-    IFS=.
-    for octet in $ip; do [ "$octet" -le 255 ] || die 'Invalid IPv4 address.'; done
-    IFS=$old_ifs
+    case "$host" in root@*) ;; *) die 'Use root@IPv4.' ;; esac
+    canonical_ipv4 "${host#root@}" || die 'Invalid IPv4 address.'
     "$BIN" node status --require-cluster >/dev/null || die 'Create or join a cluster on this server first.'
     install -d -m 700 /run/pnt
     socket=/run/pnt/ssh-$(date +%s)-$$.sock
