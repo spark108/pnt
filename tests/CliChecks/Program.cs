@@ -236,6 +236,9 @@ foreach (var (input, expected) in new (string[], string[])[]
     (["node", "list", "-i"], ["nodes", "--interactive"]),
     (["node", "list", "-v"], ["nodes", "--version"]),
     (["node", "list", "--version"], ["nodes", "--version"]),
+    (["node", "list", "-p"], ["nodes", "--priority"]),
+    (["node", "list", "--priority"], ["nodes", "--priority"]),
+    (["node", "list", "-p", "-t", "source", "-i", "-v"], ["nodes", "source", "--tap", "--interactive", "--version", "--priority"]),
     (["node", "list", "-v", "-t", "source", "-i"], ["nodes", "source", "--tap", "--interactive", "--version"]),
     (["node", "list", "-i", "source", "-t"], ["nodes", "source", "--tap", "--interactive"]),
     (["node", "list", "--tap", "--interactive", "source"], ["nodes", "source", "--tap", "--interactive"])

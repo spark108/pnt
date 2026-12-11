@@ -494,11 +494,12 @@ static class App
             case ["cluster", "nodes"]: PrintNodes(db, null); break;
             case ["cluster", "nodes", var fromNode]: PrintNodes(db, fromNode); break;
             case ["nodes", .. var listOptions]:
-                var listSource = listOptions.FirstOrDefault(option => option is not ("--tap" or "--interactive" or "--version"));
+                var listSource = listOptions.FirstOrDefault(option => option is not ("--tap" or "--interactive" or "--version" or "--priority"));
                 var listTap = listOptions.Contains("--tap");
                 var listVersion = listOptions.Contains("--version");
-                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap, listVersion);
-                else PrintNodes(db, listSource, listTap, listVersion);
+                var listPriority = listOptions.Contains("--priority");
+                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap, listVersion, listPriority);
+                else PrintNodes(db, listSource, listTap, listVersion, listPriority);
                 break;
             case ["routes"]: PrintRoutes(db, null); break;
             case ["routes", var destination]: PrintRoutes(db, destination); break;
@@ -630,19 +631,20 @@ static class App
 
     internal static readonly string[] NodeColumns = ["ID", "Имя", "IP", "RTT", "Реле"];
     internal static readonly string[] TapNodeColumns = ["ID", "Имя", "MAC", "IP", "RTT", "Реле"];
-    static string[] ListNodeColumns(bool tap, bool showVersion)
+    internal static string[] ListNodeColumns(bool tap, bool showVersion, bool showPriority)
     {
         var columns = tap ? TapNodeColumns : NodeColumns;
+        if (showPriority) columns = ["Приоритет", .. columns];
         return showVersion ? [.. columns, "Версия"] : columns;
     }
 
-    static void PrintNodes(Store db, string? fromNode, bool tap = false, bool showVersion = false)
+    static void PrintNodes(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false)
     {
-        var rows = NodeRows(db, fromNode, tap, showVersion);
+        var rows = NodeRows(db, fromNode, tap, showVersion, showPriority);
         if (fromNode is not null) Console.WriteLine($"Пинг{(tap ? " TAP" : "")} от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
-        CliOutput.Table(ListNodeColumns(tap, showVersion), rows);
+        CliOutput.Table(ListNodeColumns(tap, showVersion, showPriority), rows);
     }
-    static async Task WatchNodes(Store db, string? fromNode, bool tap, bool showVersion)
+    static async Task WatchNodes(Store db, string? fromNode, bool tap, bool showVersion, bool showPriority)
     {
         using var stop=new CancellationTokenSource();
         ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
@@ -650,20 +652,25 @@ static class App
         try
         {
             if(!Console.IsOutputRedirected)Console.WriteLine("Обновление каждую секунду · Ctrl+C — выход"+(fromNode is null?"":" · пинг от "+CliOutput.Clean(fromNode)));
-            await CliOutput.LiveTable(ListNodeColumns(tap, showVersion), () => NodeRows(db, fromNode, tap, showVersion), stop.Token);
+            await CliOutput.LiveTable(ListNodeColumns(tap, showVersion, showPriority),
+                () => NodeRows(db, fromNode, tap, showVersion, showPriority), stop.Token);
         }
         finally{Console.CancelKeyPress-=cancel;}
     }
-    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false, bool showVersion = false)
+    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false)
     {
         Active(db);
         var source = fromNode is null ? db.Self()! : db.Resolve(fromNode) ?? throw new Exception("Узел для измерения пинга не найден.");
         var nodes = db.Nodes();
-        var tree = NodePlacement.Tree(nodes, db.NodePlacements());
+        var roster = CoordinatorPartitionRankState.Project(db) ?? CoordinatorState.Load(db)?.Configuration.Members ?? [];
+        var priorities = roster.ToDictionary(member => member.Node, member => (int?)member.Priority, StringComparer.Ordinal);
+        int? Priority(Node node) => priorities.GetValueOrDefault(node.Id);
+        var tree = NodePlacement.Tree(nodes.OrderByDescending(Priority), db.NodePlacements())
+            .Select(branch => (branch.Node, branch.DisplayId, Priority: showPriority ? Priority(branch.Node)?.ToString() ?? "—" : null));
         if (tap) return TapNodeRows(db, source, tree, showVersion);
         var pings = db.Pings().Where(ping => ping.Source == source.Id).ToDictionary(ping => ping.Target);
         var rows = new List<CliCell[]>();
-        foreach (var (node, displayId) in tree)
+        foreach (var (node, displayId, priority) in tree)
         {
             var ping = source.Id == node.Id ? new PingReport(source.Id, node.Id, 0, Now, true, [source.Id])
                 : pings.GetValueOrDefault(node.Id);
@@ -672,13 +679,13 @@ static class App
                     ping.Route is { Length: > 2 } route ? " через " + string.Join(" → ", route.Skip(1).SkipLast(1).Select(x => nodes.FirstOrDefault(n => n.Id == x)?.Name ?? x)) : " через другой узел")
                 : long.TryParse(db.Get("peer_sync_seen:"+node.Id),out var seen)&&Now-seen<30_000?"нет замера":"нет связи";
             var address = node.BehindNat ? new CliCell(node.Ip + " [NAT]", "grey") : new CliCell(node.Ip);
-            rows.Add(NodeRow(node, showVersion, [displayId, node.Name, address, new(status, status == "нет связи" ? "red" :
+            rows.Add(NodeRow(node, showVersion, priority, [displayId, node.Name, address, new(status, status == "нет связи" ? "red" :
                 status is "update" or "нет замера" ? "yellow" : "green"), RelayCell(node)]));
         }
         return rows;
     }
 
-    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<(Node Node, string DisplayId)> tree, bool showVersion)
+    static List<CliCell[]> TapNodeRows(Store db, Node source, IEnumerable<(Node Node, string DisplayId, string? Priority)> tree, bool showVersion)
     {
         var config = db.TapConfig();
         var pool = config?.Enabled == true ? db.TapPool() : null;
@@ -688,11 +695,11 @@ static class App
         var sourceStatus = statuses.GetValueOrDefault(source.Id);
         var now = Now;
         var rows = new List<CliCell[]>();
-        foreach (var (node, displayId) in tree)
+        foreach (var (node, displayId, priority) in tree)
         {
             if (pool?.Octets.TryGetValue(node.Id, out var octet) != true)
             {
-                rows.Add(NodeRow(node, showVersion, [displayId, node.Name, "—", "—", "—", RelayCell(node)]));
+                rows.Add(NodeRow(node, showVersion, priority, [displayId, node.Name, "—", "—", "—", RelayCell(node)]));
                 continue;
             }
             var ip = TapControl.Address(config!.Subnet, octet).ToString();
@@ -701,13 +708,16 @@ static class App
             var ping = sourceStatus?.Pings?.FirstOrDefault(p => p.Node == node.Id && now - p.Updated is >= 0 and < 30_000);
             var rtt = node.Id == source.Id && mac != "—" && now - status!.Updated is >= 0 and < 30_000 ? new CliCell("0 ms", "green")
                 : ping is not null ? new CliCell($"{ping.Ms} ms", "green") : new CliCell("нет замера", "yellow");
-            rows.Add(NodeRow(node, showVersion, [displayId, node.Name, mac, ip, rtt, RelayCell(node)]));
+            rows.Add(NodeRow(node, showVersion, priority, [displayId, node.Name, mac, ip, rtt, RelayCell(node)]));
         }
         return rows;
     }
 
-    static CliCell[] NodeRow(Node node, bool showVersion, CliCell[] cells) =>
-        showVersion ? [.. cells, node.SoftwareVersion ?? "—"] : cells;
+    static CliCell[] NodeRow(Node node, bool showVersion, string? priority, CliCell[] cells)
+    {
+        if (priority is not null) cells = [priority, .. cells];
+        return showVersion ? [.. cells, node.SoftwareVersion ?? "—"] : cells;
+    }
 
     static CliCell RelayCell(Node node) => node.RelayEnabled ? new("да", "green") : new("резерв", "yellow");
 

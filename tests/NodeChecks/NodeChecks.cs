@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Pnt;
 static class NodeChecks
@@ -67,6 +68,7 @@ static class NodeChecks
         NodeManagement.ApplyDeparture(requester,member,reply);Assert(requester.Nodes().Single().Removed,"Confirmed node not removed from cluster state");
         Console.WriteLine("PASS: reboot confirmation, validation, deduplication, OS scheduling plans (no actual reboot); voluntary departure, addressed tasks, confirmation validation, clock skew and removal only after acknowledgement.");
         await CheckPlacement(folder, requester);
+        CheckPriorityPlacement(folder, cert);
     }
 
     static async Task CheckPlacement(string folder, Store replica)
@@ -96,6 +98,9 @@ static class NodeChecks
             var rows = App.NodeRows(store, null, tap);
             Assert(rows.Select(row => row[0].Value).SequenceEqual(ids) && rows.All(row => row.Length == (tap ? 6 : 5)),
                 "Node list lost placement order, symbols or columns");
+            var withPriority = App.NodeRows(store, null, tap, showPriority: true);
+            Assert(withPriority.All(row => row[0].Value == "—") && withPriority.Select(row => row[1].Value).SequenceEqual(ids),
+                "A cluster without a coordinator must show missing priorities and preserve the existing order");
         }
 
         var saved = store.NodePlacements();
@@ -115,5 +120,48 @@ static class NodeChecks
         Assert(left.SequenceEqual(right) && left.Count == 1 && left[host.Id] == first.Id,
             "Concurrent placement cycle produced inconsistent trees");
         Console.WriteLine("PASS: placement changes, cycles, detachment replication and intact node tables with nested branches.");
+    }
+
+    static void CheckPriorityPlacement(string folder, X509Certificate2 identity)
+    {
+        using var store = new Store(Path.Combine(folder, "priority-placement.db"));
+        var coordinator = new Node(Certificate.Id(identity), "coordinator", "192.0.2.1", Certificate.Fingerprint(identity), App.Now,
+            SoftwareVersion: "1.1.0");
+        var first = Member('1', "first child");
+        var nested = Member('2', "grandchild");
+        var second = Member('3', "second child");
+        var host = Member('4', "host");
+        var independent = Member('5', "independent");
+        foreach (var node in new[] { independent, first, nested, second, host, coordinator }) store.Put(node);
+        store.Set("cluster", new string('a', 32));
+        store.Set("self", coordinator.Id);
+        Assert(store.ChangeNodePlacement(first.Id, host.Id) && store.ChangeNodePlacement(second.Id, host.Id) &&
+            store.ChangeNodePlacement(nested.Id, first.Id), "Could not save prioritized node placements");
+
+        var audit = CoordinatorState.Bootstrap(store, identity, new string('a', 40));
+        Assert(CoordinatorState.Activate(store), "Could not activate the test coordinator");
+        var ready = CoordinatorState.Complete(store, identity, audit.Configuration.Revision);
+        var reordered = CoordinatorState.Place(store, identity, ready.Configuration.Revision, second.Id, host.Id, first.Id);
+        var final = CoordinatorState.Place(store, identity, reordered.Configuration.Revision, independent.Id, second.Id, first.Id);
+        var priorities = final.Configuration.Members.ToDictionary(member => member.Node, member => member.Priority);
+        Assert(priorities[independent.Id] > priorities[first.Id], "The independent node must outrank at least one child in this fixture");
+
+        string[] ids = [coordinator.Id, host.Id, "├ " + second.Id, "└ " + first.Id, "  └ " + nested.Id, independent.Id];
+        int[] values = [priorities[coordinator.Id], priorities[host.Id], priorities[second.Id], priorities[first.Id],
+            priorities[nested.Id], priorities[independent.Id]];
+        foreach (var tap in new[] { false, true })
+        {
+            var rows = App.NodeRows(store, null, tap);
+            Assert(rows.Select(row => row[0].Value).SequenceEqual(ids), "Node-list priority ordering depends on displaying the priority column");
+            var detailed = App.NodeRows(store, null, tap, showVersion: true, showPriority: true);
+            var columns = App.ListNodeColumns(tap, showVersion: true, showPriority: true);
+            Assert(columns[0] == "Приоритет" && columns[1] == "ID" && columns[^1] == "Версия" &&
+                detailed.All(row => row.Length == columns.Length) && detailed[0][^1].Value == "1.1.0" &&
+                detailed.Select(row => row[1].Value).SequenceEqual(ids) && detailed.Select(row => row[0].Value).SequenceEqual(values.Select(value => value.ToString())),
+                "Priority must precede the indented ID in both views while preserving priority order and the version column");
+        }
+        Console.WriteLine("PASS: signed priorities, sorted root nodes and siblings, intact nested branches and optional leading priority columns.");
+
+        static Node Member(char symbol, string name) => new(new string(symbol, 16), name, "192.0.2.2", new string(symbol, 64), App.Now);
     }
 }
