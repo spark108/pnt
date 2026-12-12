@@ -13,6 +13,7 @@ sealed class MultiplexSession(Peer raw, bool client, Func<Stream, Task> accept)
     readonly CancellationTokenSource stop = new();
     readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     int nextId = client ? -1 : 0;
+    int closing;
     long lastRead = Environment.TickCount64;
     public bool Alive => !stop.IsCancellationRequested;
     public string Fingerprint => raw.RemoteFingerprint;
@@ -100,10 +101,13 @@ sealed class MultiplexSession(Peer raw, bool client, Func<Stream, Task> accept)
 
     public void Close()
     {
-        if(stop.IsCancellationRequested)return;
-        stop.Cancel();raw.Dispose();
-        foreach(var stream in streams.Values)stream.Abort();
-        completion.TrySetResult();
+        if (Interlocked.Exchange(ref closing, 1) != 0) return;
+        try { stop.Cancel(); raw.Dispose(); }
+        finally
+        {
+            foreach (var stream in streams.Values) stream.Abort();
+            completion.TrySetResult();
+        }
     }
 
     sealed class LogicalStream(MultiplexSession session,int id) : Stream

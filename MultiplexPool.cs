@@ -17,6 +17,8 @@ static class MultiplexPool
     internal static string Address(string self, string fingerprint, string fallback) => addresses.TryGetValue(Key(self, fingerprint), out var configured) ? configured : fallback;
     internal static bool IsService(string self) => handlers.ContainsKey(self);
     static string Key(string self, string fingerprint) => self + ":" + fingerprint;
+    static string EndpointKey(string self, string fingerprint, int port) =>
+        Key(self, fingerprint) + (port == 442 ? "" : ":" + port);
     internal static bool IsRevoked(string self, string fingerprint) => revoked.ContainsKey((self, fingerprint));
 
     static void RequirePeer(string self, string fingerprint)
@@ -24,9 +26,27 @@ static class MultiplexPool
         if (IsRevoked(self, fingerprint)) throw new IOException("Идентичность узла PNT отозвана.");
     }
 
+    static MultiplexSession? Existing(string self, string fingerprint, int port) =>
+        !IsRevoked(self, fingerprint) && sessions.TryGetValue(EndpointKey(self, fingerprint, port), out var session) && session.Alive
+            ? session : null;
+
+    internal static bool HasSession(string self, string fingerprint, int port) => Existing(self, fingerprint, port) is not null;
+
+    internal static async Task<Peer?> OpenExisting(string self, string fingerprint, int port, CancellationToken token)
+    {
+        if (Existing(self, fingerprint, port) is not { } session) return null;
+        try
+        {
+            var stream = await session.Open(token);
+            return new Peer(stream, session.Fingerprint, session.RemoteId);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is IOException or OperationCanceledException or ObjectDisposedException)
+        { return null; }
+    }
+
     public static async Task<Peer> Connect(string ip, string fingerprint, X509Certificate2 cert, CancellationToken token, int port = 442)
     {
-        var self = Certificate.Id(cert); var key = Key(self, fingerprint) + (port == 442 ? "" : ":" + port);
+        var self = Certificate.Id(cert); var key = EndpointKey(self, fingerprint, port);
         RequirePeer(self, fingerprint);
         var gate = gates.GetOrAdd(key, _ => new SemaphoreSlim(1,1));
         await gate.WaitAsync(token);
@@ -63,12 +83,12 @@ static class MultiplexPool
         finally { gate.Release(); }
     }
 
-    internal static async Task Accept(Peer raw, string self, bool bidirectional)
+    internal static async Task Accept(Peer raw, string self, bool bidirectional, int port = 442)
     {
         RequirePeer(self, raw.RemoteFingerprint);
         await Peer.Send(raw.Stream, new Message("mux-ready", self));
         var session = Create(raw, self, false);
-        if (bidirectional) sessions.AddOrUpdate(Key(self, raw.RemoteFingerprint), session, (_, old) => old.Alive ? old : session);
+        if (bidirectional) sessions.AddOrUpdate(EndpointKey(self, raw.RemoteFingerprint, port), session, (_, old) => old.Alive ? old : session);
         session.Start();
         await session.Completion;
     }

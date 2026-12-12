@@ -24,6 +24,24 @@ static class QuicTransport
 
     internal static void Register(string self, Func<Stream, string, string, Task> handler) => handlers[self] = handler;
 
+    static Session? Existing(string self, string fingerprint, int port) =>
+        Enabled && Supported && !MultiplexPool.IsRevoked(self, fingerprint) && sessions.TryGetValue(Key(self, fingerprint, port), out var session) && session.Alive
+            ? session : null;
+
+    internal static bool HasSession(string self, string fingerprint, int port) => Existing(self, fingerprint, port) is not null;
+
+    internal static async Task<Peer?> OpenExisting(string self, string fingerprint, int port, CancellationToken token)
+    {
+        if (Existing(self, fingerprint, port) is not { } session) return null;
+        try { return await session.Open(token); }
+        catch when (!token.IsCancellationRequested)
+        {
+            session.Close();
+            retryAfter[Key(self, fingerprint, port)] = Environment.TickCount64 + 30_000;
+            return null;
+        }
+    }
+
     internal static bool DisposeStream(Stream stream)
     {
         if (!Supported || stream is not QuicStream quic) return false;

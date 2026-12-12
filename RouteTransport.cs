@@ -5,9 +5,10 @@ using Microsoft.Data.Sqlite;
 namespace Pnt;
 
 // Discovery opens control channels only. Application tasks are sent after a route is selected.
-sealed class RouteTransport(Store db, X509Certificate2 cert)
+sealed class RouteTransport(Store db, X509Certificate2 cert, int controlPort = 442)
 {
     readonly SemaphoreSlim topologyGate = new(1, 1);
+    internal int ControlPort { get; set; } = controlPort == 0 ? 442 : controlPort;
     long topologyTime;
 
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> scans = new();
@@ -24,12 +25,21 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
             limit.CancelAfter(TimeSpan.FromSeconds(8));
             return await OpenPath([self], Guid.NewGuid().ToString("N"), limit.Token);
         }
+        if (MultiplexPool.IsService(self))
+        {
+            var warm = await TryWarmRoute(self, target, reserve: false, progress, cancellation);
+            if (warm is not null) return warm;
+        }
+        else if (await ConnectViaService(self, target, progress, cancellation) is { } routed)
+            return routed;
         for (var pass = 0; pass < 3; pass++)
         {
             var members = ActiveMembers();
             var active = members.Select(n => n.Id).ToHashSet();
             if (!active.Contains(self) || !active.Contains(target)) throw new IOException("Узел исключён или недоступен.");
             var policy = new RelayPolicy(members);
+            if (pass == 2 && MultiplexPool.IsService(self) &&
+                await TryWarmRoute(self, target, reserve: true, progress, cancellation) is { } backup) return backup;
             foreach (var route in db.Routes(target).Where(r => App.Now-r.Updated < RouteCache.FreshFor && r.Path.All(active.Contains)&&(policy.ReserveCount(r.Path)>0)==(pass==2))
                 .OrderBy(r=>policy.Rank(r.Path)).ThenByDescending(r=>r.Primary).ThenBy(r=>r.Ms))
             {
@@ -40,7 +50,7 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                     progress?.Invoke("Соединение по маршруту: " + string.Join(" → ", route.Path.Select(Name)));
                     using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
                     limit.CancelAfter(TimeSpan.FromSeconds(8));
-                    peer = await OpenPath(route.Path, Guid.NewGuid().ToString("N"), limit.Token);
+                    peer = await OpenApplicationPath(route.Path, Guid.NewGuid().ToString("N"), existingOnly: false, limit.Token);
                 }
                 catch when (!cancellation.IsCancellationRequested)
                 {
@@ -58,6 +68,76 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
             }
         }
         throw new IOException("Нет подтверждённого маршрута к узлу.");
+    }
+
+    internal const string LocalRoute = "route-local";
+
+    async Task<Peer?> ConnectViaService(string self, string target, Action<string>? progress, CancellationToken token)
+    {
+        Peer? local = null;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(22));
+        try
+        {
+            local = await Peer.Connect("127.0.0.1", Certificate.Fingerprint(cert), cert, budget.Token, ControlPort);
+            await Peer.Send(local.Stream, new Message(LocalRoute, self, Target: target), budget.Token);
+            var result = await Peer.Read(local.Stream, budget.Token);
+            // An older local service does not recognize route-local. No application task has been sent yet.
+            if (result?.Name != LocalRoute) return null;
+            if (result.Type != "ready" || result.RequestId is not { Length: 32 } || result.Hops is not { Length: > 1 } path ||
+                path[0] != self || path[^1] != target)
+                throw new IOException(result.Error ?? "Маршрут PNT не подтверждён.");
+            progress?.Invoke("Соединение по маршруту: " + string.Join(" → ", path.Select(Name)));
+            local.RouteReady = result;
+            var peer = local;
+            local = null;
+            return peer;
+        }
+        finally { local?.Dispose(); }
+    }
+
+    async Task<Peer?> TryWarmRoute(string self, string target, bool reserve, Action<string>? progress, CancellationToken token)
+    {
+        var members = ActiveMembers().ToDictionary(node => node.Id);
+        if (!members.ContainsKey(self) || !members.TryGetValue(target, out var remote)) return null;
+        var policy = new RelayPolicy(members.Values);
+        var known = db.Routes(target).Where(route => route.Updated > 0 && App.Now - route.Updated < RouteCache.FreshFor).ToArray();
+        var direct = new[] { self, target };
+        var pool = RoutedChannels.Find(self);
+        var attempted = new HashSet<string>(StringComparer.Ordinal);
+        var warm = await TryPaths(new[] { direct }.Concat(pool?.PathsTo(remote) ?? []).Concat(known.Select(route => route.Path)));
+        if (warm is not null) return warm;
+        return members.Values.Any(node => node.Id != self && node.Id != target && Peer.HasSession(self, node.Cert, ControlPort))
+            ? await TryPaths(RoutePlanner.Paths(db, self, target)) : null;
+
+        async Task<Peer?> TryPaths(IEnumerable<string[]> choices)
+        {
+            var paths = choices.Where(path => path.Length >= 2 && path[0] == self && path[^1] == target && path.All(members.ContainsKey))
+                .Where(path => (policy.ReserveCount(path) != 0) == reserve)
+                .Where(path => pool?.HasPath(path, remote.Cert) == true || Peer.HasSession(self, members[path[1]].Cert, ControlPort))
+                .OrderBy(policy.Rank).ThenByDescending(path => known.Any(route => route.Primary && route.Path.SequenceEqual(path)));
+            foreach (var path in paths)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!attempted.Add(string.Join('/', path))) continue;
+                try
+                {
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    limit.CancelAfter(TimeSpan.FromSeconds(3));
+                    var peer = await OpenApplicationPath(path, Guid.NewGuid().ToString("N"), existingOnly: true, limit.Token);
+                    try
+                    {
+                        progress?.Invoke("Соединение по маршруту: " + string.Join(" → ", path.Select(node => members[node].Name)));
+                        peer.RouteReady = peer.RouteReady! with { PingMs = known.FirstOrDefault(route => route.Path.SequenceEqual(path))?.Ms };
+                        return peer;
+                    }
+                    catch { peer.Dispose(); throw; }
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or OperationCanceledException or System.Security.Authentication.AuthenticationException) { }
+            }
+            token.ThrowIfCancellationRequested();
+            return null;
+        }
     }
 
     internal static Peer CompleteOpen(Peer peer, double latency, Action recordSuccess, CancellationToken cancellation)
@@ -84,7 +164,16 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
         cancellation.ThrowIfCancellationRequested();
     }
 
-    async Task<Peer> OpenPath(string[] path, string requestId, CancellationToken token)
+    internal Task<Peer> OpenApplicationPath(string[] path, string requestId, bool existingOnly, CancellationToken token)
+    {
+        var pool = RoutedChannels.Find(Certificate.Id(cert));
+        if (pool is not null && path.Length > 1 && !HasRevokedHop(path) && ResolveActive(path[^1]) is { } target)
+            return pool.Open(path, target, requestId, existingOnly,
+                (offer, cancellation) => OpenPath(path, requestId, cancellation, offer), token);
+        return OpenPath(path, requestId, token, existingOnly ? RoutedChannels.WarmRoute : null);
+    }
+
+    async Task<Peer> OpenPath(string[] path, string requestId, CancellationToken token, string? offer = null)
     {
         var self = Certificate.Id(cert);
         if (HasRevokedHop(path)) throw new IOException("Маршрут проходит через исключённый узел.");
@@ -93,8 +182,10 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
         Peer? peer = null;
         try
         {
-            peer = await Peer.Connect(next.Id == self ? "127.0.0.1" : next.Ip, next.Cert, cert, token);
-            await Peer.Send(peer.Stream, new Message("route-open", self, Target: path[^1], Hops: path,
+            peer = RoutedChannels.ExistingOnly(offer)
+                ? await Peer.OpenExisting(self, next.Cert, token, ControlPort) ?? throw new IOException("Прямой канал PNT закрыт.")
+                : await Peer.Connect(next.Id == self ? "127.0.0.1" : next.Ip, next.Cert, cert, token, ControlPort);
+            await Peer.Send(peer.Stream, new Message("route-open", self, Name: offer, Target: path[^1], Hops: path,
                 RequestId: requestId, Deadline: App.Now+20_000)).WaitAsync(token);
             var reply = await Peer.Read(peer.Stream).WaitAsync(token);
             if (reply?.Type != "ready" || reply.RequestId != requestId || reply.Hops is null || !reply.Hops.SequenceEqual(path))
@@ -131,7 +222,8 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                 try
                 {
                     await slots.WaitAsync(budget.Token); entered=true;
-                    using var peer = await OpenPath(path,Guid.NewGuid().ToString("N"),budget.Token);
+                    using var peer = await OpenPath(path, Guid.NewGuid().ToString("N"), budget.Token,
+                        RoutedChannels.Find(self)?.MaintainsDirectLinks == true ? RoutedChannels.WarmRoute : null);
                     return (Path: path, Ms: (double?)await LatencyProbe.Measure(peer,self,target,budget.Token,1));
                 }
                 // The shared scan deadline does not establish that this path is unavailable.
@@ -160,7 +252,7 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
         if (!members.Contains(self) || request.Target is null || !members.Contains(request.Target) || !path.All(members.Contains)) return [];
         if (!MultiplexPool.IsService(self))
         {
-            using var local = await Peer.Connect("127.0.0.1", Certificate.Fingerprint(cert), cert);
+            using var local = await Peer.Connect("127.0.0.1", Certificate.Fingerprint(cert), cert, port: ControlPort);
             await Peer.Send(local.Stream, request with { Id = self, Hops = [] });
             var found = await Peer.Read(local.Stream).WaitAsync(TimeSpan.FromSeconds(12));
             var active = ActiveMembers().Select(node => node.Id).ToHashSet();
@@ -192,7 +284,8 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                 await slots.WaitAsync(budget.Token);entered=true;
                 if (ResolveActive(next.Id) is not { } current) return [];
                 var watch=Stopwatch.StartNew();
-                using var peer=await Peer.Connect(current.Ip,current.Cert,cert,budget.Token);
+                using var peer = await OpenKnownLink(self, current, budget.Token);
+                if (peer is null) return [];
                 await Peer.Send(peer.Stream,request with {Id=self,Hops=path,PingMs=cost+watch.Elapsed.TotalMilliseconds}).WaitAsync(budget.Token);
                 var reply=await Peer.Read(peer.Stream).WaitAsync(budget.Token);
                 return reply?.Type=="route-found" && reply.RequestId==request.RequestId ? reply.Routes ?? [] : Array.Empty<string[]>();
@@ -236,7 +329,7 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
             if (!members.Any(node => node.Id == self)) return;
             if (!MultiplexPool.IsService(self))
             {
-                using var local = await Peer.Connect("127.0.0.1", Certificate.Fingerprint(cert), cert, token);
+                using var local = await Peer.Connect("127.0.0.1", Certificate.Fingerprint(cert), cert, token, ControlPort);
                 await Peer.Send(local.Stream, new Message("route-info", self)).WaitAsync(TimeSpan.FromSeconds(5), token);
                 var reply = await Peer.Read(local.Stream).WaitAsync(TimeSpan.FromSeconds(5), token);
                 foreach (var link in reply?.Links ?? []) db.PutLink(link);
@@ -252,7 +345,8 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                 {
                     await slots.WaitAsync(limit.Token); entered = true;
                     if (ResolveActive(node.Id) is not { } current) return;
-                    using var peer = await Peer.Connect(current.Ip, current.Cert, cert, limit.Token);
+                    using var peer = await OpenKnownLink(self, current, limit.Token);
+                    if (peer is null) return;
                     await Peer.Send(peer.Stream, new Message("route-info", self)).WaitAsync(limit.Token);
                     var reply = await Peer.Read(peer.Stream).WaitAsync(limit.Token);
                     if (reply?.Type == "route-info")
@@ -260,7 +354,8 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
                         foreach (var ping in reply.Links ?? reply.Pings ?? []) db.PutLink(ping);
                     }
                     if (ResolveActive(node.Id) is not { } measuredNode) return;
-                    using var measurement=await Peer.Connect(measuredNode.Ip,measuredNode.Cert,cert,limit.Token);
+                    using var measurement = await OpenKnownLink(self, measuredNode, limit.Token);
+                    if (measurement is null) return;
                     var ms=await LatencyProbe.Measure(measurement,self,node.Id,limit.Token);
                     db.PutLink(new PingReport(self,node.Id,ms,App.Now,true,[self,node.Id]));
                 }
@@ -271,6 +366,74 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
         finally { topologyGate.Release(); }
     }
 
+    internal async Task MaintainDirectLinks(CancellationToken token)
+    {
+        var self = Certificate.Id(cert);
+        using var maintenance = RoutedChannels.Find(self)?.MaintainLinks();
+        var pending = new Dictionary<string, (long NextTry, int Failures)>();
+        using var parallel = new SemaphoreSlim(4);
+        long nextLog = 0;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try { await Reconnect(); }
+                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or SqliteException or InvalidOperationException)
+                {
+                    if (Environment.TickCount64 >= nextLog)
+                    {
+                        Console.Error.WriteLine("pnt: direct links: " + error.GetBaseException().Message);
+                        nextLog = Environment.TickCount64 + 30_000;
+                    }
+                }
+                await Task.Delay(2_000, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+
+        async Task Reconnect()
+        {
+            var members = ActiveMembers();
+            if (!members.Any(node => node.Id == self)) return;
+            var peers = members.Where(node => node.Id != self).ToArray();
+            var missing = peers.Where(node => !Peer.HasSession(self, node.Cert, ControlPort)).ToArray();
+            var missingKeys = missing.Select(node => node.Cert).ToHashSet(StringComparer.Ordinal);
+            foreach (var fingerprint in pending.Keys.Where(key => !missingKeys.Contains(key)).ToArray()) pending.Remove(fingerprint);
+
+            var now = Environment.TickCount64;
+            var attempts = await Task.WhenAll(missing.Where(node => pending.GetValueOrDefault(node.Cert).NextTry <= now).Select(async node =>
+            {
+                await parallel.WaitAsync(token);
+                try
+                {
+                    if (Peer.HasSession(self, node.Cert, ControlPort)) return (node.Cert, Connected: true);
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    limit.CancelAfter(TimeSpan.FromSeconds(7));
+                    using var link = await Peer.Connect(node.Ip, node.Cert, cert, limit.Token, ControlPort);
+                    return (node.Cert, Connected: Peer.HasSession(self, node.Cert, ControlPort));
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && error is IOException or OperationCanceledException or
+                    System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException or InvalidOperationException)
+                { return (node.Cert, Connected: false); }
+                finally { parallel.Release(); }
+            }));
+            foreach (var attempt in attempts)
+            {
+                if (attempt.Connected) { pending.Remove(attempt.Cert); continue; }
+                var failures = Math.Min(4, pending.GetValueOrDefault(attempt.Cert).Failures + 1);
+                pending[attempt.Cert] = (Environment.TickCount64 + (2_000 << failures) + Random.Shared.Next(0, 1_000), failures);
+            }
+        }
+    }
+
+    Task<Peer?> OpenKnownLink(string self, Node remote, CancellationToken token) =>
+        RoutedChannels.Find(self)?.MaintainsDirectLinks == true
+            ? Peer.OpenExisting(self, remote.Cert, token, ControlPort)
+            : OpenLegacyLink(remote, token);
+
+    async Task<Peer?> OpenLegacyLink(Node remote, CancellationToken token) =>
+        await Peer.Connect(remote.Ip, remote.Cert, cert, token, ControlPort);
+
     Node[] ActiveMembers()
     {
         var revoked = CoordinatorRevocations.Load(db).Select(record => (record.Decision.Node, record.Decision.Fingerprint)).ToHashSet();
@@ -280,7 +443,7 @@ sealed class RouteTransport(Store db, X509Certificate2 cert)
     Node? ResolveActive(string id) => db.Resolve(id) is { Removed: false } node && node.Id == id &&
         !CoordinatorRevocations.Contains(db, node) ? node : null;
 
-    bool HasRevokedHop(string[] path)
+    internal bool HasRevokedHop(string[] path)
     {
         var revoked = CoordinatorRevocations.Load(db).Where(record => path.Contains(record.Decision.Node))
             .Select(record => record.Decision).ToArray();

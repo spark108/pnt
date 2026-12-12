@@ -56,7 +56,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     readonly ComponentCache components = new(db, cert);
     readonly StorageNetwork storageNetwork = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
-    readonly RouteTransport routing = new(db, cert);
+    readonly RouteTransport routing = new(db, cert, controlPort);
 
     public async Task Run()
     {
@@ -76,6 +76,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         PublishUpdateState();
         var control = new TcpListener(IPAddress.Any, ControlPort); control.Start();
         ControlPort=((IPEndPoint)control.LocalEndpoint).Port;
+        routing.ControlPort = ControlPort;
         Firewall.Open(ControlPort);
         QuicListener? udp = null;
         try { udp = await QuicTransport.Listen(cert, new IPEndPoint(IPAddress.Any, ControlPort), QuicMember, stop.Token); }
@@ -96,6 +97,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
             ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
+        var directLinksWork = routing.MaintainDirectLinks(stop.Token);
         var nodeReportWork = RunNodeReports(nodeOperations, stop.Token);
         var updateWork = Rollout is { } rollout && Migration is { } migration && Storage is { } updateStorage
             ? Task.Run(() => rollout.Run(migration, updateStorage, components, routing, stop.Token))
@@ -132,6 +134,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
             await FinishMaintenance(maintenanceWork);
+            await FinishMaintenance(directLinksWork);
             await nodeReportWork;
             await updateWork;
             await coldWork;
@@ -392,7 +395,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await Peer.Send(peer.Stream, new Message("error", Error: "Идёт переход или обновление PNT. Приём узлов временно приостановлен."));
             else if (request.Type == "enroll-v2")
                 await CoordinatorEnrollment.Receive(db, cert, peer, request, stop.Token);
-            else if (Migration?.Current is not null || CoordinatorState.Load(db) is not null)
+            else if (Migration?.Current is not null || CoordinatorState.IsConfigured(db))
                 await Peer.Send(peer.Stream, new Message("error", Error: "Кластер требует подписанного приёма с закреплённым сертификатом координатора."));
             else if (request.Type == "enroll")
                 await Enrollment.Receive(db, cert, peer, request, stop.Token);
@@ -412,7 +415,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             return;
         }
         var known = db.Nodes().FirstOrDefault(x => x.Id == request.Id && x.Cert == peer.RemoteFingerprint);
-        if (CoordinatorState.Load(db) is not null &&
+        if (CoordinatorState.IsConfigured(db) &&
             (known is null || db.Resolve(known.Id)?.Cert != peer.RemoteFingerprint))
         {
             await Peer.Send(peer.Stream, new Message("error", Error: "Сертификат отсутствует в действующем подписанном составе."));
@@ -432,7 +435,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         {
             if(!known.BehindNat && Enrollment.Private(known.Ip) && peer.RemoteAddress is IPAddress remoteAddress && remoteAddress.MapToIPv4().ToString()!=known.Ip)
                 db.Put(known with{BehindNat=true,Version=Math.Max(App.Now,known.Version+1)});
-            await MultiplexPool.Accept(peer, id, request.Name == "service"); return;
+            await MultiplexPool.Accept(peer, id, request.Name == "service", routing.ControlPort); return;
         }
         await Dispatch(peer.Stream, request);
     }
@@ -454,6 +457,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     void RegisterMultiplex()
     {
         LinkTraffic.Register(id,QuicMember);
+        RoutedChannels.Register(id, cert, (stream, path, fingerprint) => DispatchRoutedTask(stream, path, null, fingerprint), TrackTraffic, stop.Token);
         MultiplexPool.Register(id, async (stream, fingerprint, remote) =>
     {
         var request = await Peer.Read(stream).WaitAsync(TimeSpan.FromSeconds(20));
@@ -599,6 +603,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 break;
             case "route-open":
                 await OpenFixedRoute(stream, request); break;
+            case RouteTransport.LocalRoute when request.Id == id && !routed:
+                await OpenLocalRoute(stream, request.Target); break;
             case "sync":
                 await Merge(request);
                 await Peer.Send(stream, Sync() with { RequestId = request.RequestId });
@@ -667,6 +673,29 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         }
     }
 
+    async Task OpenLocalRoute(Stream incoming, string? target)
+    {
+        Peer peer;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        budget.CancelAfter(TimeSpan.FromSeconds(20));
+        try
+        {
+            if (target is null || target == id) throw new IOException("Некорректное назначение маршрута PNT.");
+            peer = await routing.Connect(target, cancellation: budget.Token);
+        }
+        catch (Exception error) when (!stop.IsCancellationRequested && error is IOException or OperationCanceledException)
+        {
+            await Peer.Send(incoming, new Message("error", Name: RouteTransport.LocalRoute, Error: error is OperationCanceledException
+                ? "Истекло время поиска маршрута PNT." : error.Message), stop.Token);
+            return;
+        }
+        using (peer)
+        {
+            await Peer.Send(incoming, peer.RouteReady! with { Name = RouteTransport.LocalRoute }, stop.Token);
+            await CopyBoth(incoming, peer.Stream);
+        }
+    }
+
     async Task OpenFixedRoute(Stream incoming, Message request)
     {
         var path = request.Hops;
@@ -685,18 +714,46 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         {
             var next = db.Resolve(path[index + 1])!;
             using var limit = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Max(1, request.Deadline - App.Now)));
-            using var peer = await Peer.Connect(next.Ip, next.Cert, cert, limit.Token);
-            await Peer.Send(peer.Stream, request with { Id = id }).WaitAsync(limit.Token);
-            var reply = await Peer.Read(peer.Stream).WaitAsync(limit.Token);
+            // A local CLI supplies the path because it has its own process. The service owns the reusable remote channel.
+            if (index == 0 && !RoutedChannels.IsOffer(request.Name))
+            {
+                using var local = await routing.OpenApplicationPath(path, request.RequestId, RoutedChannels.ExistingOnly(request.Name), limit.Token);
+                await Peer.Send(incoming, local.RouteReady! with { Name = null }).WaitAsync(limit.Token);
+                await CopyBoth(incoming, local.Stream);
+                return;
+            }
+
+            using var peer = RoutedChannels.ExistingOnly(request.Name)
+                ? await Peer.OpenExisting(id, next.Cert, limit.Token, routing.ControlPort)
+                : await Peer.Connect(next.Ip, next.Cert, cert, limit.Token, routing.ControlPort);
+            if (peer is null)
+            {
+                await Peer.Send(incoming, new Message("error", Error: "Следующее звено маршрута PNT закрыто.", RequestId: request.RequestId));
+                return;
+            }
+            await Peer.Send(peer.Stream, request with { Id = id }, limit.Token);
+            var reply = await Peer.Read(peer.Stream, limit.Token);
             if (reply is null) return;
-            await Peer.Send(incoming, reply).WaitAsync(limit.Token);
+            await Peer.Send(incoming, reply, limit.Token);
             if (reply.Type == "ready") await CopyBoth(incoming, peer.Stream);
             return;
         }
+
+        if (RoutedChannels.IsOffer(request.Name) && RoutedChannels.Find(id) is { } channels && db.Resolve(path[0]) is { Removed: false } source &&
+            await channels.TryAccept(incoming, request, path, source)) return;
         await Peer.Send(incoming, new Message("ready", Hops: path, RequestId: request.RequestId));
-        var task = await Peer.Read(incoming).WaitAsync(TimeSpan.FromSeconds(20));
+        await DispatchRoutedTask(incoming, path, request.RequestId);
+    }
+
+    async Task DispatchRoutedTask(Stream incoming, string[] path, string? requestId, string? authenticatedFingerprint = null)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+        budget.CancelAfter(TimeSpan.FromSeconds(20));
+        var task = await Peer.Read(incoming, budget.Token);
         if (task is null) return;
-        if (task.RequestId != request.RequestId || task.Id != path[0] || task.Deadline <= App.Now || path.Any(node => db.Resolve(node) is null) ||
+        if (task.RequestId is not { Length: 32 } || requestId is not null && task.RequestId != requestId ||
+            task.Id != path[0] || task.Deadline <= App.Now || path.Any(node => db.Resolve(node) is not { Removed: false }) ||
+            authenticatedFingerprint is not null && !QuicMember(path[0], authenticatedFingerprint) || routing.HasRevokedHop(path) ||
             task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or
                 "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or
                 CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
@@ -710,7 +767,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 CoordinatorTopology.HandoffRequest or CoordinatorTapRequest.Remote or
                 CoordinatorTopology.RolloutCheckRequest or CoordinatorTopology.RolloutStageRequest or CoordinatorTopology.RolloutActivateRequest))
         {
-            await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: task.RequestId)); return;
+            await Peer.Send(incoming, new Message("error", Error: "Запрос просрочен или не соответствует маршруту.", RequestId: requestId ?? task.RequestId)); return;
         }
         if (task.Type != "sync" && task.Type != "tunnel" && task.Target != id)
         {

@@ -11,10 +11,10 @@ static class RoutingChecks
 {
     static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
 
-    sealed class Host(Store db, X509Certificate2 cert, string ip, int delay) : IDisposable
+    sealed class Host(Store db, X509Certificate2 cert, string ip, int delay, int port, bool legacy = false) : IDisposable
     {
-        readonly TcpListener listener = new(IPAddress.Parse(ip),442);
-        readonly Service service = new(db,cert);
+        readonly TcpListener listener = new(IPAddress.Parse(ip), port);
+        readonly Service service = new(db, cert, port);
         public int Delay = delay;
         public bool Online = true;
         public int Accepted;
@@ -35,7 +35,8 @@ static class RoutingChecks
                             {
                                 if (!Online) { socket.Dispose(); return; }
                                 await Task.Delay(Delay);
-                                await (Task)typeof(Service).GetMethod("Handle", BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(service,[socket])!;
+                                if (legacy) await AcceptLegacy(socket);
+                                else await (Task)typeof(Service).GetMethod("Handle", BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(service,[socket])!;
                             }
                             catch { socket.Dispose(); }
                         });
@@ -43,6 +44,20 @@ static class RoutingChecks
                 }
                 catch { }
             });
+        }
+        async Task AcceptLegacy(TcpClient socket)
+        {
+            var self = Certificate.Id(cert);
+            MultiplexPool.Register(self, async (stream, _, source) =>
+            {
+                if (await Peer.Read(stream) is not { Type: "route-open" } opening || opening.Target != self || opening.Id != source) return;
+                await Peer.Send(stream, new Message("ready", Hops: opening.Hops, RequestId: opening.RequestId));
+                if (await Peer.Read(stream) is { Type: "sync" } request && request.RequestId == opening.RequestId)
+                    await Peer.Send(stream, new Message("sync", self, RequestId: request.RequestId));
+            });
+            using var peer = await Peer.Accept(socket, cert);
+            if (await Peer.Read(peer.Stream) is { Type: "mux" } request)
+                await MultiplexPool.Accept(peer, self, request.Name == "service", port);
         }
         public Task Maintain() => (Task)typeof(Service).GetMethod("Maintain",BindingFlags.NonPublic|BindingFlags.Instance)!.Invoke(service,null)!;
         public void Dispose()
@@ -74,6 +89,10 @@ static class RoutingChecks
             Directory.Delete(folder, true);
             return;
         }
+        var available = new TcpListener(IPAddress.Loopback, 0);
+        available.Start();
+        var port = ((IPEndPoint)available.LocalEndpoint).Port;
+        available.Stop();
         using var a = Certificate.Load(Path.Combine(folder,"a.pfx"));
         using var b = Certificate.Load(Path.Combine(folder,"b.pfx"));
         using var c = Certificate.Load(Path.Combine(folder,"c.pfx"));
@@ -89,10 +108,10 @@ static class RoutingChecks
             return db;
         }
         using var da=MakeStore(0);using var db=MakeStore(1);using var dc=MakeStore(2);using var dd=MakeStore(3);
-        using var ha=new Host(da,a,ips[0],0);using var hb=new Host(db,b,ips[1],10);
-        using var hc=new Host(dc,c,ips[2],0);using var hd=new Host(dd,d,ips[3],200);
+        using var ha=new Host(da,a,ips[0],0,port);using var hb=new Host(db,b,ips[1],10,port);
+        using var hc=new Host(dc,c,ips[2],0,port);using var hd=new Host(dd,d,ips[3],200,port);
         ha.Start();hb.Start();hc.Start();hd.Start();
-        var router=new RouteTransport(da,a);
+        var router=new RouteTransport(da,a,port);
         await router.Refresh(ids[2]);
         var saved=da.Routes(ids[2]);
         Assert(saved.Count(r=>r.Updated>0)>=2,"Missing alternate routes");
@@ -100,10 +119,16 @@ static class RoutingChecks
         Assert(initial.Ms==saved.Where(r=>r.Updated>0).Min(r=>r.Ms),"Did not prefer measured fast route");
         using(var disk=new Store(Path.Combine(folder,"0.db"))) Assert(disk.Routes(ids[2]).Count>=2,"Routes not persisted");
         Assert(dc.Self()!.Name=="node-2","Discovery executed a task");
-        Assert((await Forwarding.GetInterfaces(da,a,ids[2])).Length>0,"Interface inventory through relays failed");
-        using(var peer=await new RouteTransport(da,a).Connect(ids[2]))
+        using (var interfaces = await router.Connect(ids[2]))
+        {
+            var inventory = await RouteTransport.SendTask(interfaces, new Message("interfaces", ids[0], Target: ids[2]));
+            Assert((await RouteTransport.ReadResult(interfaces, inventory.RequestId, TimeSpan.FromSeconds(5))).Interfaces is { Length: > 0 },
+                "Interface inventory through relays failed");
+        }
+        using(var peer=await new RouteTransport(da,a,port).Connect(ids[2]))
         {
             Assert(peer.RouteReady!.Hops!.SequenceEqual(initial.Path),"Wrong fixed path");
+            Assert(peer.Transport == "pnt-route-channel", "A compatible endpoint did not use the routed channel");
             var request=await RouteTransport.SendTask(peer,new Message("sync",ids[0],Nodes:[dc.Self()! with{Name="applied",Version=App.Now+1}]));
             var result=await RouteTransport.ReadResult(peer,request.RequestId,TimeSpan.FromSeconds(5));
             Assert(result.Type=="sync"&&dc.Self()!.Name=="applied","Task did not reach endpoint");
@@ -117,7 +142,7 @@ static class RoutingChecks
         var accepted=hb.Accepted;
         await Task.WhenAll(Enumerable.Range(0,20).Select(async _ =>
         {
-            using var peer=await Peer.Connect(ips[1],Certificate.Fingerprint(b),a);
+            using var peer=await Peer.Connect(ips[1],Certificate.Fingerprint(b),a,port:port);
             await Peer.Send(peer.Stream,new Message("route-info",ids[0]));
             Assert((await Peer.Read(peer.Stream))?.Type=="route-info","Concurrent logical stream failed");
         }));
@@ -130,7 +155,7 @@ static class RoutingChecks
             Assert((await RouteTransport.ReadResult(busy,request.RequestId,TimeSpan.FromSeconds(5))).Type=="ready","Tunnel failed");
             var transfer=busy.Stream.WriteAsync(new byte[16*1024*1024].AsMemory()).AsTask();
             await Task.Delay(300);
-            using(var other=await Peer.Connect(ips[1],Certificate.Fingerprint(b),a))
+            using(var other=await Peer.Connect(ips[1],Certificate.Fingerprint(b),a,port:port))
             {
                 await Peer.Send(other.Stream,new Message("route-info",ids[0]));
                 Assert((await Peer.Read(other.Stream).WaitAsync(TimeSpan.FromSeconds(3)))?.Type=="route-info","Slow stream blocked control traffic");
@@ -156,8 +181,10 @@ static class RoutingChecks
         echo.Stop();await echoWork.WaitAsync(TimeSpan.FromSeconds(5));
         var failedId=initial.Path[1]; var failedHost=failedId==ids[1]?hb:hd;
         failedHost.Online=false; MultiplexPool.CloseLocal(failedId);
+        await WaitUntil(() => !Peer.HasSession(ids[0], Certificate.Fingerprint(failedId == ids[1] ? b : d), port));
         using(var peer=await router.Connect(ids[2])) Assert(!peer.RouteReady!.Hops!.Contains(failedId),"Did not use backup after primary failure");
         failedHost.Online=true;
+        await CheckLongLivedRoutes(folder, router, da, dc, a, b, c, ha, hb, hc, ips[1], ips[2], port);
         var before=da.Routes(ids[2]).Max(r=>r.Streak);
         var maintenance=ha.Maintain();
         await Task.Delay(36_000);
@@ -173,8 +200,75 @@ static class RoutingChecks
         using var cancelled=new CancellationTokenSource();cancelled.Cancel();
         try { using var peer=await router.Connect(ids[2],cancellation:cancelled.Token);throw new Exception("Cancellation ignored"); }
         catch(OperationCanceledException) { }
-        Console.WriteLine("PASS: discovery, persisted backups, fixed dispatch, deadlines, failover, background refresh, hysteresis, cancellation, concurrent streams reuse TLS");
+        Console.WriteLine("PASS: discovery, persisted backups, deadlines, bidirectional routed channels, relay failover, direct recovery, legacy routing, background refresh, hysteresis and cancellation");
         // The OS temp directory is retained for diagnostics; it contains only test identities.
+    }
+
+    static async Task WaitUntil(Func<bool> condition)
+    {
+        using var due = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        while (!condition()) await Task.Delay(100, due.Token);
+    }
+
+    static async Task CheckLongLivedRoutes(string folder, RouteTransport router, Store da, Store dc,
+        X509Certificate2 a, X509Certificate2 b, X509Certificate2 c, Host ha, Host hb, Host hc, string relayIp, string directIp, int port)
+    {
+        var source = Certificate.Id(a);
+        var target = Certificate.Id(c);
+        var fingerprint = Certificate.Fingerprint(c);
+        MultiplexPool.SetAddress(source, fingerprint, directIp);
+        using var stop = new CancellationTokenSource();
+        var recovery = router.MaintainDirectLinks(stop.Token);
+        try
+        {
+            await WaitUntil(() => Peer.HasSession(source, fingerprint, port));
+            using (var direct = await router.Connect(target))
+            {
+                Assert(direct.RouteReady!.Hops!.SequenceEqual(new[] { source, target }), "Traffic did not return to the recovered direct link");
+                var request = await RouteTransport.SendTask(direct, new Message("sync", source));
+                Assert((await RouteTransport.ReadResult(direct, request.RequestId, TimeSpan.FromSeconds(5))).Type == "sync", "Recovered route did not carry traffic");
+            }
+            var accepted = ha.Accepted + hc.Accepted;
+            using (var reverse = await new RouteTransport(dc, c, port).Connect(source))
+            {
+                Assert(reverse.Transport == "pnt-route-channel" && reverse.RouteReady!.Hops!.SequenceEqual(new[] { target, source }),
+                    "The accepted route did not support reverse traffic");
+                var request = await RouteTransport.SendTask(reverse, new Message("sync", target));
+                Assert((await RouteTransport.ReadResult(reverse, request.RequestId, TimeSpan.FromSeconds(5))).Type == "sync", "Reverse request failed");
+            }
+            Assert(ha.Accepted + hc.Accepted == accepted, "Reverse route created a new physical connection");
+        }
+        finally { stop.Cancel(); await recovery; }
+
+        // A-C is unreachable again. Warm both relay legs before sending the next routed request.
+        MultiplexPool.SetAddress(source, fingerprint, "127.0.0.9");
+        MultiplexPool.CloseLocal(target);
+        await WaitUntil(() => !Peer.HasSession(source, fingerprint, port));
+        var relay = Certificate.Id(b);
+        using (await Peer.Connect(relayIp, Certificate.Fingerprint(b), a, port: port)) { }
+        using (await Peer.Connect(directIp, fingerprint, b, port: port)) { }
+        da.ChangeRoutes(target, _ => [new(target, [source, relay, target], 1, App.Now, 1, 0, 1, true)]);
+        var relayConnections = hb.Accepted + hc.Accepted;
+        using (var failedOver = await router.Connect(target))
+        {
+            Assert(failedOver.RouteReady!.Hops!.SequenceEqual(new[] { source, relay, target }), "The existing relay links did not carry traffic after the break");
+            var request = await RouteTransport.SendTask(failedOver, new Message("sync", source));
+            Assert((await RouteTransport.ReadResult(failedOver, request.RequestId, TimeSpan.FromSeconds(5))).Type == "sync", "Relayed response failed");
+        }
+        Assert(hb.Accepted + hc.Accepted == relayConnections, "Failover reopened either live relay link");
+
+        const string legacyIp = "127.0.0.5";
+        using var legacyIdentity = Certificate.Load(Path.Combine(folder, "legacy.pfx"));
+        var legacy = Certificate.Id(legacyIdentity);
+        var legacyFingerprint = Certificate.Fingerprint(legacyIdentity);
+        da.Put(new Node(legacy, "legacy", legacyIp, legacyFingerprint, App.Now));
+        using var legacyHost = new Host(da, legacyIdentity, legacyIp, 0, port, legacy: true);
+        legacyHost.Start();
+        using (await Peer.Connect(legacyIp, legacyFingerprint, a, port: port)) { }
+        using var fallback = await router.Connect(legacy);
+        Assert(fallback.RouteReady?.Name is null && fallback.Transport != "pnt-route-channel", "The newer service forced the channel protocol on a legacy peer");
+        var sync = await RouteTransport.SendTask(fallback, new Message("sync", source));
+        Assert((await RouteTransport.ReadResult(fallback, sync.RequestId, TimeSpan.FromSeconds(5))).Type == "sync", "Legacy route fallback did not carry the original task");
     }
 
     static void CheckCacheBookkeeping()

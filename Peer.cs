@@ -36,6 +36,7 @@ sealed class Peer : IDisposable
     readonly string? fingerprint;
     readonly string? remoteId;
     readonly IPAddress? remoteAddress;
+    readonly IDisposable? owner;
     public Stream Stream { get; }
     public string Transport { get; } = "tcp";
     public IPAddress? RemoteAddress => socket?.Client.RemoteEndPoint is IPEndPoint endpoint ? endpoint.Address : remoteAddress;
@@ -49,9 +50,13 @@ sealed class Peer : IDisposable
         fingerprint=Certificate.Fingerprint(remote);remoteId=Certificate.Id(remote);
         Stream=LinkTraffic.Wrap(stream,self,remoteId,fingerprint);
     }
-    internal Peer(Stream stream, string fingerprint, string remoteId, IPAddress? remoteAddress = null, string transport = "tcp")
-    { Stream = stream; this.fingerprint = fingerprint; this.remoteId = remoteId; this.remoteAddress = remoteAddress; Transport = transport; }
-    public void Dispose() { if (!QuicTransport.DisposeStream(Stream)) Stream.Dispose(); socket?.Dispose(); }
+    internal Peer(Stream stream, string fingerprint, string remoteId, IPAddress? remoteAddress = null, string transport = "tcp", IDisposable? owner = null)
+    { Stream = stream; this.fingerprint = fingerprint; this.remoteId = remoteId; this.remoteAddress = remoteAddress; Transport = transport; this.owner = owner; }
+    public void Dispose()
+    {
+        try { if (!QuicTransport.DisposeStream(Stream)) Stream.Dispose(); }
+        finally { socket?.Dispose(); owner?.Dispose(); }
+    }
     internal void EnableKeepAlive()
     {
         if(socket==null)return;
@@ -66,6 +71,12 @@ sealed class Peer : IDisposable
         return await QuicTransport.Connect(address, expectedFingerprint, cert, cancellation, port)
             ?? await MultiplexPool.Connect(address, expectedFingerprint, cert, cancellation, port);
     }
+
+    internal static bool HasSession(string self, string fingerprint, int port = 442) =>
+        QuicTransport.HasSession(self, fingerprint, port) || MultiplexPool.HasSession(self, fingerprint, port);
+
+    internal static async Task<Peer?> OpenExisting(string self, string fingerprint, CancellationToken token, int port = 442) =>
+        await QuicTransport.OpenExisting(self, fingerprint, port, token) ?? await MultiplexPool.OpenExisting(self, fingerprint, port, token);
 
     internal static async Task<Peer> ConnectRaw(string ip, string? expectedFingerprint, X509Certificate2 cert, CancellationToken cancellation = default, int port = 442)
     {

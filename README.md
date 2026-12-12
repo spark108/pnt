@@ -94,6 +94,8 @@ Verify identities/certificates before approval. Bootstrap uses trust on first us
 
 A NAT node needs outbound access to a known member, without inbound port mapping. There is no public rendezvous service or UDP hole punching. Confirmed direct paths take priority; alternatives consider NAT transit, latency and stability.
 
+PNT maintains bidirectional connections between reachable peers and reuses authenticated channels for requests between updated nodes. After a direct link fails, new requests can use open links through a relay while the direct connection recovers in the background. Older members continue to use the existing request protocol during a rolling update. An interrupted request may need to be restarted by the caller.
+
 The default node list shows transport IPs, PNT RTT, and intermediate hops. The `[NAT]` marker appears next to the IP address. `--tap` (`-t`) shows TAP MAC addresses, IPs, and ICMP RTT. `node list <source-node>` uses that node's measurements for either view. `--interactive` (`-i`) refreshes either table until Ctrl+C.
 
 An administrative operation on the current node applies locally and sends a signed report. The service queues an undelivered report and retries it. An operation on another node starts with a request to the coordinator. The target accepts the coordinator's signed instruction and returns a signed result. This covers node operations, VPN administration, proxy rules and changes to a node's name or location from the web panel. Storage administration reports local changes. Shell sessions, diagnostic reads and service traffic continue over PNT peer routes.
