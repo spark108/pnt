@@ -57,6 +57,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     readonly StorageNetwork storageNetwork = new(db, cert);
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert, controlPort);
+    readonly NodeVersionLookup nodeVersions = new(db, cert);
 
     public async Task Run()
     {
@@ -186,7 +187,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (CoordinatorRevocations.Contains(db, peer.RemoteId, peer.RemoteFingerprint)) return;
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
-        if (request.Type is LocalStore.RequestType or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
+        if (request.Type is LocalStore.RequestType or NodeVersionLookup.LocalRequest or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             CoordinatorNodeOperations.LocalRequest or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
@@ -200,6 +201,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await Peer.Send(peer.Stream, new Message("error", Error: "Доступ к локальному управлению PNT запрещён."));
             else if (request.Type == LocalStore.RequestType)
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
+            else if (request.Type == NodeVersionLookup.LocalRequest)
+                await Peer.Send(peer.Stream, await nodeVersions.ResolveLocal(request, Migration?.Current?.Configuration, routing, stop.Token), stop.Token);
             else if (request.Type == CoordinatorNodeOperations.LocalRequest)
             {
                 var needsAdministrator = CoordinatorNodeOperations.RequiresLocalAdministrator(request.Name);
@@ -605,6 +608,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await OpenFixedRoute(stream, request); break;
             case RouteTransport.LocalRoute when request.Id == id && !routed:
                 await OpenLocalRoute(stream, request.Target); break;
+            case "sync" when request.Name == NodeVersionLookup.SyncName:
+                await Peer.Send(stream, await nodeVersions.Receive(request, Migration?.Current?.Configuration, routing, stop.Token), stop.Token);
+                break;
             case "sync":
                 await Merge(request);
                 await Peer.Send(stream, Sync() with { RequestId = request.RequestId });

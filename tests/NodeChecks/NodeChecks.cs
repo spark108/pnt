@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -68,6 +70,7 @@ static class NodeChecks
         Console.WriteLine("PASS: reboot confirmation, input validation, OS scheduling plans, rejection of direct remote node mutations and legacy local departure.");
         await CheckPlacement(folder, requester);
         CheckPriorityPlacement(folder, cert);
+        await CheckNodeVersionLookup(folder);
     }
 
     static async Task CheckPlacement(string folder, Store replica)
@@ -162,5 +165,128 @@ static class NodeChecks
         Console.WriteLine("PASS: signed priorities, sorted root nodes and siblings, intact nested branches and optional leading priority columns.");
 
         static Node Member(char symbol, string name) => new(new string(symbol, 16), name, "192.0.2.2", new string(symbol, 64), App.Now);
+    }
+
+    static async Task CheckNodeVersionLookup(string folder)
+    {
+        using var coordinatorIdentity = Certificate.Load(Path.Combine(folder, "version-coordinator.pfx"));
+        using var followerIdentity = Certificate.Load(Path.Combine(folder, "version-follower.pfx"));
+        using var targetIdentity = Certificate.Load(Path.Combine(folder, "version-target.pfx"));
+        using var cachedIdentity = Certificate.Load(Path.Combine(folder, "version-cached.pfx"));
+        Node MakeNode(X509Certificate2 identity, string name, string ip, string? version = null) =>
+            new(Certificate.Id(identity), name, ip, Certificate.Fingerprint(identity), App.Now, SoftwareVersion: version);
+        var coordinator = MakeNode(coordinatorIdentity, "coordinator", "127.0.0.2", "1.1.1");
+        var follower = MakeNode(followerIdentity, "follower", "127.0.0.1", "1.1.1");
+        var target = MakeNode(targetIdentity, "target", "127.0.0.3");
+        var cached = MakeNode(cachedIdentity, "cached", "127.0.0.4");
+        using var coordinatorStore = Create(coordinator);
+        using var followerStore = Create(follower);
+        using var targetStore = Create(target);
+        coordinatorStore.Put(cached with { Version = cached.Version + 1, SoftwareVersion = "1.0.0" });
+        var audit = CoordinatorState.Bootstrap(coordinatorStore, coordinatorIdentity, new string('a', 40));
+        CoordinatorState.Activate(coordinatorStore);
+        foreach (var store in new[] { followerStore, targetStore })
+        {
+            CoordinatorState.Import(store, audit, coordinator.Id);
+            CoordinatorState.Activate(store);
+        }
+        var ready = CoordinatorState.Complete(coordinatorStore, coordinatorIdentity, audit.Configuration.Revision);
+        foreach (var store in new[] { followerStore, targetStore })
+            Assert(CoordinatorState.Accept(store, ready), "The fixture did not accept the coordinator's state");
+        followerStore.Put(followerStore.Resolve(coordinator.Id)! with { Version = App.Now + 1000, SoftwareVersion = null });
+        SeedRoute(followerStore, follower, coordinator);
+        SeedRoute(coordinatorStore, coordinator, target, follower.Id);
+
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        using var followerSocket = new TcpListener(IPAddress.Parse(follower.Ip), 0);
+        followerSocket.Start();
+        var port = ((IPEndPoint)followerSocket.LocalEndpoint).Port;
+        using var coordinatorSocket = new TcpListener(IPAddress.Parse(coordinator.Ip), port);
+        using var targetSocket = new TcpListener(IPAddress.Parse(target.Ip), port);
+        coordinatorSocket.Start();
+        targetSocket.Start();
+        var followerService = Setup(followerStore, followerIdentity);
+        var coordinatorService = Setup(coordinatorStore, coordinatorIdentity);
+        var targetService = Setup(targetStore, targetIdentity);
+        var accepting = new[] { Accept(followerSocket, followerService), Accept(coordinatorSocket, coordinatorService), Accept(targetSocket, targetService) };
+        try
+        {
+            using var peer = await Peer.ConnectRaw(follower.Ip, follower.Cert, followerIdentity, budget.Token, port);
+            await Peer.Send(peer.Stream, new Message(NodeVersionLookup.LocalRequest), budget.Token);
+            var reply = await Peer.Read(peer.Stream, budget.Token);
+            Assert(reply?.Type == NodeVersionLookup.LocalRequest, "The local node metadata command did not get a response");
+            var versions = (reply!.StoreData?.Deserialize<NodeSoftware[]>(App.Json) ?? []).ToDictionary(value => value.Node, value => value.Version);
+            Assert(versions.GetValueOrDefault(coordinator.Id) == ComponentRelease.InstalledVersion, "The coordinator did not return its own version");
+            Assert(versions.GetValueOrDefault(target.Id) == ComponentRelease.InstalledVersion, "The coordinator did not obtain the target version");
+            Assert(coordinatorStore.Routes(target.Id).Any(route => route.Primary && route.Path.SequenceEqual([coordinator.Id, follower.Id, target.Id])),
+                "The target version was not obtained through the configured relay");
+            Assert(versions.GetValueOrDefault(cached.Id) == "1.0.0", "The coordinator did not return the cached version of the offline node");
+            Assert(followerStore.Resolve(target.Id)?.SoftwareVersion is null && coordinatorStore.Resolve(target.Id)?.SoftwareVersion is null,
+                "The read-only metadata lookup modified the roster");
+            foreach (var tap in new[] { false, true })
+            {
+                var old = App.NodeRows(followerStore, null, tap, showVersion: true);
+                var rows = App.NodeRows(followerStore, null, tap, showVersion: true, versions: versions);
+                var index = rows.FindIndex(row => row[0].Value == target.Id);
+                Assert(index >= 0 && rows[index][^1].Value == ComponentRelease.InstalledVersion &&
+                    old[index].SkipLast(1).SequenceEqual(rows[index].SkipLast(1)), "The metadata changed reachability or did not render in one of the tables");
+            }
+
+            using var forged = await Peer.ConnectRaw(coordinator.Ip, coordinator.Cert, followerIdentity, budget.Token, port);
+            var unsigned = new NodeVersionQuery(Guid.NewGuid(), ready.Configuration.Cluster, ready.Configuration.Revision,
+                follower.Id, coordinator.Id, false, [target.Id], App.Now + 10_000);
+            await Peer.Send(forged.Stream, new Message("sync", follower.Id, Name: NodeVersionLookup.SyncName, Target: coordinator.Id,
+                StoreData: JsonSerializer.SerializeToElement(new SignedNodeVersionQuery(unsigned, followerIdentity.RawData, new byte[64]), App.Json)), budget.Token);
+            Assert((await Peer.Read(forged.Stream, budget.Token))?.Error is not null, "The coordinator answered an unsigned metadata query");
+        }
+        finally
+        {
+            foreach (var service in new[] { followerService, coordinatorService, targetService }) service.Stop();
+            foreach (var node in new[] { follower, coordinator, target }) MultiplexPool.CloseLocal(node.Id);
+            await budget.CancelAsync();
+            await Task.WhenAll(accepting);
+        }
+        Console.WriteLine("PASS: node-version lookup via the authenticated coordinator and target, signature checks and both list views.");
+
+        Store Create(Node me)
+        {
+            var store = new Store(Path.Combine(folder, "version-" + me.Name + ".db"));
+            foreach (var node in new[] { coordinator, follower, target, cached }) store.Put(node);
+            store.Set("cluster", new string('a', 32));
+            store.Set("self", me.Id);
+            return store;
+        }
+
+        Service Setup(Store store, X509Certificate2 identity)
+        {
+            var migration = new CoordinatorMigration(store, identity);
+            migration.Start();
+            return new Service(store, identity, port) { Migration = migration };
+        }
+
+        async Task Accept(TcpListener listener, Service service)
+        {
+            var handle = typeof(Service).GetMethod("Handle", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var sessions = new List<Task>();
+            try
+            {
+                while (!budget.IsCancellationRequested)
+                {
+                    var socket = await listener.AcceptTcpClientAsync(budget.Token);
+                    sessions.Add(Handle(socket));
+                }
+            }
+            catch (OperationCanceledException) when (budget.IsCancellationRequested) { }
+            await Task.WhenAll(sessions);
+
+            async Task Handle(TcpClient socket)
+            {
+                using (socket)
+                    await (Task)handle.Invoke(service, [socket])!;
+            }
+        }
+
+        static void SeedRoute(Store store, Node from, Node to, params string[] relays) =>
+            store.ChangeRoutes(to.Id, _ => [new CachedRoute(to.Id, [from.Id, .. relays, to.Id], 1, App.Now, 4, 0, 4, true)]);
     }
 }

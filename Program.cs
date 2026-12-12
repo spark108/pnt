@@ -489,8 +489,9 @@ static class App
                 var listTap = listOptions.Contains("--tap");
                 var listVersion = listOptions.Contains("--version");
                 var listPriority = listOptions.Contains("--priority");
-                if (listOptions.Contains("--interactive")) await WatchNodes(db, listSource, listTap, listVersion, listPriority);
-                else PrintNodes(db, listSource, listTap, listVersion, listPriority);
+                if (listOptions.Contains("--interactive")) await WatchNodes(db, cert, listSource, listTap, listVersion, listPriority);
+                else PrintNodes(db, listSource, listTap, listVersion, listPriority,
+                    listVersion && MissingNodeVersions(db) ? await NodeVersionLookup.Load(cert) : null);
                 break;
             case ["routes"]: PrintRoutes(db, null); break;
             case ["routes", var destination]: PrintRoutes(db, destination); break;
@@ -637,30 +638,60 @@ static class App
         return showVersion ? [.. columns, "Версия"] : columns;
     }
 
-    static void PrintNodes(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false)
+    static void PrintNodes(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false,
+        IReadOnlyDictionary<string, string>? versions = null)
     {
-        var rows = NodeRows(db, fromNode, tap, showVersion, showPriority);
+        var rows = NodeRows(db, fromNode, tap, showVersion, showPriority, versions);
         if (fromNode is not null) Console.WriteLine($"Пинг{(tap ? " TAP" : "")} от узла {db.Resolve(fromNode)!.Name}, измерения за последние 30 секунд:");
         CliOutput.Table(ListNodeColumns(tap, showVersion, showPriority), rows);
     }
-    static async Task WatchNodes(Store db, string? fromNode, bool tap, bool showVersion, bool showPriority)
+    static async Task WatchNodes(Store db, X509Certificate2 cert, string? fromNode, bool tap, bool showVersion, bool showPriority)
     {
         using var stop=new CancellationTokenSource();
         ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
         Console.CancelKeyPress+=cancel;
+        IReadOnlyDictionary<string, string>? versions = null;
+        Task<IReadOnlyDictionary<string, string>>? lookup = null;
+        var nextLookup = 0L;
         try
         {
             if(!Console.IsOutputRedirected)Console.WriteLine("Обновление каждую секунду · Ctrl+C — выход"+(fromNode is null?"":" · пинг от "+CliOutput.Clean(fromNode)));
-            await CliOutput.LiveTable(ListNodeColumns(tap, showVersion, showPriority),
-                () => NodeRows(db, fromNode, tap, showVersion, showPriority), stop.Token);
+            await CliOutput.LiveTable(ListNodeColumns(tap, showVersion, showPriority), Rows, stop.Token);
         }
-        finally{Console.CancelKeyPress-=cancel;}
+        finally
+        {
+            Console.CancelKeyPress-=cancel;
+            stop.Cancel();
+            if (lookup is not null)
+                try { await lookup; } catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+
+        List<CliCell[]> Rows()
+        {
+            if (lookup is { IsCompletedSuccessfully: true })
+            {
+                versions = lookup.Result;
+                lookup = null;
+            }
+            if (showVersion && lookup is null && Now >= nextLookup && !stop.IsCancellationRequested)
+            {
+                nextLookup = Now + 30_000;
+                if (MissingNodeVersions(db)) lookup = NodeVersionLookup.Load(cert, stop.Token);
+            }
+            return NodeRows(db, fromNode, tap, showVersion, showPriority, versions);
+        }
     }
-    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false)
+    static bool MissingNodeVersions(Store db) => db.Nodes().Any(node => !node.Removed && !NodeVersionLookup.Known(node.SoftwareVersion));
+
+    internal static List<CliCell[]> NodeRows(Store db, string? fromNode, bool tap = false, bool showVersion = false, bool showPriority = false,
+        IReadOnlyDictionary<string, string>? versions = null)
     {
         Active(db);
         var source = fromNode is null ? db.Self()! : db.Resolve(fromNode) ?? throw new Exception("Узел для измерения пинга не найден.");
         var nodes = db.Nodes();
+        if (showVersion && versions is { Count: > 0 })
+            nodes = nodes.Select(node => !NodeVersionLookup.Known(node.SoftwareVersion) && versions.TryGetValue(node.Id, out var version)
+                ? node with { SoftwareVersion = version } : node).ToList();
         var roster = CoordinatorPartitionRankState.Project(db) ?? CoordinatorState.Load(db)?.Configuration.Members ?? [];
         var priorities = roster.ToDictionary(member => member.Node, member => (int?)member.Priority, StringComparer.Ordinal);
         int? Priority(Node node) => priorities.GetValueOrDefault(node.Id);
@@ -715,7 +746,7 @@ static class App
     static CliCell[] NodeRow(Node node, bool showVersion, string? priority, CliCell[] cells)
     {
         if (priority is not null) cells = [priority, .. cells];
-        return showVersion ? [.. cells, node.SoftwareVersion ?? "—"] : cells;
+        return showVersion ? [.. cells, NodeVersionLookup.Known(node.SoftwareVersion) ? node.SoftwareVersion! : "—"] : cells;
     }
 
     static CliCell RelayCell(Node node) => node.RelayEnabled ? new("да", "green") : new("резерв", "yellow");
