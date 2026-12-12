@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Pnt;
@@ -121,5 +122,77 @@ static partial class CoordinatorChecks
             MultiplexPool.CloseLocal(nextOwner);
         }
         Console.WriteLine("PASS: durable audit and reconciliation tickets, signed delivery, authorization and idempotent closure after authority transfer");
+        await CheckPartitionBaselineTicket(directory);
+    }
+
+    static async Task CheckPartitionBaselineTicket(string directory)
+    {
+        using var coordinator = Certificate.Load(Path.Combine(directory, "rejoin-ticket-coordinator.pfx"));
+        using var observer = Certificate.Load(Path.Combine(directory, "rejoin-ticket-observer.pfx"));
+        var leader = Certificate.Id(coordinator);
+        var sender = Certificate.Id(observer);
+        var peers = new[] { coordinator, observer };
+        using var current = Create(Path.Combine(directory, "rejoin-ticket-current.db"), coordinator, peers);
+        using var alternative = Create(Path.Combine(directory, "rejoin-ticket-alternative.db"), coordinator, peers);
+        using var knownObserver = Create(Path.Combine(directory, "rejoin-ticket-known.db"), observer, peers);
+        using var unknownObserver = Create(Path.Combine(directory, "rejoin-ticket-unknown.db"), observer, peers);
+        var initial = CoordinatorState.Bootstrap(current, coordinator, Release);
+        CoordinatorState.Activate(current);
+        foreach (var replica in new[] { alternative, knownObserver, unknownObserver })
+        {
+            CoordinatorState.Import(replica, initial, leader);
+            CoordinatorState.Activate(replica);
+        }
+        var known = CoordinatorState.Complete(current, coordinator, initial.Configuration.Revision);
+        var unknown = CoordinatorState.Complete(alternative, coordinator, initial.Configuration.Revision);
+        Require(CoordinatorState.Accept(knownObserver, known) && CoordinatorState.Accept(unknownObserver, unknown),
+            "Rejoin fixture could not initialize its signed forks");
+        var knownProof = CoordinatorPartitionState.Observe(knownObserver, observer, [sender])!;
+        var unknownProof = CoordinatorPartitionState.Observe(unknownObserver, observer, [sender])!;
+        Require(CoordinatorPartitionState.Verify(current, knownProof) && CoordinatorPartitionState.Verify(alternative, unknownProof) &&
+            !CoordinatorPartitionState.Verify(current, unknownProof) && known.Configuration.Cluster == unknown.Configuration.Cluster,
+            "Rejoin fixture did not distinguish a valid unknown baseline from the known authority chain");
+
+        var migration = new CoordinatorMigration(current, coordinator);
+        migration.Start();
+        var service = new Service(current, coordinator, 0) { Migration = migration, Topology = new(current, coordinator) };
+        try
+        {
+            Task<Message> Report(CoordinatorPartitionProof proof) => ProbeThroughLoopback(service, observer, coordinator,
+                new Message(CoordinatorTopology.PartitionReport, Id: sender, Target: leader, Name: known.Configuration.Revision.ToString("N"),
+                    StoreData: JsonSerializer.SerializeToElement(proof, App.Json)));
+
+            var forgedSignature = (byte[])unknownProof.Signature.Clone();
+            forgedSignature[0] ^= 1;
+            var forged = await Report(unknownProof with { Signature = forgedSignature });
+            Require(forged.Error is not null && CoordinatorTickets.List(current).Length == 0,
+                "An invalid partition signature opened a rejoin ticket");
+
+            var refused = await Report(unknownProof);
+            var ticket = CoordinatorTickets.List(current).SingleOrDefault();
+            Require(refused.Error is not null && refused.StoreData is null && ticket is
+                { ClosedBy: null, Version: 1, Evidence: { Kind: "partition-rejoin", Code: "unconfirmed-baseline" } evidence } &&
+                evidence.Subject == sender && evidence.Proposed == unknown.Configuration.Revision.ToString("N"),
+                "A signed snapshot with an unconfirmed baseline did not produce one open reconciliation ticket");
+
+            var repeat = await Report(unknownProof);
+            Require(repeat.Error is not null && CoordinatorTickets.List(current).SingleOrDefault() == ticket,
+                "Reporting the same unconfirmed baseline changed the ticket or opened another one");
+
+            var accepted = await Report(knownProof);
+            var expected = new CoordinatorPartitionReceipt(knownProof.Observation.Id, known.Configuration.Revision, sender, leader,
+                Convert.ToHexStringLower(SHA256.HashData(knownProof.Signature)));
+            var payload = JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-partition-receipt-v1", Receipt = expected }, App.Json);
+            Require(accepted.Error is null && accepted.StoreData?.Deserialize<SignedCoordinatorPartitionReceipt>(App.Json) is { } receipt &&
+                receipt.Receipt == expected && CoordinatorMigration.Verify(payload, leader, Certificate.Fingerprint(coordinator),
+                    receipt.Certificate, receipt.Signature) && CoordinatorTickets.List(current).SingleOrDefault() == ticket,
+                "A snapshot with known authority lost its signed receipt or affected an unrelated ticket");
+        }
+        finally
+        {
+            service.Stop();
+            MultiplexPool.CloseLocal(leader);
+        }
+        Console.WriteLine("PASS: a valid unconfirmed partition baseline opens one durable ticket over TLS while known and forged snapshots stay distinct");
     }
 }

@@ -84,7 +84,7 @@ internal static class CoordinatorPartitionState
 
     internal static bool Verify(Store db, CoordinatorPartitionProof? proof)
     {
-        if (!Valid(proof) || !CoordinatorState.IsKnownAuthoritySnapshot(db, proof!.Baseline)) return false;
+        if (!VerifySignedProof(proof) || !CoordinatorState.IsKnownAuthoritySnapshot(db, proof!.Baseline)) return false;
         var observer = proof.Baseline.Configuration.Members.First(member => member.Node == proof.Observation.Observer);
         return db.Nodes().Any(node => !node.Removed && node.Id == observer.Node && node.Cert == observer.Fingerprint);
     }
@@ -98,7 +98,7 @@ internal static class CoordinatorPartitionState
     {
         if (value is null or "null") return null;
         var state = JsonSerializer.Deserialize<LocalPartition>(value, App.Json);
-        return state is not null && Valid(state.Proof) && (state.Pending is null || state.Pending.All(Valid)) ? state :
+        return state is not null && VerifySignedProof(state.Proof) && (state.Pending is null || state.Pending.All(VerifySignedProof)) ? state :
             throw new InvalidDataException("Сохранённый снимок отделившейся части PNT повреждён.");
     }
 
@@ -116,7 +116,7 @@ internal static class CoordinatorPartitionState
             key.SignData(SignedBytes(observation, baseline.Configuration), HashAlgorithmName.SHA256));
     }
 
-    static bool Valid(CoordinatorPartitionProof? proof)
+    internal static bool VerifySignedProof(CoordinatorPartitionProof? proof)
     {
         if (proof is not { Observation: { } observation, Baseline.Configuration: { Mode: CoordinatorState.Ready } baseline,
                 Certificate.Length: > 0 and <= 4096, Signature.Length: > 0 and <= 256 } ||

@@ -17,9 +17,8 @@ internal sealed partial class CoordinatorTopology
         if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current || current.Coordinator != self ||
             !migration.SystemWrites || request.Target != self || request.Name != current.Revision.ToString("N") ||
             request.StoreData?.Deserialize<CoordinatorPartitionProof>(App.Json) is not { } proof ||
-            proof.Observation?.Observer != request.Id || !CoordinatorPartitionState.Verify(db, proof))
+            proof.Observation?.Observer != request.Id || RecordPartition(current, proof) is not { } receipt)
             return new Message(PartitionReceipt, Id: self, RequestId: request.RequestId, Error: "Снимок разделения не принят.");
-        var receipt = RecordPartition(current, proof);
         var signed = new SignedCoordinatorPartitionReceipt(receipt, identity.RawData,
             CoordinatorMigration.Sign(ReceiptBytes(receipt), identity));
         return new Message(PartitionReceipt, Id: self, RequestId: request.RequestId,
@@ -32,8 +31,7 @@ internal sealed partial class CoordinatorTopology
         if (CoordinatorPartitionState.Snapshot(db) is not { } proof || CoordinatorPartitionState.Load(db) is not null) return;
         if (coordinator.Node == self)
         {
-            if (!CoordinatorPartitionState.Verify(db, proof)) return;
-            RecordPartition(state, proof);
+            if (RecordPartition(state, proof) is null) return;
         }
         else
         {
@@ -53,15 +51,29 @@ internal sealed partial class CoordinatorTopology
         CoordinatorPartitionState.Clear(db, proof.Observation.Id);
     }
 
-    CoordinatorPartitionReceipt RecordPartition(CoordinatorConfiguration current, CoordinatorPartitionProof proof)
+    CoordinatorPartitionReceipt? RecordPartition(CoordinatorConfiguration current, CoordinatorPartitionProof proof)
     {
+        if (!CoordinatorPartitionState.VerifySignedProof(proof) || proof.Baseline.Configuration.Cluster != current.Cluster)
+            return null;
         var observation = proof.Observation;
-        var receipt = Receipt(current, proof);
-        db.RecordCoordinatorRejoin("coordinator:partition-report:" + observation.Observer,
-            JsonSerializer.Serialize(new { observation.Id, observation.Revision, observation.Observer,
-                observation.Candidate, observation.Reachable, observation.Started, observation.StorageSnapshot,
-                receipt.Checkpoint }, App.Json));
-        return receipt;
+        var observer = proof.Baseline.Configuration.Members.Single(member => member.Node == observation.Observer);
+        return db.WriteCoordinatorMetadata<CoordinatorPartitionReceipt?>((read, write) =>
+        {
+            if (CoordinatorState.LocalTicketAuthority(db, identity, read(CoordinatorState.Key)) is not { Mode: CoordinatorState.Ready } authority ||
+                authority.Revision != current.Revision || db.Resolve(observer.Node)?.Cert != observer.Fingerprint) return null;
+            if (!CoordinatorState.IsKnownAuthoritySnapshot(db, proof.Baseline))
+            {
+                var evidence = new CoordinatorTicketEvidence("partition-rejoin", $"{observation.Id:N}/{observation.Revision:N}",
+                    observer.Node, "unconfirmed-baseline", Proposed: observation.Revision.ToString("N"), Outcome: "snapshot-rejected");
+                CoordinatorTickets.RecordAll(read, write, db, identity, authority, [(evidence, false)]);
+                return null;
+            }
+
+            var receipt = Receipt(current, proof);
+            write("coordinator:partition-report:" + observation.Observer, new { observation.Id, observation.Revision, observation.Observer,
+                observation.Candidate, observation.Reachable, observation.Started, observation.StorageSnapshot, receipt.Checkpoint });
+            return receipt;
+        });
     }
 
     static CoordinatorPartitionReceipt Receipt(CoordinatorConfiguration current, CoordinatorPartitionProof proof) =>
