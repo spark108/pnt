@@ -26,7 +26,7 @@ internal sealed partial class StorageFileSystem
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
         Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null,
         Func<NodePlacement[]>? placements = null, ReaderWriterLockSlim? auditGate = null, Func<bool>? auditReadOnly = null,
-        Func<bool>? auditSystemWrites = null)
+        Func<bool>? auditSystemWrites = null, Func<StorageWebFiles?>? webFiles = null)
     {
         this.blocks = blocks;
         this.node = node;
@@ -34,6 +34,7 @@ internal sealed partial class StorageFileSystem
         this.auditGate = auditGate;
         this.auditReadOnly = auditReadOnly;
         this.auditSystemWrites = auditSystemWrites;
+        this.webFiles = webFiles;
         nodePlacements = placements ?? (() => []);
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
@@ -286,6 +287,8 @@ internal sealed partial class StorageFileSystem
 
     internal StorageFileInfo[] List(Guid id)
     {
+        if (id == webRootId || Volatile.Read(ref webView)?.Children.ContainsKey(id) == true)
+            return WebChildren(id);
         try { return ReadMetadata(meta => DirectoryChildren(meta, meta.Entry(id), includeLocal: true)); }
         catch (FileNotFoundException)
         {
@@ -353,8 +356,16 @@ internal sealed partial class StorageFileSystem
     internal StorageVersion[] Versions(string area, string path, bool deleted)
     {
         var parts = StoragePath.Parse(path);
-        if (IsSystem(area) && SystemMountTarget(parts) is { } target)
-            return Versions(target.Area, target.Path, deleted);
+        if (IsSystem(area))
+        {
+            if (SystemMountTarget(parts) is { } target) return Versions(target.Area, target.Path, deleted);
+            if (ActiveWebPath(LogicalPath(parts)) is { } webPath)
+            {
+                var resource = ResolveWebView(webPath);
+                FileEntry(resource.Info.Entry);
+                return resource.Info.Heads;
+            }
+        }
         return ReadMetadata(meta =>
         {
             var view = meta.Area(area);

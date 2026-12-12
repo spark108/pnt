@@ -35,21 +35,15 @@ static class ComponentRelease
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(args is ["release-seed", _] ? 30 : 8));
         if (args is ["web-publish", var webRevision, var webArchive])
         {
-            await PublishWeb(cache, ResolveRevision(webRevision), webArchive, limit.Token);
+            await using var input = File.OpenRead(webArchive);
+            await PublishWeb(cache, ResolveRevision(webRevision), input, limit.Token);
             return 0;
         }
         if (args is ["web-publish-directory", var directoryRevision, var assets])
         {
             using var bundle = WebBundle.Pack(assets) ?? throw new DirectoryNotFoundException("Не найдены исходные файлы веб-панели.");
-            var temporary = Path.Combine(Path.GetTempPath(), "pnt-web-" + Guid.NewGuid().ToString("N"));
-            try
-            {
-                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    await bundle.CopyToAsync(output, limit.Token);
-                await PublishWeb(cache, ResolveRevision(directoryRevision), temporary, limit.Token);
-                return 0;
-            }
-            finally { File.Delete(temporary); }
+            await PublishWeb(cache, ResolveRevision(directoryRevision), bundle, limit.Token);
+            return 0;
         }
         if (args is ["release-resolve", var release, var platform, var archive])
         {
@@ -141,14 +135,12 @@ static class ComponentRelease
         return revision!.ToLowerInvariant();
     }
 
-    static async Task PublishWeb(ComponentCache cache, string revision, string archive, CancellationToken token)
+    static async Task PublishWeb(ComponentCache cache, string revision, Stream input, CancellationToken token)
     {
-        using (var input = File.OpenRead(archive))
-        {
-            if (input.Length is <= 0 or > WebBundle.Maximum) throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
-            WebBundle.Read(input);
-        }
-        await cache.Publish(WebBundle.Name(revision), archive, token);
+        if (input.Length is <= 0 or > WebBundle.Maximum) throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
+        WebBundle.Read(input);
+        input.Position = 0;
+        await cache.Publish(WebBundle.Name(revision), input, token);
     }
 
     static async Task<string> ResolveLinux(ComponentCache cache, string revision, string target, bool complete, CancellationToken token)

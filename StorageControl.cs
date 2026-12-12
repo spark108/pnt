@@ -42,9 +42,11 @@ internal sealed partial class StorageControl : IDisposable
     readonly string? initializationError;
     StorageBlockStore? store;
     StorageFileSystem? files;
+    volatile Func<StorageWebFiles?>? webFiles;
     int active;
     bool stopped;
     internal long Created { get; } = App.Now;
+    internal Func<StorageWebFiles?>? WebFiles { get => webFiles; set => webFiles = value; }
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
         string? installationDirectory = null, StorageSystemLocalFiles? systemLocalFiles = null,
@@ -188,7 +190,8 @@ internal sealed partial class StorageControl : IDisposable
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
                 () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles,
-                () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites);
+                () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites,
+                () => WebFiles?.Invoke());
             active++;
             return (localBlocks, localFiles);
         }

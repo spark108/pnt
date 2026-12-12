@@ -159,8 +159,13 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
 
     internal async Task<CachedComponent> Publish(string name, string file, CancellationToken token, string? expectedHash = null)
     {
-        if (!NameIsValid(name)) throw new ArgumentException("Недопустимое имя компонента PNT.");
         await using var input = Open(file);
+        return await Publish(name, input, token, expectedHash);
+    }
+
+    internal async Task<CachedComponent> Publish(string name, Stream input, CancellationToken token, string? expectedHash = null)
+    {
+        if (!NameIsValid(name)) throw new ArgumentException("Недопустимое имя компонента PNT.");
         if (!SizeIsValid(input.Length)) throw new IOException("Недопустимый размер компонента PNT.");
         if (UsesStorage)
         {
@@ -209,7 +214,8 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
         return await Find(name, null, MaxSize, token) is { } remote ? Blob(remote) : null;
     }
 
-    async Task<string?> Find(string? name, string? sha, long limit, CancellationToken token)
+    async Task<string?> Find(string? name, string? sha, long limit, CancellationToken token,
+        Func<Stream, ComponentOffer, CancellationToken, Task>? receive = null)
     {
         if (db.Get("cluster") is null || db.Self()?.Removed != false || db.Get("left") == "1") return null;
         using var search = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -251,7 +257,7 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
                     continue;
                 try
                 {
-                    if (!await IsLocal(offer.Sha256, offer.Size, token))
+                    if (receive is not null || !await IsLocal(offer.Sha256, offer.Size, token))
                     {
                         using var transfer = CancellationTokenSource.CreateLinkedTokenSource(token);
                         transfer.CancelAfter(TimeSpan.FromMinutes(5));
@@ -260,6 +266,11 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
                             .WaitAsync(transfer.Token);
                         var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), transfer.Token);
                         if (reply.Type != "component-data") continue;
+                        if (receive is not null)
+                        {
+                            await receive(peer.Stream, offer, transfer.Token);
+                            return offer.Sha256;
+                        }
                         await Save(peer.Stream, offer.Sha256, offer.Size, limit, transfer.Token);
                     }
                     if (manifest is not null && name is not null) await CommitDownloaded(manifest, token);

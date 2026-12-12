@@ -413,6 +413,24 @@ static class FtpChecks
                     "Receiver did not store the clone in its system area.");
             }
             Assert(!File.Exists(exported),"Distribution export survived the transfer scope.");
+            var webName = WebBundle.Name(revision);
+            using (var publisher = new ComponentCache(stores[0], certs[0]))
+            using (var receiver = new ComponentCache(stores[2], certs[2]))
+            using (var input = new MemoryStream(content, writable: false))
+            {
+                publisher.BindStorage(otherStorage);
+                receiver.BindStorage(cloneStorage);
+                var webComponent = await publisher.Publish(webName, input, stop.Token);
+                var remoteWeb = await receiver.OpenWebBundle(webName, null, stop.Token) ??
+                    throw new IOException("The signed web bundle was not fetched from the peer.");
+                await using var bundle = remoteWeb.Data;
+                using var received = new MemoryStream();
+                await bundle.CopyToAsync(received, stop.Token);
+                Assert(remoteWeb.Hash == webComponent.Sha256 && received.ToArray().SequenceEqual(content) &&
+                    cloneStorage.UseFiles(files => files.Distribution(webName, webComponent.Sha256), stop.Token) is not null,
+                    "The streamed web bundle changed or was not published to the receiving Storage.");
+            }
+            Console.WriteLine("PASS: verified web component streamed from a peer and retained in system.");
             Assert(otherStorage.UseFiles(files=>files.UniqueBytes(),stop.Token)==bytesBefore,"A second name duplicated the physical distribution blocks.");
             Console.WriteLine("PASS: system distribution publication, authenticated routed clone, block deduplication and temporary export cleanup.");
 

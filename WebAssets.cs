@@ -44,24 +44,39 @@ internal static class WebBundle
         var files = ReadZip(input, name => Names.Contains(name, StringComparer.Ordinal), Maximum);
         if (files.Count != Names.Length) throw new InvalidDataException("Комплект веб-панели неполный.");
         using var cesium = new MemoryStream(files["cesium.zip"], writable: false);
-        var globe = ReadZip(cesium, name => !name.Contains('\\') && name.Split('/').All(part => part is not ("" or "." or "..")),
-            96 * 1024 * 1024);
+        var globe = ReadZip(cesium, PortableAssetPath, 96 * 1024 * 1024);
         if (!globe.ContainsKey("Cesium.js")) throw new InvalidDataException("Комплект Cesium неполный.");
         files.Remove("cesium.zip");
         return (files, globe);
+    }
+
+    static bool PortableAssetPath(string name)
+    {
+        var path = StorageFileSystem.ActiveWebRoot + "/assets/cesium/" + name;
+        try { return "/" + string.Join('/', StoragePath.Parse(path)) == path; }
+        catch (ArgumentException) { return false; }
     }
 
     static Dictionary<string, byte[]> ReadZip(Stream input, Func<string, bool> allowed, int limit)
     {
         using var zip = new ZipArchive(input, ZipArchiveMode.Read, leaveOpen: true);
         var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        var paths = new Dictionary<string, (string Name, bool Directory)>(StringComparer.OrdinalIgnoreCase);
         var size = 0L;
         foreach (var entry in zip.Entries)
         {
             if (entry.FullName.EndsWith('/')) continue;
             size += entry.Length;
-            if (size > limit || result.Count >= 4096 || !allowed(entry.FullName) || result.ContainsKey(entry.FullName))
+            if (size > limit || result.Count >= 4096 || !allowed(entry.FullName) ||
+                !paths.TryAdd(entry.FullName, (entry.FullName, false)))
                 throw new InvalidDataException("Недопустимый файл веб-панели: " + entry.FullName);
+            var directory = entry.FullName;
+            while (directory.LastIndexOf('/') is var split && split >= 0)
+            {
+                directory = directory[..split];
+                if (!paths.TryAdd(directory, (directory, true)) && paths[directory] != (directory, true))
+                    throw new InvalidDataException("Конфликт путей в комплекте веб-панели: " + entry.FullName);
+            }
             using var source = entry.Open();
             var bytes = new byte[(int)entry.Length];
             source.ReadExactly(bytes);
@@ -72,15 +87,15 @@ internal static class WebBundle
     }
 }
 
-internal sealed class WebAssets(ComponentCache components, string revision)
+internal sealed class WebAssets(StorageControl storage, ComponentCache components, string revision)
 {
     readonly SemaphoreSlim gate = new(1, 1);
-    AssetSnapshot? snapshot;
+    StorageWebFiles? snapshot;
     long checkAfter;
 
-    sealed record AssetSnapshot(string Hash, Dictionary<string, byte[]> Files, Dictionary<string, byte[]> Cesium);
+    internal StorageWebFiles? Current(CancellationToken token) => Load(token).GetAwaiter().GetResult();
 
-    async Task<AssetSnapshot?> Load(CancellationToken token)
+    async Task<StorageWebFiles?> Load(CancellationToken token)
     {
         if (App.Now < Interlocked.Read(ref checkAfter)) return Volatile.Read(ref snapshot);
         await gate.WaitAsync(token);
@@ -96,7 +111,16 @@ internal sealed class WebAssets(ComponentCache components, string revision)
                 {
                     using var input = bundle.Data;
                     var (files, cesium) = WebBundle.Read(input);
-                    Volatile.Write(ref snapshot, new(bundle.Hash, files, cesium));
+                    var paths = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+                    {
+                        ["index.html"] = files["index.html"],
+                        ["proxy/index.html"] = files["proxy/index.html"],
+                        ["assets/proxy.css"] = files["proxy/proxy.css"],
+                        ["assets/proxy.js"] = files["proxy/proxy.js"],
+                        ["assets/geography.json"] = files["geography.json"]
+                    };
+                    foreach (var (name, data) in cesium) paths.Add("assets/cesium/" + name, data);
+                    Volatile.Write(ref snapshot, new(bundle.Hash, paths, App.Now));
                 }
             }
             catch (Exception error) when (!token.IsCancellationRequested && error is IOException or InvalidDataException or OperationCanceledException)
@@ -107,13 +131,26 @@ internal sealed class WebAssets(ComponentCache components, string revision)
         finally { gate.Release(); }
     }
 
-    internal async Task<IResult> Serve(string path, string contentType, HttpContext context, bool globe = false, bool cache = false)
+    internal async Task<IResult> Serve(string path, string contentType, HttpContext context, bool cache = false)
     {
-        var current = await Load(context.RequestAborted);
+        var token = context.RequestAborted;
+        var current = await Load(token);
         if (current is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-        if (!(globe ? current.Cesium : current.Files).TryGetValue(path, out var data)) return Results.NotFound();
-        if (cache) context.Response.Headers.CacheControl = "private, max-age=86400";
-        return Results.Bytes(data, contentType);
+        if (!current.Files.ContainsKey(path)) return Results.NotFound();
+        try
+        {
+            var read = storage.UseFiles(files => files.Open("system", StorageFileSystem.ActiveWebRoot + '/' + path,
+                includeLocal: false), token);
+            if (read.Content is not { } data) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            if (cache) context.Response.Headers.CacheControl = "private, max-age=86400";
+            return Results.Bytes(data, contentType);
+        }
+        catch (FileNotFoundException) { return Results.NotFound(); }
+        catch (Exception error) when (error is IOException or InvalidDataException)
+        {
+            Console.Error.WriteLine("pnt: web assets: " + error.Message);
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     internal static string CesiumType(string path) => Path.GetExtension(path).ToLowerInvariant() switch

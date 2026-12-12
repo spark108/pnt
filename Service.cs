@@ -31,7 +31,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 ftp.Storage = new(value, storageNetwork);
                 components.BindStorage(value);
                 value.DistributionCommitted = components.EnqueuePublishedDistribution;
-                if (ComponentRelease.Installed is { } revision) web.Assets = new(components, revision);
+                if (ComponentRelease.Installed is { } revision)
+                {
+                    var assets = new WebAssets(value, components, revision);
+                    value.WebFiles = () => assets.Current(stop.Token);
+                    web.Assets = assets;
+                }
             }
         }
     }

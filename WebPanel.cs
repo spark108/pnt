@@ -94,8 +94,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         }
         MapAsset("/", "index.html", "text/html; charset=utf-8");
         MapAsset("/proxy", "proxy/index.html", "text/html; charset=utf-8");
-        MapAsset("/assets/proxy.css", "proxy/proxy.css", "text/css; charset=utf-8");
-        MapAsset("/assets/proxy.js", "proxy/proxy.js", "text/javascript; charset=utf-8");
+        MapAsset("/assets/proxy.css", "assets/proxy.css", "text/css; charset=utf-8");
+        MapAsset("/assets/proxy.js", "assets/proxy.js", "text/javascript; charset=utf-8");
         server.MapGet("/api/proxy", (CancellationToken token) => ProxyState(token));
         server.MapPost("/api/proxy/groups", (WebProxyGroup input, HttpContext context) =>
             ChangeProxyGroup(new(ProxyControl.Local, Name: input.Name, Command: "group-create"), context.RequestAborted));
@@ -129,8 +129,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             ? ChangeProxy(new Message(ProxyControl.Local, Command: enabled ? "enable" : "disable"), context.RequestAborted)
             : Task.FromResult(Results.BadRequest(new { error = "Укажите состояние прокси." })));
         server.MapGet("/assets/cesium/{**path}", (string? path, HttpContext context) => path is null
-            ? Task.FromResult(Results.NotFound()) : Asset(path, WebAssets.CesiumType(path), context, globe: true, cache: true));
-        MapAsset("/assets/geography.json", "geography.json", "application/json; charset=utf-8", cache: true);
+            ? Task.FromResult(Results.NotFound()) : Asset("assets/cesium/" + path, WebAssets.CesiumType(path), context, cache: true));
+        MapAsset("/assets/geography.json", "assets/geography.json", "application/json; charset=utf-8", cache: true);
         server.MapGet("/api/cesium/ion/v1/assets/{asset:long}/endpoint",async (long asset,HttpContext context)=>
         {
             var config=db.Cesium();
@@ -265,8 +265,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         throw new ArgumentException("Широта от −90 до 90, долгота от −180 до 180.");
     }
 
-    Task<IResult> Asset(string path, string contentType, HttpContext context, bool globe = false, bool cache = false) =>
-        Assets?.Serve(path, contentType, context, globe, cache) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+    Task<IResult> Asset(string path, string contentType, HttpContext context, bool cache = false) =>
+        Assets?.Serve(path, contentType, context, cache) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
     async Task<IResult> ProxyState(CancellationToken token)
     {

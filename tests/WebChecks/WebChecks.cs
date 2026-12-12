@@ -145,6 +145,12 @@ static class WebChecks
         await CheckSystemWriter(storage, self);
         using var components=new ComponentCache(db,cert);
         components.BindStorage(storage);
+        const string webRoot = StorageFileSystem.ActiveWebRoot;
+        Assert(storage.UseFiles(files =>
+        {
+            var root = files.List("system", "/var/www").Single(file => file.Entry.Name == "html");
+            return root.Entry.Directory && files.List(root.Entry.Id).Length == 0;
+        }, default), "The active web root was missing before a bundle was available.");
         var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         try
@@ -158,10 +164,16 @@ static class WebChecks
             var state=await client.GetFromJsonAsync<JsonElement>("/api/state");var csrf=state.GetProperty("csrfToken").GetString()!;
             using(var web=WebBundle.Pack(Path.Combine(AppContext.BaseDirectory,"web"))!)
             {
-                var package=Path.Combine(folder,"web-fixture.zip");
-                await using(var output=File.Create(package)) await web.CopyToAsync(output);
-                await components.Publish(WebBundle.Name(revision),package,default);
-                File.Delete(package);
+                await components.Publish(WebBundle.Name(revision), web, default);
+                web.Position = 0;
+                using (var zip = new System.IO.Compression.ZipArchive(web, System.IO.Compression.ZipArchiveMode.Update, leaveOpen: true))
+                {
+                    zip.GetEntry("index.html")!.Delete();
+                    using var page = new StreamWriter(zip.CreateEntry("index.html").Open());
+                    page.Write("Web panel for a different PNT revision");
+                }
+                web.Position = 0;
+                await components.Publish(WebBundle.Name(new string('b', 40)), web, default);
             }
             Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null)?.Path.StartsWith(WebBundle.StorageRoot,StringComparison.Ordinal),default)==true,
                 "Web bundle was not stored in the system web folder.");
@@ -172,8 +184,31 @@ static class WebChecks
                 return files.Open("system", legacy).Version.Id == files.Open("system", bundle.Path).Version.Id &&
                     files.Versions("system", legacy, false).Any(version => version.Head);
             }, default), "The legacy web path no longer resolves to the current bundle and history.");
-            panel.Assets=new(components,revision);
-            Assert((await client.GetAsync("/")).IsSuccessStatusCode,"Web panel was not served from Storage.");
+            var activeWeb = new WebAssets(storage, components, revision);
+            storage.WebFiles = () => activeWeb.Current(default);
+            panel.Assets = activeWeb;
+            var expectedHtml = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "web", "index.html"));
+            var visibleHtml = storage.UseFiles(files =>
+            {
+                var root = files.List("system", "/var/www").Single(file => file.Entry.Name == "html");
+                var assets = files.List(root.Entry.Id).Single(file => file.Entry.Name == "assets");
+                var cesium = files.List(assets.Entry.Id).Single(file => file.Entry.Name == "cesium");
+                Assert(files.List(cesium.Entry.Id).Any(file => file.Entry.Name == "Cesium.js"),
+                    "The directory listing by ID lost nested Cesium files.");
+                var page = files.Open("system", webRoot + "/index.html", includeLocal: false);
+                Assert(files.Stat("system", webRoot + "/index.html").Heads.Single().Size == expectedHtml.Length,
+                    "The active index metadata did not describe the mounted file.");
+                return files.Read(page, 0, null, default).Single().ToArray();
+            }, default);
+            Assert(visibleHtml.SequenceEqual(expectedHtml) && (await client.GetByteArrayAsync("/")).SequenceEqual(visibleHtml),
+                "The mounted view and HTTP did not serve matching files for the installed revision.");
+            using (var transfer = new MemoryStream())
+            {
+                var ftp = new FtpStorage(storage, new StorageNetwork(db, cert));
+                await ftp.Transfer("system", webRoot + "/index.html", transfer, 0, upload: false, default);
+                Assert(transfer.ToArray().SequenceEqual(visibleHtml), "FTPS did not see the same active index file.");
+            }
+            Console.WriteLine("PASS: active revision provides the same HTML through the Storage namespace, HTTPS and FTPS.");
             Assert(state.GetProperty("traffic")[0].GetProperty("sentBytesPerSecond").GetDouble()==250000,"Web state omitted link throughput");
             Assert(state.GetProperty("nodes").EnumerateArray().Single(n=>n.GetProperty("id").GetString()=="bbbbbbbbbbbbbbbb").GetProperty("vpn").GetBoolean(),"VPN marker missing from state");
             Assert(state.GetProperty("cesium").GetProperty("configured").GetBoolean()&&!state.GetRawText().Contains(MasterToken),"State leaked master token");

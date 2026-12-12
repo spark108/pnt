@@ -71,7 +71,7 @@ internal sealed class StorageSystemView(string node, Func<Node[]> members, Func<
         return new(path, new(entry, [version], file.Modified), null, file);
     }
 
-    Resource File(string path, byte[] bytes, long modified)
+    internal Resource File(string path, byte[] bytes, long modified)
     {
         var entry = Entry(path, Id(path[..path.LastIndexOf('/')]), false);
         var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));

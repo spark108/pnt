@@ -127,11 +127,23 @@ sealed partial class ComponentCache
             }
             catch { data.Dispose(); throw; }
         }
-        using var transfer = new ComponentCache(db, certificate);
-        transfer.BindStorage(core);
-        var hash = await transfer.Find(name, null, WebBundle.Maximum, token);
-        if (hash is null || hash == current) return null;
-        return (hash, new MemoryStream(await File.ReadAllBytesAsync(transfer.Blob(hash), token), writable: false));
+        (CachedComponent Manifest, byte[] Bytes)? downloaded = null;
+        var hash = await Find(name, null, WebBundle.Maximum, token, async (stream, offer, ct) =>
+        {
+            var contents = new byte[checked((int)offer.Size)];
+            await stream.ReadExactlyAsync(contents, ct);
+            if (Convert.ToHexStringLower(SHA256.HashData(contents)) != offer.Sha256)
+                throw new IOException("Контрольная сумма веб-панели PNT не совпала.");
+            downloaded = (offer.Component!, contents);
+        });
+        if (hash is null || downloaded is not { } web) return null;
+        using (var input = new MemoryStream(web.Bytes, writable: false))
+        {
+            try { await CommitToStorage(web.Manifest, input, token); }
+            catch (IOException error) when (!token.IsCancellationRequested)
+            { Console.Error.WriteLine("pnt: distribution: " + error.Message); }
+        }
+        return hash == current ? null : (hash, new MemoryStream(web.Bytes, writable: false));
     }
 
     async Task<bool> ImportLegacy(CachedComponent component, CancellationToken token)
