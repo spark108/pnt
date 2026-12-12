@@ -25,7 +25,7 @@ internal static class CoordinatorPartitionSettings
     internal static CoordinatorPartitionProof? LocalView(Store db)
     {
         if (CoordinatorPartitionState.Load(db) is not { Observation: { } observation } proof ||
-            CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready, SettingsHash: not null } authority ||
+            CoordinatorState.LoadConfiguration(db) is not { Mode: CoordinatorState.Ready, SettingsHash: not null } authority ||
             authority.Revision != observation.Revision || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db) || db.Get("left") == "1" ||
             CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready } ||
             db.Self() is not { Removed: false } local || local.Id != observation.Observer || CoordinatorRevocations.Contains(db, local) ||

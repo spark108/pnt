@@ -75,7 +75,7 @@ internal static partial class CoordinatorState
 
     static LocalState RequireChange(Store db, X509Certificate2 identity, Guid revision, string? serialized)
     {
-        if (Read(serialized) is not { Activated: true } local || local.State.Configuration is not { Mode: Ready } current)
+        if (Read(serialized, db) is not { Activated: true } local || local.State.Configuration is not { Mode: Ready } current)
             throw new InvalidOperationException("Изменение полномочий доступно только после холодного перехода PNT.");
         if (current.Revision != revision) throw new InvalidOperationException("Ревизия полномочий координатора PNT изменилась.");
         var signer = Certificate.Id(identity);

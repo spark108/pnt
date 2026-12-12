@@ -276,7 +276,7 @@ sealed partial class Store : IDisposable
             if (key is "web_config" or "ftp_config" or "cesium_config" or "proxy_groups" && !LegacyClusterSettings)
                 throw new UnauthorizedAccessException("Общекластерные настройки изменяет координатор PNT.");
             if (key is "cluster" or "key_hash" or "self" or "left" &&
-                (CoordinatorState.Load(this) is not null || Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null))
+                (CoordinatorState.IsConfigured(this) || Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null))
                 throw new UnauthorizedAccessException("Идентичность подписанного кластера изменяет ядро PNT.");
             using var q = c.CreateCommand();
             q.CommandText = "INSERT INTO meta VALUES($k,$v) ON CONFLICT(k) DO UPDATE SET v=excluded.v";
@@ -315,7 +315,7 @@ sealed partial class Store : IDisposable
     public UpdateNotice AnnounceUpdate(string commit, UpdateWave? wave = null)
     {
         if (remote is not null) return remote.Call<UpdateNotice>(nameof(AnnounceUpdate), commit, wave);
-        if (CoordinatorState.Load(this) is not null)
+        if (CoordinatorState.IsConfigured(this))
             throw new InvalidOperationException("Старое волновое обновление отключено в кластере с координатором.");
         if (commit.Length != 40 || !commit.All(Uri.IsHexDigit)) throw new ArgumentException("Ожидается SHA-1 коммита Git.");
         return Write(c =>
@@ -461,7 +461,7 @@ sealed partial class Store : IDisposable
             var old = Find<Node>("nodes", value.Id);
             if (Get("cluster") is null && CoordinatorEnrollment.Bootstrap(this) is not null)
                 throw new UnauthorizedAccessException("Ожидается подписанное назначение от координатора PNT.");
-            if (CoordinatorState.Load(this)?.Configuration is { } signed)
+            if (CoordinatorState.LoadConfiguration(this) is { } signed)
             {
                 if (old is null || old.Removed != value.Removed || old.Cert != value.Cert ||
                     signed.Members.FirstOrDefault(member => member.Node == value.Id && member.Fingerprint == value.Cert) is not { } member)
@@ -529,7 +529,7 @@ sealed partial class Store : IDisposable
     {
         if (remote is not null) return remote.Call<List<Node>>(nameof(Nodes));
         var nodes = All<Node>("nodes");
-        var roster = CoordinatorState.Load(this)?.Configuration.Members;
+        var roster = CoordinatorState.LoadConfiguration(this)?.Members;
         if (roster is null || roster[0].RelayEnabled is null) return nodes;
         var byId = roster.ToDictionary(member => member.Node, StringComparer.Ordinal);
         var partition = CoordinatorPartitionEdits.Active(this);
@@ -674,13 +674,13 @@ sealed partial class Store : IDisposable
     {
         if (remote is not null) return remote.Call<Node?>(nameof(Self));
         if (Get("self") is not string id || Find<Node>("nodes", id) is not { } node) return null;
-        var member = CoordinatorState.Load(this)?.Configuration.Members.FirstOrDefault(member => member.Node == id);
+        var member = CoordinatorState.LoadConfiguration(this)?.Members.FirstOrDefault(member => member.Node == id);
         return ProjectRelay(node, member);
     }
     public Node? Resolve(string id)
     {
         if (remote is not null) return remote.Call<Node?>(nameof(Resolve), id);
-        var roster = CoordinatorState.Load(this)?.Configuration.Members;
+        var roster = CoordinatorState.LoadConfiguration(this)?.Members;
         bool Allowed(Node node) => (roster is null || roster.Any(member => member.Node == node.Id && member.Fingerprint == node.Cert)) &&
             !CoordinatorRevocations.Contains(this, node);
         var exact = Find<Node>("nodes", id);

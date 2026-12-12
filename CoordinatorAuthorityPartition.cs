@@ -15,18 +15,23 @@ internal static class CoordinatorPartitionState
     internal const string Key = "coordinator:partition";
     const int MaxSnapshotLength = 131_072;
     sealed record LocalPartition(CoordinatorPartitionProof Proof, bool Active, CoordinatorPartitionProof[]? Pending = null);
+    static readonly CoordinatorVerifiedMetadata<LocalPartition> verified = new(VerifyStored);
 
-    internal static CoordinatorPartitionProof? Load(Store db) => Read(db.Get(Key)) is { Active: true } current ? current.Proof : null;
+    internal static CoordinatorPartitionProof? Load(Store db)
+    {
+        var serialized = db.Get(Key);
+        return verified.Read(db, serialized) is { Active: true } ? Deserialize(serialized!)!.Proof : null;
+    }
 
     internal static CoordinatorPartitionProof? Snapshot(Store db)
     {
-        var state = Read(db.Get(Key));
+        var state = Read(db, db.Get(Key));
         return state?.Pending?.FirstOrDefault() ?? state?.Proof;
     }
 
     internal static bool Clear(Store db, Guid snapshotId) => db.ChangeCoordinatorPartition(old =>
     {
-        if (Read(old) is not { Active: false } current) return null;
+        if (Read(db, old) is not { Active: false } current) return null;
         if (current.Pending is { Length: > 0 } pending)
             return pending[0].Observation.Id == snapshotId ? Serialize(current with { Pending = pending[1..] }) : null;
         return current.Proof.Observation.Id == snapshotId ? "null" : null;
@@ -42,7 +47,7 @@ internal static class CoordinatorPartitionState
         var observer = Certificate.Id(identity);
         db.ChangeCoordinatorPartition(old =>
         {
-            var previous = Read(old);
+            var previous = Read(db, old);
             var baseline = CoordinatorState.Load(db);
             if (baseline?.Configuration is not { Mode: CoordinatorState.Ready } configuration || !CoordinatorState.WasActivated(db) ||
                 configuration.Cluster != db.Get("cluster") || db.Get("left") == "1" ||
@@ -84,8 +89,8 @@ internal static class CoordinatorPartitionState
 
     internal static bool Verify(Store db, CoordinatorPartitionProof? proof)
     {
-        if (!VerifySignedProof(proof) || !CoordinatorState.IsKnownAuthoritySnapshot(db, proof!.Baseline)) return false;
-        var observer = proof.Baseline.Configuration.Members.First(member => member.Node == proof.Observation.Observer);
+        if (!VerifySignedProof(proof, baseline => CoordinatorState.VerifyKnownPartitionBaseline(db, baseline))) return false;
+        var observer = proof!.Baseline.Configuration.Members.First(member => member.Node == proof.Observation.Observer);
         return db.Nodes().Any(node => !node.Removed && node.Id == observer.Node && node.Cert == observer.Fingerprint);
     }
 
@@ -94,11 +99,16 @@ internal static class CoordinatorPartitionState
 
     static string Serialize(LocalPartition state) => JsonSerializer.Serialize(state, App.Json);
 
-    static LocalPartition? Read(string? value)
+    static LocalPartition? Deserialize(string value) => JsonSerializer.Deserialize<LocalPartition>(value, App.Json);
+
+    static LocalPartition? Read(Store db, string? value) => verified.Read(db, value) is null ? null : Deserialize(value!);
+
+    static LocalPartition VerifyStored(Store db, string value)
     {
-        if (value is null or "null") return null;
-        var state = JsonSerializer.Deserialize<LocalPartition>(value, App.Json);
-        return state is not null && VerifySignedProof(state.Proof) && (state.Pending is null || state.Pending.All(VerifySignedProof)) ? state :
+        var state = Deserialize(value);
+        bool VerifyAuthority(SignedCoordinatorConfiguration baseline) => CoordinatorState.VerifyPartitionBaseline(db, baseline);
+        bool Valid(CoordinatorPartitionProof proof) => VerifySignedProof(proof, VerifyAuthority);
+        return state is not null && Valid(state.Proof) && (state.Pending is null || state.Pending.All(Valid)) ? state :
             throw new InvalidDataException("Сохранённый снимок отделившейся части PNT повреждён.");
     }
 
@@ -116,7 +126,9 @@ internal static class CoordinatorPartitionState
             key.SignData(SignedBytes(observation, baseline.Configuration), HashAlgorithmName.SHA256));
     }
 
-    internal static bool VerifySignedProof(CoordinatorPartitionProof? proof)
+    internal static bool VerifySignedProof(CoordinatorPartitionProof? proof) => VerifySignedProof(proof, CoordinatorState.VerifyPartitionBaseline);
+
+    static bool VerifySignedProof(CoordinatorPartitionProof? proof, Func<SignedCoordinatorConfiguration, bool> verifyBaseline)
     {
         if (proof is not { Observation: { } observation, Baseline.Configuration: { Mode: CoordinatorState.Ready } baseline,
                 Certificate.Length: > 0 and <= 4096, Signature.Length: > 0 and <= 256 } ||
@@ -124,7 +136,7 @@ internal static class CoordinatorPartitionState
             observation.Cluster != baseline.Cluster || observation.Revision != baseline.Revision ||
             observation.PreviousCoordinator != baseline.Coordinator || observation.StorageSnapshot?.Length > MaxSnapshotLength ||
             observation.Reachable is not { Length: > 0 and <= CoordinatorState.InitialPriority } ||
-            !CoordinatorState.VerifyPartitionBaseline(proof.Baseline)) return false;
+            !verifyBaseline(proof.Baseline)) return false;
 
         var roster = baseline.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
         var reachable = observation.Reachable;
@@ -150,9 +162,30 @@ internal static partial class CoordinatorState
     internal static bool VerifyPartitionBaseline(SignedCoordinatorConfiguration snapshot) =>
         snapshot.Configuration is { Mode: Ready } && Verify(snapshot);
 
+    internal static bool VerifyPartitionBaseline(Store db, SignedCoordinatorConfiguration snapshot) =>
+        verified.LastVerified(db) is { } saved && MatchesStoredProof(saved, snapshot) || VerifyPartitionBaseline(snapshot);
+
+    internal static bool VerifyKnownPartitionBaseline(Store db, SignedCoordinatorConfiguration snapshot) =>
+        snapshot.Configuration is { Mode: Ready, Members: not null } configuration &&
+        verified.Read(db, db.Get(Key)) is { } saved && (MatchesStoredProof(saved, snapshot) ||
+            saved.History.Any(known => SameConfiguration(known, configuration)) && VerifyPartitionBaseline(snapshot));
+
+    static bool MatchesStoredProof(VerifiedState saved, SignedCoordinatorConfiguration snapshot)
+    {
+        if (snapshot.Configuration is not { Mode: Ready, Members: not null } expected ||
+            !SameConfiguration(saved.Local.State.Configuration, expected)) return false;
+        try { return saved.SignedContent.Value == JsonSerializer.Serialize(snapshot, App.Json); }
+        catch (Exception error) when (error is JsonException or InvalidOperationException) { return false; }
+    }
+
     internal static bool IsKnownAuthoritySnapshot(Store db, SignedCoordinatorConfiguration snapshot) =>
-        Verify(Read(db.Get(Key))?.State, out var history) &&
+        verified.Read(db, db.Get(Key)) is { History: { } history } &&
         history.Any(known => SameConfiguration(known, snapshot.Configuration));
+
+    internal static bool HasStoredAuthorityRevision(Store db, SignedCoordinatorConfiguration latest, Guid revision) =>
+        verified.Read(db, db.Get(Key)) is { } saved && MatchesStoredProof(saved, latest)
+            ? saved.History.Any(known => known.Revision == revision)
+            : HasAuthorityRevision(latest, latest.Configuration.Cluster, revision);
 
     internal static bool HasAuthorityRevision(SignedCoordinatorConfiguration? latest, string cluster, Guid revision, string? coordinator = null) =>
         latest?.Configuration.Cluster == cluster && Verify(latest, out var history) && history.Any(known =>

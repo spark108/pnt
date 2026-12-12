@@ -9,7 +9,7 @@ internal static partial class CoordinatorState
         SignedCoordinatorConfiguration? result = null;
         db.ChangeCoordinatorMetadata(old =>
         {
-            if (Read(old) is not { Activated: true, State.Configuration: { Mode: Ready } current } local ||
+            if (Read(old, db) is not { Activated: true, State.Configuration: { Mode: Ready } current } local ||
                 recovery is not { Decision: { } decision } || !CoordinatorRecovery.Verify(recovery, current.AdministratorKey))
                 throw new UnauthorizedAccessException("Административное назначение координатора PNT не подтверждено.");
             var (_, own, _) = RequireLocalMember(db, current);

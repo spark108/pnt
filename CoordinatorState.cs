@@ -26,17 +26,33 @@ internal static partial class CoordinatorState
     const int PreferredStep = 10;
 
     sealed record LocalState(SignedCoordinatorConfiguration State, bool Activated);
+    sealed record VerifiedState(LocalState Local, CoordinatorConfiguration[] History)
+    {
+        internal readonly Lazy<string> SignedContent = new(() => JsonSerializer.Serialize(Local.State, App.Json));
+    }
+    static readonly CoordinatorVerifiedMetadata<VerifiedState> verified = new(static (_, value) => VerifyStored(value));
 
-    internal static SignedCoordinatorConfiguration? Load(Store db) => Read(db.Get(Key))?.State;
+    internal static SignedCoordinatorConfiguration? Load(Store db) => Read(db.Get(Key), db)?.State;
 
-    internal static bool WasActivated(Store db) => Read(db.Get(Key))?.Activated == true;
+    internal static CoordinatorConfiguration? LoadConfiguration(Store db, bool requireActivated = false)
+    {
+        var local = verified.Read(db, db.Get(Key))?.Local;
+        if (local is null || requireActivated && !local.Activated) return null;
+        return CopyConfiguration(local.State.Configuration);
+    }
+
+    internal static bool IsConfigured(Store db) => verified.Read(db, db.Get(Key)) is not null;
+
+    internal static bool WasActivated(Store db) => verified.Read(db, db.Get(Key))?.Local.Activated == true;
+
+    static CoordinatorConfiguration CopyConfiguration(CoordinatorConfiguration value) => value with { Members = [.. value.Members] };
 
     internal static bool Activate(Store db)
     {
         var activated = false;
         db.ChangeCoordinatorMetadata(old =>
         {
-            if (Read(old) is not { } local) return null;
+            if (Read(old, db) is not { } local) return null;
             activated = true;
             if (local.Activated) return null;
             RequireLocalMember(db, local.State.Configuration);
@@ -47,7 +63,7 @@ internal static partial class CoordinatorState
     }
 
     internal static bool RollbackUnstarted(Store db, string release) =>
-        db.ChangeCoordinatorMetadata(old => Read(old) is { Activated: false } local &&
+        db.ChangeCoordinatorMetadata(old => Read(old, db) is { Activated: false } local &&
             string.Equals(local.State.Configuration.Release, release, StringComparison.OrdinalIgnoreCase) ? "null" : null);
 
     internal static SignedCoordinatorConfiguration Bootstrap(Store db, X509Certificate2 identity, string release,
@@ -65,7 +81,7 @@ internal static partial class CoordinatorState
             var (cluster, self, members) = LocalMembership(db);
             if (self.Id != coordinator || self.Cert != Certificate.Fingerprint(identity))
                 throw new UnauthorizedAccessException("Идентичность первого координатора не совпадает с локальным узлом.");
-            if (Read(old) is { } local)
+            if (Read(old, db) is { } local)
             {
                 var saved = local.State.Configuration;
                 if (saved.Cluster != cluster || saved.Coordinator != coordinator || saved.Release != release || saved.Mode != Audit ||
@@ -104,7 +120,7 @@ internal static partial class CoordinatorState
         {
             RequireLocalMember(db, configuration);
             RequireNoLegacyWave(db, configuration.RetiredLegacyWave);
-            if (Read(old) is { } local)
+            if (Read(old, db) is { } local)
             {
                 if (!SameConfiguration(local.State.Configuration, configuration))
                     throw new InvalidOperationException("На узле уже сохранена другая конфигурация координатора PNT.");
@@ -121,7 +137,7 @@ internal static partial class CoordinatorState
         if (!Verify(incoming, out var history) || incoming.Configuration.Mode != Ready) return false;
         return db.ChangeCoordinatorMembership(tx =>
         {
-            if (Read(tx.State) is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
+            if (verified.Read(db, tx.State)?.Local is not { Activated: true } local || !ExtendsPinnedAuthority(local.State.Configuration, history) ||
                 HasRevokedAuthority(db, local.State.Configuration, history, incoming.Authority) ||
                 HasUnappliedRemovals(db, local.State.Configuration, history, incoming.Authority))
                 return false;
@@ -157,7 +173,7 @@ internal static partial class CoordinatorState
         var signer = Certificate.Id(identity);
         db.ChangeCoordinatorMetadata(old =>
         {
-            if (Read(old) is not { Activated: true } local)
+            if (Read(old, db) is not { Activated: true } local)
                 throw new InvalidOperationException("Холодное обновление PNT ещё не запущено.");
             var current = local.State.Configuration;
             var (_, self, _) = RequireLocalMember(db, current);
@@ -369,13 +385,21 @@ internal static partial class CoordinatorState
 
     static string Serialize(LocalState value) => JsonSerializer.Serialize(value, App.Json);
 
-    static LocalState? Read(string? value)
+    static VerifiedState VerifyStored(string value)
+    {
+        var local = JsonSerializer.Deserialize<LocalState>(value, App.Json);
+        if (local is null || !Verify(local.State, out var history))
+            throw new InvalidDataException("Сохранённая конфигурация координатора PNT повреждена.");
+        return new(local, history);
+    }
+
+    // Callers may carry these records into a new revision. Keep their mutable arrays out of the cache.
+    static LocalState? Read(string? value, Store? db = null)
     {
         if (value is null or "null") return null;
-        var local = JsonSerializer.Deserialize<LocalState>(value, App.Json);
-        if (local is null || !Verify(local.State))
-            throw new InvalidDataException("Сохранённая конфигурация координатора PNT повреждена.");
-        return local;
+        if (db is null) return VerifyStored(value).Local;
+        _ = verified.Read(db, value);
+        return JsonSerializer.Deserialize<LocalState>(value, App.Json)!;
     }
 }
 

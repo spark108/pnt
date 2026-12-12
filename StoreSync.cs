@@ -11,7 +11,7 @@ sealed partial class Store
             token.ThrowIfCancellationRequested();
             using var batch = new SyncBatch(connection);
             var nodes = batch.Read<Node>("nodes").ToDictionary(n => n.Id);
-            var roster = CoordinatorState.Load(this)?.Configuration.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
+            var roster = CoordinatorState.LoadConfiguration(this)?.Members.ToDictionary(member => member.Node, StringComparer.Ordinal);
             var self = batch.Scalar("SELECT v FROM meta WHERE k='self'") as string;
             foreach (var incoming in message.Nodes ?? [])
             {

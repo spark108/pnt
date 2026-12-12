@@ -57,6 +57,7 @@ static partial class CoordinatorChecks
         Require(!CoordinatorState.Accept(future, broken) && CoordinatorState.Accept(future, latest) &&
             !CoordinatorState.Accept(future, transferred) && CoordinatorState.Accept(catchup, latest),
             "A damaged chain was accepted or an offline node could not catch up through signed history");
+        CheckStoredAuthorityValidation(future, catchup, latest);
         Require(CoordinatorUpdateState.Accept(future, thirdId, latest.Configuration.Revision, Guid.NewGuid(), thirdId).Phase ==
             CoordinatorUpdateState.Requested, "The new authority could not accept an update request");
         Reject<InvalidOperationException>(() => CoordinatorState.Transfer(future, third, latest.Configuration.Revision, firstId),
@@ -65,6 +66,36 @@ static partial class CoordinatorChecks
         CheckSignedParents(directory);
         CheckRolloutHandoffReplay(directory);
         CheckSignedRelay(directory);
+    }
+
+    static void CheckStoredAuthorityValidation(Store store, Store replica, SignedCoordinatorConfiguration expected)
+    {
+        var reads = 0;
+        var cache = new CoordinatorVerifiedMetadata<string>((_, value) =>
+        {
+            Interlocked.Increment(ref reads);
+            return value;
+        });
+        Parallel.For(0, 24, _ => Require(cache.Read(store, "one") == "one", "Incorrect cached metadata"));
+        Require(reads == 1 && cache.Read(replica, "one") == "one" && cache.Read(store, "two") == "two" && reads == 3,
+            "Verification repeated for the same stored value or was shared across stores or changed values");
+
+        var prior = store.Get(CoordinatorState.Key)!;
+        var configuration = CoordinatorState.LoadConfiguration(store)!;
+        configuration.Members[0] = configuration.Members[0] with { Priority = 1 };
+        var damaged = CoordinatorState.Load(store)!;
+        damaged.Signature[0] ^= 1;
+        Require(CoordinatorState.LoadConfiguration(store)!.Members.SequenceEqual(expected.Configuration.Members) &&
+            CoordinatorState.Load(store)!.Signature.SequenceEqual(expected.Signature), "A caller mutated trusted cached state");
+        store.ChangeCoordinatorMetadata(_ => JsonSerializer.Serialize(new { State = damaged, Activated = true }, App.Json));
+        Reject<InvalidDataException>(() => CoordinatorState.IsConfigured(store),
+            "Modified signed bytes were accepted under a previously verified revision ID");
+        Require(CoordinatorState.LoadConfiguration(replica)?.Revision == expected.Configuration.Revision,
+            "An invalid value in one database affected another store");
+        store.ChangeCoordinatorMetadata(_ => prior);
+        Require(CoordinatorState.LoadConfiguration(store)?.Revision == expected.Configuration.Revision,
+            "The prior valid snapshot was rejected after invalid content was removed");
+        Console.WriteLine("PASS: exact coordinator snapshot caching, concurrent reads and store isolation");
     }
 
     static void CheckSignedRelay(string directory)
@@ -421,6 +452,15 @@ static partial class CoordinatorChecks
         Require(original.Observation.Candidate == childId && original.Observation.Revision == revision &&
             CoordinatorPartitionState.Verify(global, original) && !CoordinatorPartitionState.Clear(isolated, original.Observation.Id),
             "A one-node segment did not acquire a verified local role, or its active snapshot could be discarded");
+        var savedPartition = isolated.Get(CoordinatorPartitionState.Key)!;
+        var damagedPartition = CoordinatorPartitionState.Load(isolated)!;
+        damagedPartition.Signature[0] ^= 1;
+        Require(CoordinatorPartitionState.Load(isolated)!.Signature.SequenceEqual(original.Signature),
+            "A caller mutated a cached partition proof");
+        isolated.ChangeCoordinatorPartition(_ => JsonSerializer.Serialize(new { Proof = damagedPartition, Active = true }, App.Json));
+        Reject<InvalidDataException>(() => CoordinatorPartitionState.Load(isolated),
+            "A changed partition proof bypassed verification with the same snapshot ID");
+        isolated.ChangeCoordinatorPartition(_ => savedPartition);
         Reject<UnauthorizedAccessException>(() => CoordinatorUpdateState.Accept(isolated, childId, revision, Guid.NewGuid(), childId),
             "A partition election conferred global update authority");
         var extended = CoordinatorPartitionState.Observe(isolated, child, [parentId, childId], "later-inventory")!;
@@ -431,6 +471,12 @@ static partial class CoordinatorChecks
         Require(!CoordinatorPartitionState.Verify(global, extended with { Observation = extended.Observation with { Candidate = childId } }) &&
             CoordinatorState.Load(isolated)?.Configuration.Revision == revision,
             "A forged local chair was accepted or partition observation mutated global authority");
+        var baseline = extended.Baseline;
+        var wrongSignature = (byte[])baseline.Signature.Clone();
+        wrongSignature[0] ^= 1;
+        Require(!CoordinatorPartitionState.Verify(global, extended with { Baseline = baseline with { Signature = wrongSignature } }) &&
+            !CoordinatorPartitionState.Verify(global, extended with { Baseline = baseline with { Configuration = baseline.Configuration with { Members = null! } } }),
+            "A damaged wire proof bypassed the stored authority snapshot check");
         Require(CoordinatorPartitionState.Observe(isolated, child, [childId, parentId, ownerId]) is null &&
             CoordinatorPartitionState.Load(isolated) is null &&
             CoordinatorPartitionState.Snapshot(isolated)?.Observation.Id == original.Observation.Id &&

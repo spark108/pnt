@@ -39,15 +39,13 @@ internal static partial class CoordinatorTickets
 
     internal static void Accept(Store db, SignedCoordinatorTicket[]? incoming)
     {
-        if (incoming is not { Length: > 0 and <= PageSize } ||
-            CoordinatorState.Load(db) is not { } authority || !CoordinatorState.TicketHistory(authority, out var history)) return;
+        if (incoming is not { Length: > 0 and <= PageSize } || CoordinatorState.StoredTicketHistory(db) is not { } history) return;
         var candidates = incoming.Where(record => Valid(db, history, record)).ToArray();
         if (candidates.Length == 0) return;
         db.WriteCoordinatorMetadata((read, write) =>
         {
             // The authority can advance, but a concurrent revocation must also fence this write.
-            var current = CoordinatorState.Load(db);
-            if (current is null || !CoordinatorState.TicketHistory(current, out var currentHistory)) return false;
+            if (CoordinatorState.StoredTicketHistory(db) is not { } currentHistory) return false;
             foreach (var record in candidates.Where(record => Valid(db, currentHistory, record)))
             {
                 var ticket = record.Ticket;
@@ -254,20 +252,28 @@ internal static partial class CoordinatorState
     {
         result = new Dictionary<Guid, CoordinatorConfiguration>();
         if (!Verify(authority, out var history)) return false;
+        result = TicketHistory(history);
+        return true;
+    }
+
+    internal static IReadOnlyDictionary<Guid, CoordinatorConfiguration>? StoredTicketHistory(Store db) =>
+        verified.Read(db, db.Get(Key)) is { History: { } history } ? TicketHistory(history.Select(CopyConfiguration).ToArray()) : null;
+
+    static IReadOnlyDictionary<Guid, CoordinatorConfiguration> TicketHistory(CoordinatorConfiguration[] history)
+    {
         var records = history.ToDictionary(value => value.Revision);
         if (history[0] is { Sequence: 2, Mode: Ready, Previous: { } audit } ready)
             records.Add(audit, ready with { Sequence = 1, Mode = Audit, Revision = audit, Previous = null });
-        result = records;
-        return true;
+        return records;
     }
 
     internal static CoordinatorConfiguration? LocalTicketAuthority(Store db, X509Certificate2 identity, string? saved)
     {
-        if (Read(saved) is not { Activated: true, State.Configuration: { } current } || current.Cluster != db.Get("cluster") ||
+        if (verified.Read(db, saved)?.Local is not { Activated: true, State.Configuration: { } current } || current.Cluster != db.Get("cluster") ||
             current.Coordinator != Certificate.Id(identity) || db.Get("left") == "1" ||
             db.Resolve(current.Coordinator) is not { } own || db.Get("self") != own.Id || Certificate.Fingerprint(identity) != own.Cert)
             return null;
-        return current.Members.Any(member => member.Node == own.Id && member.Fingerprint == own.Cert) ? current : null;
+        return current.Members.Any(member => member.Node == own.Id && member.Fingerprint == own.Cert) ? CopyConfiguration(current) : null;
     }
 }
 

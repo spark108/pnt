@@ -22,7 +22,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
             request.Target != self || !Guid.TryParseExact(request.Name, "N", out var requested) ||
             request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower) ||
             !current.Members.Any(member => member.Node == request.Id) ||
-            requested != current.Revision && !CoordinatorState.HasAuthorityRevision(latest, current.Cluster, requested))
+            requested != current.Revision && !CoordinatorState.HasStoredAuthorityRevision(db, latest, requested))
             return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Ревизия координатора не подтверждена.");
 
         var presence = new CoordinatorPresence(current.Cluster, current.Revision, self, current.Coordinator, challenge);
