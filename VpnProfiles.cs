@@ -8,6 +8,9 @@ namespace Pnt;
 
 static class VpnProfiles
 {
+    static readonly string[] OptionalEntrypointFields =
+        ["location", "relayEnabled", "softwareRevision", "appliedRollout", "softwareVersion", "supportsCoordinatedDeparture"];
+
     internal static byte[] SignaturePayload(VpnProfile profile,string originalJson)
     {
         var payload=JsonSerializer.SerializeToNode(profile with{Signature=""},App.Json)!;
@@ -15,7 +18,7 @@ static class VpnProfiles
         var originalNodes=original.RootElement.GetProperty("entrypoints");
         var nodes=payload["entrypoints"]!.AsArray();
         for(var index=0;index<nodes.Count;index++)
-            foreach(var optional in new[]{"location","relayEnabled"})
+            foreach(var optional in OptionalEntrypointFields)
                 if(!originalNodes[index].TryGetProperty(optional,out _))nodes[index]!.AsObject().Remove(optional);
         return JsonSerializer.SerializeToUtf8Bytes(payload,App.Json);
     }
@@ -52,7 +55,8 @@ static class VpnProfiles
             if(!credential.HasPrivateKey||Certificate.Id(credential)!=client.Id||Certificate.Fingerprint(credential)!=client.Cert)
                 throw new IOException("Сохранённый ключ не соответствует клиенту.");
             if(credential.NotAfter.ToUniversalTime()<DateTime.UtcNow)throw new IOException("Срок действия ключа клиента истёк.");
-            var nodes=db.Nodes().Where(n=>!n.Removed).ToArray();
+            var nodes=db.Nodes().Where(n=>!n.Removed)
+                .Select(node => node with { SupportsCoordinatedDeparture = false }).ToArray();
             var servers=db.VpnServers().Where(s=>!s.Removed&&client.Servers.Contains(s.Id)&&nodes.Any(n=>n.Id==s.Id))
                 .Select(s => s with { SplitPolicy = null }).ToArray();
             if(servers.Length==0)throw new ArgumentException("У клиента нет доступных VPN-серверов.");

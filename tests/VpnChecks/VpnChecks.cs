@@ -112,8 +112,13 @@ static class VpnChecks
             try{await VpnControl.Command(db,cert,["server","rename",self,bad]);throw new Exception("Invalid VPN display name accepted");}catch(ArgumentException){}
         }
         var output=Path.Combine(directory,"client.pnt");
+        var publishedNode = db.Self()!;
+        db.Put(publishedNode with { SupportsCoordinatedDeparture = true, Version = publishedNode.Version + 1 });
         await VpnControl.Command(db,cert,["client","create","Alice","--servers","local","--out",output]);
-        var profile=VpnClientAgent.Validate(await File.ReadAllTextAsync(output));
+        var profileJson = await File.ReadAllTextAsync(output);
+        Assert(!profileJson.Contains("supportsCoordinatedDeparture", StringComparison.Ordinal),
+            "New profile exposed an internal capability that the installed desktop verifier cannot sign");
+        var profile=VpnClientAgent.Validate(profileJson);
         Assert(profile.ClientId==db.VpnClients().Single().Id,"Client identity mismatch");
         var discovered=db.Self()! with{Id="0123456789abcdef",Ip="127.0.0.2",Cert=new string('A',64)};
         var cached=JsonSerializer.SerializeToNode(profile,App.Json)!;
@@ -131,7 +136,8 @@ static class VpnChecks
         cached["entrypoints"]![0]!["name"]="tampered";
         try{VpnClientAgent.RuntimeProfile(cached.ToJsonString(App.Json));throw new Exception("Discovery bypassed profile signature verification");}catch(ArgumentException){}
 
-        foreach(var missing in new[]{new[]{"relayEnabled"},new[]{"location","relayEnabled"}})
+        foreach(var missing in new[]{new[]{"relayEnabled"},new[]{"location","relayEnabled"},
+            new[]{"softwareRevision","appliedRollout","softwareVersion"}})
         {
             var legacy=JsonSerializer.SerializeToNode(profile with{Signature=""},App.Json)!;
             foreach(var node in legacy["entrypoints"]!.AsArray())foreach(var field in missing)node!.AsObject().Remove(field);
