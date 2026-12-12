@@ -32,7 +32,8 @@ internal sealed partial class CoordinatorNodeOperations
         var retainUntil = Math.Max(replayUntil, intent.Expires + StartWindow) + (long)executionLimit.TotalMilliseconds + 60_000;
         var previous = db.WriteCoordinatorMetadata((read, write) =>
         {
-            if (Active().Revision != intent.Revision || !Live(replayUntil))
+            var localMaintenanceCompletion = intent.Requester == self && IsLocalMaintenanceCompletion(intent.Operation);
+            if (Active(allowDuringRollout: localMaintenanceCompletion).Revision != intent.Revision || !Live(replayUntil))
                 throw new IOException("Команда изменения узла PNT устарела до начала выполнения.");
             var executions = ReadList<Execution>(read(ExecutionsKey)).Where(item => item.RetainUntil > App.Now).ToArray();
             if (executions.FirstOrDefault(item => item.Id == intent.Id) is { } saved)
@@ -84,7 +85,7 @@ internal sealed partial class CoordinatorNodeOperations
         if (!ValidKind(kind) || IsDeparture(kind) || allowLocalReport?.Invoke(kind) != true || !ValidData(redactedPayload, MaximumReportChars))
             throw new ArgumentException("Локальный отчёт PNT содержит неподдерживаемую операцию или данные.");
         if (CoordinatorState.Load(db) is null) return true;
-        var state = Active(allowReporting: true);
+        var state = Active(allowDuringRollout: true);
         var hash = ResultHash(redactedPayload, null);
         var report = SignReport(new(Guid.NewGuid(), state.Cluster, self, kind, hash, App.Now, null, redactedPayload));
         db.WriteCoordinatorMetadata((read, write) =>
@@ -115,7 +116,7 @@ internal sealed partial class CoordinatorNodeOperations
         var departure = SuccessfulDeparture(proof.Report);
         try
         {
-            var state = Active(allowReporting: true);
+            var state = Active(allowDuringRollout: true);
             var issuer = EffectiveReportCoordinator(state, proof.Report.Kind);
             var member = VerifyMember(state, issuer);
             ReportResponse response;

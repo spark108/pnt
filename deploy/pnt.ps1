@@ -34,6 +34,10 @@ function Cluster-Available {
     try{$ErrorActionPreference='Continue';& $exe node status --require-cluster *> $null;return ($LASTEXITCODE -eq 0)}
     finally{$ErrorActionPreference=$previous}
 }
+function Clear-UpdateMaintenance {
+    try{Native $exe -Arguments @('node','maintenance','done');return $true}
+    catch{Write-Warning ('Could not clear PNT update status: '+$_.Exception.Message);return $false}
+}
 function Assert-PntColdServiceStopped {
     $service=Get-Service -Name PNT -ErrorAction Stop
     if($service.Status -ne 'Stopped'){
@@ -177,7 +181,7 @@ try {
     if($Operation -notmatch '^[0-9a-fA-F]{32}$'){throw 'Invalid operation ID'}
     $progress=Join-Path $operations "$Operation.progress";$result=Join-Path $operations "$Operation.result"
     $state=Join-Path $operations "$Operation.stage"
-    $lock=$null;$temp=$null;$backup=$null;$failed=$null;$stopped=$false;$maintenance=$false;$success=$false;$createdService=$false;$installedApp=$false
+    $lock=$null;$temp=$null;$backup=$null;$failed=$null;$stopped=$false;$maintenancePending=$false;$success=$false;$createdService=$false;$installedApp=$false
     $bootstrapState='unprepared';$coldStartAttempted=$false;$keepBackup=$false
     try{
         if($SourcesReady){
@@ -273,7 +277,8 @@ try {
             Repair-PntAccess -DataPath (Join-Path $root 'data');Stage 'Data permissions repaired'
             if(!$cold -and (Cluster-Available)){
                 Begin-Stage 'Announcing maintenance' 20
-                try{Native $exe -Arguments @('node','maintenance','start');$maintenance=$true;Stage 'Update status announced';Start-Sleep 8}
+                $maintenancePending=$true
+                try{Native $exe -Arguments @('node','maintenance','start');Stage 'Update status announced';Start-Sleep 8}
                 catch{Write-Output ('Update announcement unavailable: '+$_.Exception.Message)}
             }
         }
@@ -356,6 +361,7 @@ try {
         }
         Start-Service PNT;Start-Sleep 2;if((Get-Service PNT).Status -ne 'Running'){throw 'Service failed to start.'}
         Stage 'Windows service started'
+        if($maintenancePending -and (Clear-UpdateMaintenance)){$maintenancePending=$false;Stage 'Update status cleared'}
         if($cold){
             Native $exe -Arguments @('_coordinator-bootstrap','verify',$releaseRevision)
             $source=Save-PntDeployment $kit
@@ -378,7 +384,6 @@ try {
             try{Native $exe -Arguments @('cache','release-publish',$releaseRevision,$rid,$exe,$source)}
             catch{Write-Output ("PNT release could not be cached: " + $_.Exception.Message)}
         }
-        if($maintenance){Native $exe -Arguments @('node','maintenance','done');$maintenance=$false}
         if($Action -eq 'update'){
             if($EventId){Native $exe -Arguments @('node','update','applied',$EventId)}elseif(-not $LocalOnly){
                 if((Cluster-Available) -and $releaseRevision -match '^[a-f0-9]{40}$'){Native $exe -Arguments @('node','update','announce',$releaseRevision)}
@@ -409,7 +414,9 @@ try {
             }
             elseif($Action -eq 'install' -and $installedApp -and (Test-Path $app)){$failed=Join-Path $root ('app-failed-'+$Operation);Move-Managed $app $failed}
             if($stopped){Start-Service PNT -ErrorAction SilentlyContinue}
-            if($maintenance -and (Test-Path $exe)){try{Native $exe -Arguments @('node','maintenance','done')}catch{Write-Output $_.Exception.Message}}
+            if($maintenancePending -and (Test-Path $exe) -and (Get-Service PNT -ErrorAction SilentlyContinue).Status -eq 'Running'){
+                $null=Clear-UpdateMaintenance
+            }
         }
         if($lock){$lock.Dispose()}
         Remove-Managed $temp

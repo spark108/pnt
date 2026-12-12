@@ -91,7 +91,7 @@ internal sealed partial class CoordinatorNodeOperations(Store db, X509Certificat
             return (await execute(operation with { RequestId = Guid.NewGuid(), Actor = self }, token), true);
         }
 
-        var state = Active();
+        var state = Active(allowDuringRollout: IsLocalMaintenanceCompletion(operation));
         var partition = LocalView();
         var issuer = IsDeparture(operation.Kind) ? state.Coordinator : partition?.Observation.Candidate ?? state.Coordinator;
         VerifyMember(state, operation.Target);
@@ -119,7 +119,7 @@ internal sealed partial class CoordinatorNodeOperations(Store db, X509Certificat
         try
         {
             if (request.Target != self) throw new UnauthorizedAccessException("Операция предназначена другому узлу PNT.");
-            var state = Active(allowReporting: request.Type == ReportRequest);
+            var state = Active(allowDuringRollout: request.Type == ReportRequest);
             return request.Type switch
             {
                 SubmitRequest => Reply(request, await Issue(state, Read<SignedIntent>(request), token, request.Id)),
@@ -209,14 +209,18 @@ internal sealed partial class CoordinatorNodeOperations(Store db, X509Certificat
         return response;
     }
 
-    CoordinatorConfiguration Active(bool allowReporting = false)
+    bool IsLocalMaintenanceCompletion(CoordinatorNodeOperation operation) =>
+        operation.Target == self && operation.Kind == NodeManagement.MaintenanceOperation &&
+        operation.Payload is { ValueKind: JsonValueKind.False };
+
+    CoordinatorConfiguration Active(bool allowDuringRollout = false)
     {
         if (CoordinatorState.Load(db)?.Configuration is not { Mode: CoordinatorState.Ready } state ||
             !CoordinatorState.WasActivated(db) || state.Cluster != db.Get("cluster") || db.Get("left") == "1" ||
             db.Self() is not { Removed: false } own || own.Id != self || own.Cert != Certificate.Fingerprint(identity))
             throw new UnauthorizedAccessException("Операция требует действующего подписанного состава PNT.");
         VerifyMember(state, self);
-        if (!allowReporting && (!CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
+        if (!allowDuringRollout && (!CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
             CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready }))
             throw new IOException("Операции над узлами приостановлены на время обновления PNT.");
         return state;

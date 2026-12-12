@@ -80,6 +80,15 @@ step() {
     printf '✓ %s\n' "$CURRENT_STAGE" >> "$PROGRESS"
 }
 
+clear_update_maintenance() {
+    if "$BIN" node maintenance done; then
+        MAINT_PENDING=0
+        printf '✓ Статус update снят\n' >> "$PROGRESS"
+    else
+        printf '%s\n' 'PNT: не удалось снять статус update.' >&2
+    fi
+}
+
 debian_target() {
     . /etc/os-release
     case "$ID:$VERSION_ID" in debian:12|debian:13) ;; *) return 1 ;; esac
@@ -456,12 +465,12 @@ update_local() {
     else
         if systemctl is-active --quiet pnt.service; then OLD_ACTIVE=1; fi
         if "$BIN" node status --require-cluster >/dev/null 2>&1; then
+            MAINT_PENDING=1
             if "$BIN" node maintenance start; then
-                MAINT_STARTED=1
                 printf '✓ Статус update разослан узлам кластера\n' >> "$PROGRESS"
                 sleep 8
             else
-                printf '%s\n' 'Текущий бинарник ещё не поддерживает статус update; он появится после этого обновления.'
+                printf '%s\n' 'PNT: не удалось подтвердить установку статуса update.'
             fi
         fi
         begin_stage 'Остановка службы'
@@ -493,6 +502,7 @@ update_local() {
     systemctl start pnt.service
     sleep 2
     systemctl is-active --quiet pnt.service || die 'Updated service did not start.'
+    if [ "$MAINT_PENDING" -eq 1 ]; then clear_update_maintenance; fi
     if [ "$COLD" -eq 1 ]; then
         step 'Полномочия и ревизия службы подтверждены' "$BIN" _coordinator-bootstrap verify "$RELEASE_COMMIT"
         if [ -z "$KIT_DIR" ]; then KIT_DIR=$SCRIPT_DIR; fi
@@ -504,10 +514,6 @@ update_local() {
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
     publish_web_assets
     [ -n "$KIT_DIR" ] || publish_release
-    if [ "$MAINT_STARTED" -eq 1 ]; then
-        step 'Статус update снят' "$BIN" node maintenance done
-        MAINT_STARTED=0
-    fi
     if [ -n "$EVENT_ID" ]; then
         step 'Обновление узла подтверждено' "$BIN" node update applied "$EVENT_ID"
     elif [ "$LOCAL_ONLY" -eq 0 ] && "$BIN" node status --require-cluster >/dev/null 2>&1; then
@@ -719,7 +725,7 @@ finish_worker() {
                 systemctl daemon-reload
             fi
             if [ "$STOPPED" -eq 1 ] && [ "$OLD_ACTIVE" -eq 1 ]; then systemctl start pnt.service; fi
-            if [ "$MAINT_STARTED" -eq 1 ]; then "$BIN" node maintenance done; fi
+            if [ "$MAINT_PENDING" -eq 1 ] && systemctl is-active --quiet pnt.service; then clear_update_maintenance; fi
         fi
         printf '✗ %s\n' "${CURRENT_STAGE:-Операция завершилась ошибкой}" >> "$PROGRESS"
     fi
@@ -808,7 +814,7 @@ worker() {
     STOPPED=0
     OLD_ACTIVE=0
     UPDATE_OK=0
-    MAINT_STARTED=0
+    MAINT_PENDING=0
     INSTALLED=0
     KIT_DIR=''
     RELEASE_COMMIT=$COLD_REVISION

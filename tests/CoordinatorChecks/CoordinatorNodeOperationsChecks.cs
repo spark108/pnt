@@ -61,8 +61,8 @@ static partial class CoordinatorChecks
             {
                 Require(operation.Target == followerId && operation.RequestId != Guid.Empty,
                     "The target did not get the authorized operation context");
-                if (operation.Kind == NodeManagement.LeaveOperation)
-                    return NodeManagement.ApplyOperation(replica, operation, (_, _) => throw new Exception("Departure did not use reboot"));
+                if (operation.Kind is NodeManagement.LeaveOperation or NodeManagement.MaintenanceOperation)
+                    return NodeManagement.ApplyOperation(replica, operation, (_, _) => throw new Exception("The operation did not use reboot"));
                 Require(operation.Kind == "test-operation", "Unexpected typed operation reached the target");
                 calls.Add(operation);
                 if (operation.Payload?.GetString() == "failure") throw new IOException("Requested test operation could not apply");
@@ -148,6 +148,28 @@ static partial class CoordinatorChecks
         Require(await target.ReportLocal("test-report", JsonSerializer.SerializeToElement("status"), default) &&
             accepted[^1] is { Revision: null, Details: { } details } && details.GetString() == "status", "Standalone local report was lost");
         Console.WriteLine("PASS: signed node operations enforce coordinator authority, target confirmation, replay fencing, durable reports and redacted failures");
+
+        replica.ChangeOwnNode(node => node with { Updating = true, UpdatingSince = App.Now });
+        var lease = new LocalCoordinatorRollout(Guid.NewGuid(), App.Now, state.Revision, Release, "linux-x64-debian13",
+            new string('a', 64), Release, CoordinatorRolloutRuntime.AuditUpdate, true, true);
+        replica.WriteCoordinatorRolloutNode("coordinator:local-rollout", JsonSerializer.Serialize(lease, App.Json));
+        var maintenance = new Message(CoordinatorNodeOperations.LocalRequest, Name: NodeManagement.MaintenanceOperation);
+        var done = maintenance with { StoreData = JsonSerializer.SerializeToElement(false) };
+        Require((await target.Command(maintenance with { StoreData = JsonSerializer.SerializeToElement(true) }, default)).Error is not null &&
+            (await target.Command(done with { Target = leaderId }, default)).Error is not null,
+            "Update audit admitted new maintenance or a remote maintenance operation");
+        rejectReports = true;
+        var ended = await target.Command(done, default);
+        Require(ended is { Error: null, Name: "report-pending" } && replica.Self() is { Updating: false, UpdatingSince: 0 } &&
+            CoordinatorRolloutRuntime.LocalMode(replica) == CoordinatorRolloutRuntime.AuditUpdate &&
+            CoordinatorRolloutRuntime.LocalVpnRestricted(replica),
+            "Local maintenance cleanup failed during update audit or changed its restrictions");
+        rejectReports = false;
+        await target.FlushPending(default);
+        Require(accepted[^1] is { Node: var reportedNode, Kind: NodeManagement.MaintenanceOperation, Error: null } &&
+            reportedNode == followerId, "The coordinator did not receive the signed local maintenance report");
+        replica.WriteCoordinatorRolloutNode("coordinator:local-rollout", "null");
+        Console.WriteLine("PASS: local maintenance cleanup preserves rollout audit and reports through the coordinator");
 
         dropDepartureAck = true;
         var removed = await coordinator.Receive(OperationSubmit(state, requester, followerId, null, NodeManagement.LeaveOperation), default);
