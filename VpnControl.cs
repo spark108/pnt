@@ -217,7 +217,7 @@ static class VpnControl
                 }
                 break;
             case ["client","get",var name]:
-                Console.WriteLine(JsonSerializer.Serialize(VpnProfiles.Export(db,cert,FindClient(db,name)),App.Json));break;
+                Console.WriteLine(VpnProfiles.Serialize(VpnProfiles.Export(db,cert,FindClient(db,name))));break;
             case ["client","get",var name,"--out",var output]:
                 await VpnProfiles.Write(output,VpnProfiles.Export(db,cert,FindClient(db,name)));
                 Console.WriteLine("Профиль сохранён: "+output);break;

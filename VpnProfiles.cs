@@ -8,8 +8,21 @@ namespace Pnt;
 
 static class VpnProfiles
 {
-    static readonly string[] OptionalEntrypointFields =
-        ["location", "relayEnabled", "softwareRevision", "appliedRollout", "softwareVersion", "supportsCoordinatedDeparture"];
+    static readonly string[] ClusterEntrypointFields =
+        ["softwareRevision", "appliedRollout", "softwareVersion", "supportsCoordinatedDeparture"];
+    static readonly string[] OptionalEntrypointFields = ["location", "relayEnabled", .. ClusterEntrypointFields];
+
+    // Format 1 clients verify the exported fields using their own version of the node schema.
+    static JsonNode FormatOne(VpnProfile profile)
+    {
+        var json = JsonSerializer.SerializeToNode(profile, App.Json)!;
+        foreach (var entry in json["entrypoints"]!.AsArray())
+            foreach (var field in ClusterEntrypointFields)
+                entry!.AsObject().Remove(field);
+        return json;
+    }
+
+    internal static string Serialize(VpnProfile profile) => FormatOne(profile).ToJsonString(App.Json);
 
     internal static byte[] SignaturePayload(VpnProfile profile,string originalJson)
     {
@@ -55,14 +68,13 @@ static class VpnProfiles
             if(!credential.HasPrivateKey||Certificate.Id(credential)!=client.Id||Certificate.Fingerprint(credential)!=client.Cert)
                 throw new IOException("Сохранённый ключ не соответствует клиенту.");
             if(credential.NotAfter.ToUniversalTime()<DateTime.UtcNow)throw new IOException("Срок действия ключа клиента истёк.");
-            var nodes=db.Nodes().Where(n=>!n.Removed)
-                .Select(node => node with { SupportsCoordinatedDeparture = false }).ToArray();
+            var nodes=db.Nodes().Where(n=>!n.Removed).ToArray();
             var servers=db.VpnServers().Where(s=>!s.Removed&&client.Servers.Contains(s.Id)&&nodes.Any(n=>n.Id==s.Id))
                 .Select(s => s with { SplitPolicy = null }).ToArray();
             if(servers.Length==0)throw new ArgumentException("У клиента нет доступных VPN-серверов.");
             var profile=new VpnProfile(1,db.Get("cluster")!,client.Id,Convert.ToBase64String(identity),nodes,servers,Convert.ToBase64String(cert.RawData),"");
             using var signer=cert.GetECDsaPrivateKey()!;
-            return profile with{Signature=Convert.ToBase64String(signer.SignData(JsonSerializer.SerializeToUtf8Bytes(profile,App.Json),HashAlgorithmName.SHA256))};
+            return profile with{Signature=Convert.ToBase64String(signer.SignData(JsonSerializer.SerializeToUtf8Bytes(FormatOne(profile),App.Json),HashAlgorithmName.SHA256))};
         }
         finally{CryptographicOperations.ZeroMemory(key);CryptographicOperations.ZeroMemory(identity);}
     }
@@ -72,6 +84,6 @@ static class VpnProfiles
         if(!OperatingSystem.IsWindows())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
         using var file=new FileStream(path,options);
         if(OperatingSystem.IsWindows())VpnControl.ProtectExport(path);
-        await JsonSerializer.SerializeAsync(file,profile,App.Json);
+        await JsonSerializer.SerializeAsync(file,FormatOne(profile),App.Json);
     }
 }

@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Pnt;
 
@@ -113,20 +114,25 @@ static class VpnChecks
         }
         var output=Path.Combine(directory,"client.pnt");
         var publishedNode = db.Self()!;
-        db.Put(publishedNode with { SupportsCoordinatedDeparture = true, Version = publishedNode.Version + 1 });
+        db.Put(publishedNode with
+        {
+            SupportsCoordinatedDeparture = true, SoftwareVersion = "1.1.1", SoftwareRevision = new string('a',40),
+            AppliedRollout = Guid.NewGuid().ToString("N"), Version = publishedNode.Version + 1
+        });
         await VpnControl.Command(db,cert,["client","create","Alice","--servers","local","--out",output]);
         var profileJson = await File.ReadAllTextAsync(output);
-        Assert(!profileJson.Contains("supportsCoordinatedDeparture", StringComparison.Ordinal),
-            "New profile exposed an internal capability that the installed desktop verifier cannot sign");
+        var signedEntrypoint = JsonNode.Parse(profileJson)!["entrypoints"]![0]!.AsObject();
+        Assert(new[]{"softwareRevision","appliedRollout","softwareVersion","supportsCoordinatedDeparture"}
+            .All(field => !signedEntrypoint.ContainsKey(field)), "Format 1 profile exposed cluster metadata");
         var profile=VpnClientAgent.Validate(profileJson);
         Assert(profile.ClientId==db.VpnClients().Single().Id,"Client identity mismatch");
         var discovered=db.Self()! with{Id="0123456789abcdef",Ip="127.0.0.2",Cert=new string('A',64)};
-        var cached=JsonSerializer.SerializeToNode(profile,App.Json)!;
+        var cached=JsonNode.Parse(profileJson)!;
         cached["discoveredEntrypoints"]=JsonSerializer.SerializeToNode(new[]{discovered},App.Json);
         var reloaded=VpnClientAgent.RuntimeProfile(cached.ToJsonString(App.Json));
         Assert(reloaded.Entrypoints.Single()==discovered,"Restart did not prefer discovered entrypoints over bootstrap nodes");
         Assert(VpnClientAgent.Validate(cached.ToJsonString(App.Json)).Entrypoints.SequenceEqual(profile.Entrypoints),"Discovery changed the signed bootstrap profile");
-        Assert(VpnClientAgent.RuntimeProfile(JsonSerializer.Serialize(profile,App.Json)).Entrypoints.SequenceEqual(profile.Entrypoints),"Legacy bootstrap fallback missing");
+        Assert(VpnClientAgent.RuntimeProfile(profileJson).Entrypoints.SequenceEqual(profile.Entrypoints),"Legacy bootstrap fallback missing");
         foreach(var invalid in new[]{Array.Empty<Node>(),new[]{discovered,discovered},new[]{discovered with{Removed=true}},new[]{discovered with{Ip="invalid"}},new[]{discovered with{Cert=new string('Z',64)}}})
         {
             cached["discoveredEntrypoints"]=JsonSerializer.SerializeToNode(invalid,App.Json);
@@ -178,7 +184,7 @@ static class VpnChecks
             foreach(var node in db.Nodes())otherDb.Put(node);
             otherDb.Put(new Node(otherId,"other","127.0.0.2",Certificate.Fingerprint(otherCert),App.Now));
             VpnControl.Merge(otherDb,new Message("sync",VpnClients:[savedClient],VpnServers:db.VpnServers().ToArray()));
-            var remoteProfile=VpnClientAgent.Validate(JsonSerializer.Serialize(VpnProfiles.Export(otherDb,otherCert,otherDb.VpnClients().Single()),App.Json));
+            var remoteProfile=VpnClientAgent.Validate(VpnProfiles.Serialize(VpnProfiles.Export(otherDb,otherCert,otherDb.VpnClients().Single())));
             Assert(remoteProfile.Identity==profile.Identity,"Profile unavailable after cluster synchronization");
             otherDb.PutVpn(savedClient with{ProtectedIdentity=null,DeviceAuthority=null,Version=savedClient.Version+1});
             Assert(otherDb.VpnClients().Single().ProtectedIdentity==savedClient.ProtectedIdentity&&otherDb.VpnClients().Single().DeviceAuthority==self,"Older node update erased saved identity/authority");
@@ -194,7 +200,7 @@ static class VpnChecks
             using var text=new StreamReader(bytes);
             Assert(!text.ReadToEnd().Contains(profile.Identity),"Private client identity persisted to registry or WAL");
         }
-        try{VpnClientAgent.Validate(JsonSerializer.Serialize(profile with{ClientId=self},App.Json));throw new Exception("Tampered profile accepted");}catch(ArgumentException){}
+        try{VpnClientAgent.Validate(VpnProfiles.Serialize(profile with{ClientId=self}));throw new Exception("Tampered profile accepted");}catch(ArgumentException){}
         var beforeClientRename=db.VpnClients().Single();
         await VpnControl.Command(db,cert,["client","rename",beforeClientRename.Id," Alice renamed "]);
         var afterClientRename=db.VpnClients().Single();
