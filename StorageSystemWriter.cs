@@ -15,6 +15,7 @@ internal sealed partial class StorageMetadata
         SystemDirectory(variable.Id, "logs", "/var/logs");
         var distribution = SystemDirectory(variable.Id, "dist", "/var/dist");
         var web = SystemDirectory(variable.Id, "www", "/var/www");
+        SystemDirectory(SystemArea, "tmp", "/tmp");
 
         if (Child(SystemArea, "pnt") is { Directory: true } pnt && Child(pnt.Id, "distribution") is { Directory: true } legacy)
             MoveSystemContents(legacy, distribution, "/pnt/distribution/", StorageFileSystem.DistributionRoot);

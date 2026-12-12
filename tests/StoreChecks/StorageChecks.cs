@@ -831,10 +831,11 @@ static class StorageChecks
         await Denied(() => core.PublishSystem(StorageSystemWriter.Configuration, "/etc/pnt/local/identity.pfx", Stream.Null, token));
         await Denied(() => core.PublishSystem(StorageSystemWriter.Logs, "/var/logs/another/fixture/health.json", Stream.Null, token));
         await Denied(() => core.UseFilesAsync(files => files.Write("system", config, Stream.Null, null, token), token));
+        await Denied(() => core.UseFilesAsync(files => files.Write("system", "/tmp/fixture", Stream.Null, null, token), token));
 
         core.UseFiles(files =>
         {
-            foreach (var path in new[] { "/etc/pnt", "/bin/pnt", "/var/logs", "/var/dist", "/var/www", "/mnt" })
+            foreach (var path in new[] { "/etc/pnt", "/bin/pnt", "/var/logs", "/var/dist", "/var/www", "/mnt", "/tmp" })
                 Require(files.Stat("system", path).Entry.Directory, $"The fixed system directory {path} is missing.");
             Require(files.Open("system", config).Version.Size == 2 && files.Open("system", logPath).Version.Size > 2,
                 "Scoped subsystem publication was not visible in system.");
