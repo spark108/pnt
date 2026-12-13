@@ -47,9 +47,15 @@ holders, and available file references. Remote Storage reads and changes use
 signed coordinator operations. Refresh Storage from the toolbar after a
 background operation or if a node was temporarily unavailable.
 
+In cluster Storage, open a user area and choose **Корзина** to see deleted
+files and directories. Use **Восстановить** to restore an item to its original
+path or enter another path in the same area. **Удалить навсегда** removes one
+item from the trash and **Очистить корзину** clears the area’s trash. Both ask
+for confirmation. [PNT Storage trash and CLI commands](../storage/PNT_STORAGE_MOUNTS.md#корзина-pnt-storage)
+
 With the same test server, run
 `node scripts/tests/WebChecks/storage-browser.cjs <printed-BROWSER_URL>` to exercise
-area management and inspect a real block created by the fixture.
+area and trash management and inspect a real block created by the fixture.
 
 # Globe assets
 

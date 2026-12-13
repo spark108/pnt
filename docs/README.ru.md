@@ -8,6 +8,7 @@ PNT — служба на .NET 10 для доверенного децентра
 
 - [Установщики и скрипты разработки](development/SCRIPTS.md)
 - [Архитектура PNT Storage](storage/PNT_STORAGE_ARCHITECTURE.md) и [приёмочные проверки](storage/PNT_STORAGE_ACCEPTANCE.md)
+- [Корзина PNT Storage в Windows, ACP и CLI](storage/PNT_STORAGE_MOUNTS.md#корзина-pnt-storage)
 - [TAP](network/TAP.md), [VPN](network/VPN.md) и [обработка пакетов прокси](network/PROXY_PACKET_HANDLER.md)
 - [Веб-панель ACP](web/ACP.md), [центр сертификации](security/PNT_CA_PLAN.md) и [обновление кластера](updates/PNT_UPDATE_PLAN.md)
 

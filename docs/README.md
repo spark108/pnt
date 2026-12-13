@@ -8,6 +8,7 @@ PNT is a .NET 10 service for a trusted, decentralized cluster of Debian and Wind
 
 - [Installer scripts and development tools](development/SCRIPTS.md)
 - [Storage architecture](storage/PNT_STORAGE_ARCHITECTURE.md) and [acceptance checks](storage/PNT_STORAGE_ACCEPTANCE.md)
+- [PNT Storage trash in Windows, ACP, and CLI](storage/PNT_STORAGE_MOUNTS.md#корзина-pnt-storage)
 - [TAP](network/TAP.md), [VPN](network/VPN.md), and [proxy packet handler](network/PROXY_PACKET_HANDLER.md)
 - [ACP](web/ACP.md), [certificate authority](security/PNT_CA_PLAN.md), and [cluster updates](updates/PNT_UPDATE_PLAN.md)
 
