@@ -116,6 +116,7 @@ static class StorageChecks
         await CheckFileCoverage(root);
         await CheckAreaStatus(root);
         await CheckWebAdministration(root);
+        await CheckTrash(root);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -931,6 +932,70 @@ static class StorageChecks
         Require(Read(new("areas")).GetArrayLength() == 3, "ACP reads were incorrectly disabled by the local Storage audit.");
         await RejectMutation(new("balance", Mode: "most-free"));
         Console.WriteLine("PASS: ACP Storage administration, area guards and paginated physical block placement.");
+    }
+
+    static async Task CheckTrash(string root)
+    {
+        var path = Directory.CreateDirectory(Path.Combine(root, "trash")).FullName;
+        using var firstKey = Certificate.Load(Path.Combine(path, "first.pfx"));
+        using var secondKey = Certificate.Load(Path.Combine(path, "second.pfx"));
+        var firstNode = Certificate.Id(firstKey);
+        var secondNode = Certificate.Id(secondKey);
+        using var sourceBlocks = new StorageBlockStore(Path.Combine(path, "first"), Path.Combine(path, "first-mount"), firstNode, 0);
+        using var receiverBlocks = new StorageBlockStore(Path.Combine(path, "second"), Path.Combine(path, "second-mount"), secondNode, 0);
+        sourceBlocks.Add(Directory.CreateDirectory(Path.Combine(path, "blocks")).FullName, 8 * 1024 * 1024, 0, 0);
+        var first = new StorageFileSystem(sourceBlocks, firstNode, firstKey);
+        var second = new StorageFileSystem(receiverBlocks, secondNode, secondKey);
+        first.AllowPeer(secondNode, "general", allowed: true, sync: true);
+        second.AllowPeer(firstNode, "general", allowed: true, sync: true);
+        const string folder = "/Project";
+        const string file = "/Project/Report.txt";
+        const string sid = "S-1-5-21-10-20-30-1001";
+        var area = StorageMetadata.General;
+        first.Mkdir("general", folder);
+        var previous = await first.Write("general", file, new MemoryStream([1]), null, default);
+        var latest = await first.Write("general", file, new MemoryStream([2, 3]), previous.Id, default);
+        var trash = first.MoveToTrash("general", folder, true, windowsOwner: sid, windowsName: "$Rabc");
+        Require(trash.Path == folder && trash.Size == 2 && trash.Directory && first.ListWindowsTrash("general", sid).Single() == trash,
+            "A removed directory did not keep its original name, size and Windows owner.");
+        Reject(() => first.Stat("general", file));
+        Reject(() => first.Mkdir("general", "/$Recycle.Bin"));
+        Require(first.TrashChildren("general", trash.Id).Single().Entry.Name == "Report.txt" &&
+            first.Read(first.OpenTrash("general", trash.Id, "report.txt"), 0, null, default).Single().Span.SequenceEqual(new byte[] { 2, 3 }),
+            "The archived file could not be found or read.");
+
+        var stream = first.Streams(area, secondNode).Single() with { Sequence = 0 };
+        var firstPage = first.JournalPage(area, secondNode, stream).Records;
+        var rootEvent = firstPage.Single(operation => operation.Trash?.Change.Item is not null);
+        var forged = rootEvent with { Trash = rootEvent.Trash! with { Change = rootEvent.Trash.Change with { Id = Guid.NewGuid() } } };
+        Require(StorageJournal.VerifyTrash(rootEvent, firstKey.RawData) && !StorageJournal.VerifyTrash(forged, firstKey.RawData),
+            "The basket payload was not bound to its author's journal signature.");
+        second.Import(area, firstNode, firstNode, firstPage[..^1], firstKey.RawData);
+        Require(second.ListTrash("general").Length == 0, "A folder appeared before its complete basket record.");
+        second.Import(area, firstNode, firstNode, [firstPage[^1]], firstKey.RawData);
+        Require(second.ListTrash("general").Single() == trash && second.ListWindowsTrash("general", sid).Length == 0,
+            "Cluster metadata was missing or exposed in a Windows profile on another node.");
+
+        second.Mkdir("general", folder);
+        Reject(() => second.RestoreTrash("general", trash.Id));
+        Require(second.ListTrash("general").Single() == trash, "A failed restore dropped the basket entry.");
+        second.RestoreTrash("general", trash.Id, "/Recovered");
+        var receiverPage = second.JournalPage(area, firstNode,
+            second.Streams(area, firstNode).Single(value => value.Author == secondNode) with { Sequence = 0 });
+        first.Import(area, secondNode, secondNode, receiverPage.Records, secondKey.RawData);
+        Require(first.ListTrash("general").Length == 0 && second.ListTrash("general").Length == 0 &&
+            first.Versions("general", "/Recovered/Report.txt", false).Any(version => version.Id == previous.Id) &&
+            first.Open("general", "/Recovered/Report.txt").Version.Parents.SequenceEqual([latest.Id]),
+            "Restoring on a replica failed to preserve version history or propagate basket removal.");
+        Require(first.UniqueBytes() == 3, "A restore allocated duplicate block contents.");
+
+        first.Remove("general", "/Recovered/Report.txt", false);
+        first.PurgeTrash("general", first.ListTrash("general").Single().Id);
+        first.Remove("general", "/Recovered", false);
+        Require(first.EmptyTrash("general") == 1 && first.EmptyTrash("general") == 0, "Empty Trash was not idempotent.");
+        Require(first.Versions("general", "/Recovered/Report.txt", true).Any(version => version.Id == latest.Id),
+            "Empty Trash removed retained historical versions.");
+        Console.WriteLine("PASS: area trash, signed metadata, recursive restore, version history and cleanup.");
     }
 
     static async Task CheckFileSystem(StorageBlockStore blocks)

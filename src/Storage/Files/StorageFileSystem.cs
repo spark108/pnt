@@ -265,6 +265,8 @@ internal sealed partial class StorageFileSystem
     {
         var parts = StoragePath.Parse(path);
         if (parts.Length == 0) throw new IOException("Корень области PNT Storage защищён.");
+        if (parts.Length == 1 && parts[0].Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) && meta.Child(area, parts[0]) is null)
+            throw new UnauthorizedAccessException("Имя зарезервировано за корзиной PNT Storage.");
         return (Folder(meta.Resolve(area, parts[..^1])), parts[^1]);
     }
 
@@ -347,15 +349,17 @@ internal sealed partial class StorageFileSystem
         return meta.Entry(source.Id);
     });
 
-    internal void Remove(string name, string path, bool recursive, bool? directory = null, Guid? file = null) => Change(meta =>
+    internal void Remove(string name, string path, bool recursive, bool? directory = null, Guid? file = null,
+        bool permanent = false) => Change(meta =>
     {
-        var area = Writable(meta, name);
-        var entry = file is { } id ? meta.Entry(id) : meta.Resolve(area.Id, StoragePath.Parse(path));
-        if (entry.Area != area.Id || entry.Parent is null) throw new UnauthorizedAccessException("Корень области PNT Storage защищён.");
-        if (directory is { } required && entry.Directory != required)
-            throw new IOException(required ? "Указанный путь не является каталогом." : "Указанный путь является каталогом.");
-        if (!entry.Deleted) Delete(meta, entry, recursive);
-        meta.ReconcileIfShared(area.Id, identity);
+        var entry = RemovableEntry(meta, name, path, directory, file);
+        if (entry.Deleted) return true;
+        if (permanent)
+        {
+            Delete(meta, entry, recursive);
+            meta.ReconcileIfShared(entry.Area, identity);
+        }
+        else Trash(meta, entry, recursive, null, null);
         return true;
     });
 

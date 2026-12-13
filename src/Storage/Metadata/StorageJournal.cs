@@ -12,7 +12,8 @@ internal record StorageJournalChange(Guid Area, StorageJournalCursor Cursor, lon
     StorageVersion? Version = null, Guid? PartsVersion = null, StorageExtent[]? Parts = null);
 internal record StorageJournalDeletion(StorageJournalCursor[] Seen, byte[] Proof);
 internal record StorageJournalOperation(StorageJournalChange Change, byte[] Proof,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StorageJournalDeletion? Deletion = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StorageJournalDeletion? Deletion = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] StorageJournalTrash? Trash = null);
 internal record StorageSyncTarget(string Node, Guid Area);
 internal record StorageSyncStatus(StorageSyncTarget Target, int Received, string? Error);
 
@@ -28,12 +29,16 @@ internal static class StorageJournal
     static byte[] EncodeDeletion(StorageJournalChange change, StorageJournalCursor[] seen) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Kind = "storage-delete-context-v1", Change = change, Seen = seen }, App.Json);
 
+    static byte[] EncodeTrash(StorageJournalChange change, StorageTrashChange trash) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { Kind = "storage-trash-v1", Change = change, Trash = trash }, App.Json);
+
     internal static StorageJournalOperation Sign(StorageJournalChange change, X509Certificate2 identity,
-        StorageJournalCursor[]? seen = null)
+        StorageJournalCursor[]? seen = null, StorageTrashChange? trash = null)
     {
         using var signer = identity.GetECDsaPrivateKey() ?? throw new CryptographicException("Сертификат PNT не поддерживает подпись Storage.");
         return new(change, signer.SignData(Encode(change), HashAlgorithmName.SHA256),
-            seen is null ? null : new(seen, signer.SignData(EncodeDeletion(change, seen), HashAlgorithmName.SHA256)));
+            seen is null ? null : new(seen, signer.SignData(EncodeDeletion(change, seen), HashAlgorithmName.SHA256)),
+            trash is null ? null : new(trash, signer.SignData(EncodeTrash(change, trash), HashAlgorithmName.SHA256)));
     }
 
     internal static bool Verify(StorageJournalOperation operation, Node member, byte[] certificate)
@@ -58,6 +63,18 @@ internal static class StorageJournal
         using var signer = identity.GetECDsaPublicKey();
         return Certificate.Id(identity) == operation.Change.Cursor.Author &&
             signer?.VerifyData(EncodeDeletion(operation.Change, seen), proof, HashAlgorithmName.SHA256) == true;
+    }
+
+    internal static bool VerifyTrash(StorageJournalOperation operation, byte[] certificate)
+    {
+        if (operation.Change.Entry is not { Deleted: true } entry ||
+            entry.Area != operation.Change.Area ||
+            operation.Trash is not { Change: { } trash, Proof: { Length: > 0 and <= 256 } proof } ||
+            !trash.Valid(operation.Change.Cursor.Author, entry)) return false;
+        using var identity = X509CertificateLoader.LoadCertificate(certificate);
+        using var signer = identity.GetECDsaPublicKey();
+        return Certificate.Id(identity) == operation.Change.Cursor.Author &&
+            signer?.VerifyData(EncodeTrash(operation.Change, trash), proof, HashAlgorithmName.SHA256) == true;
     }
 }
 

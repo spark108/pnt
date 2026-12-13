@@ -74,10 +74,13 @@ internal sealed partial class StorageMetadata
     internal StorageJournalPage JournalPage(Guid area, StorageJournalCursor cursor)
     {
         var records = Read("""
-            SELECT j.body,j.proof,d.context FROM vfs_journal j LEFT JOIN vfs_journal_deletions d USING(area,author,epoch,sequence)
+            SELECT j.body,j.proof,d.context,t.context FROM vfs_journal j
+            LEFT JOIN vfs_journal_deletions d USING(area,author,epoch,sequence)
+            LEFT JOIN vfs_journal_trash t USING(area,author,epoch,sequence)
             WHERE j.area=$area AND j.author=$author AND j.epoch=$epoch AND j.sequence>$after ORDER BY j.sequence LIMIT $limit
             """, row => new StorageJournalOperation(JsonSerializer.Deserialize<StorageJournalChange>(row.GetString(0), App.Json)!,
-                (byte[])row.GetValue(1), row.IsDBNull(2) ? null : JsonSerializer.Deserialize<StorageJournalDeletion>(row.GetString(2), App.Json)),
+                (byte[])row.GetValue(1), row.IsDBNull(2) ? null : JsonSerializer.Deserialize<StorageJournalDeletion>(row.GetString(2), App.Json),
+                row.IsDBNull(3) ? null : JsonSerializer.Deserialize<StorageJournalTrash>(row.GetString(3), App.Json)),
             ("$area", Id(area)), ("$author", cursor.Author), ("$epoch", Id(cursor.Epoch)),
             ("$after", cursor.Sequence), ("$limit", StorageJournal.Page)).ToArray();
         var keys = new Dictionary<string, byte[]>();
@@ -103,16 +106,18 @@ internal sealed partial class StorageMetadata
     }
 
     StorageJournalChange Append(Guid area, X509Certificate2 certificate, StorageEntry? entry = null,
-        StorageVersion? version = null, Guid? partsVersion = null, StorageExtent[]? parts = null, StorageJournalCursor[]? seen = null)
+        StorageVersion? version = null, Guid? partsVersion = null, StorageExtent[]? parts = null, StorageJournalCursor[]? seen = null,
+        StorageTrashChange? trash = null)
     {
         var author = Certificate.Id(certificate);
         var cursor = new StorageJournalCursor(author, JournalEpoch(author), 0);
         using var clock = Query("SELECT coalesce(max(clock),0) FROM vfs_journal WHERE area=$area", ("$area", Id(area)));
         var change = new StorageJournalChange(area, cursor with { Sequence = checked(Frontier(area, cursor) + 1) },
             checked((long)clock.ExecuteScalar()! + 1), entry, version, partsVersion, parts);
-        var operation = StorageJournal.Sign(change, certificate, seen);
+        var operation = StorageJournal.Sign(change, certificate, seen, trash);
         JournalInsert(operation, certificate.RawData);
         if (operation.Deletion is not null) InsertDeletionContext(operation);
+        if (operation.Trash is not null) AddJournalTrash(operation);
         return change;
     }
 
@@ -125,11 +130,12 @@ internal sealed partial class StorageMetadata
         return Guid.ParseExact((string)epochCommand.ExecuteScalar()!, "N");
     }
 
-    internal void RecordEntry(StorageEntry entry, X509Certificate2? certificate, StorageJournalCursor[]? seen = null)
+    internal void RecordEntry(StorageEntry entry, X509Certificate2? certificate, StorageJournalCursor[]? seen = null,
+        StorageTrashChange? trash = null)
     {
         if (certificate is null || entry.Parent is null || entry.Area == SystemArea) return;
-        var change = Append(entry.Area, certificate, entry: entry, seen: seen);
-        SetIntent(entry, change);
+        var change = Append(entry.Area, certificate, entry: entry, seen: seen, trash: trash);
+        if (trash?.Closed != true) SetIntent(entry, change);
     }
 
     internal void RecordDeletion(Guid area, StorageEntry[] entries, X509Certificate2? certificate)
@@ -218,14 +224,19 @@ internal sealed partial class StorageMetadata
                 if ((string?)existing.ExecuteScalar() != JsonSerializer.Serialize(change, App.Json))
                     throw new InvalidDataException("Различные операции используют одну позицию журнала Storage.");
                 if (StorageJournal.VerifyDeletion(record, key)) InsertDeletionContext(record);
+                if (StorageJournal.VerifyTrash(record, key)) AddJournalTrash(record);
                 continue;
             }
             if (cursor.Sequence != sequence + 1) throw new InvalidDataException("Пропуск в журнале Storage.");
+            var validTrash = record.Trash is not null && StorageJournal.VerifyTrash(record, key);
             switch (change)
             {
                 case { Entry: { } entry, Version: null, Parts: null, PartsVersion: null }:
-                    AcceptEntry(entry, change);
-                    treeChanged = true;
+                    if (!validTrash || !record.Trash!.Change.Closed)
+                    {
+                        AcceptEntry(entry, change);
+                        treeChanged = true;
+                    }
                     break;
                 case { Entry: null, Version: null, PartsVersion: { } id, Parts: { Length: > 0 and <= StorageJournal.PartBatch } parts }:
                     PrepareManifest(area, id, cursor.Author);
@@ -241,6 +252,7 @@ internal sealed partial class StorageMetadata
             }
             JournalInsert(record, key);
             if (StorageJournal.VerifyDeletion(record, key)) InsertDeletionContext(record);
+            if (validTrash) AddJournalTrash(record);
             imported++;
         }
         if (treeChanged) ReconcileTree(area);

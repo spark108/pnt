@@ -18,7 +18,9 @@ internal sealed partial class StorageMetadata
                 row_number() OVER(PARTITION BY j.area,json_extract(j.body,'$.entry.id')
                   ORDER BY j.clock DESC,j.author DESC,j.epoch DESC,j.sequence DESC) AS rank
               FROM vfs_journal j LEFT JOIN vfs_journal_deletions d USING(area,author,epoch,sequence)
+              LEFT JOIN vfs_journal_trash t USING(area,author,epoch,sequence)
               WHERE json_extract(j.body,'$.entry.deleted')=1 AND
+                coalesce(t.closed,0)=0 AND
                 ($file IS NULL OR replace(json_extract(j.body,'$.entry.id'),'-','')=$file)
             ), unobserved_edits AS (
               SELECT DISTINCT e.id FROM deletions d
