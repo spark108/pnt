@@ -37,6 +37,7 @@ static partial class CoordinatorChecks
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
             CheckUpdateCommands(temporary.FullName);
+            await CheckLocalPreparationLifetime(temporary.FullName);
             await CheckActiveRolloutHandoff(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }

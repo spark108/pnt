@@ -165,21 +165,23 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
             !CoordinatorMigration.Verify(CommandData(command), signer.Node, signer.Fingerprint, proof.Certificate, proof.Signature))
             return new Message(Result, Id: self, Error: "Команда обновления не подписана действующим координатором.", RequestId: request.RequestId);
 
-        var observation = await Execute(command, storage, components, token, proof);
+        var observation = await Execute(command, storage, components, token, token, proof);
         var response = new SignedCoordinatorRolloutObservation(command, observation, identity.RawData,
             CoordinatorMigration.Sign(ObservationData(command, observation), identity));
         return new Message(Result, Id: self, RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(response, App.Json));
     }
 
     internal async Task<CoordinatorRolloutObservation> Send(CoordinatorRolloutCommand command, CoordinatorMember member,
-        StorageControl? storage, ComponentCache components, RouteTransport routing, CancellationToken token)
+        StorageControl? storage, ComponentCache components, RouteTransport routing, CancellationToken token,
+        CancellationToken preparationLifetime)
     {
         if (command.Coordinator != self || command.Node != member.Node || CoordinatorState.Load(db) is not { } authority ||
             !MatchesAuthority(authority, command) || !authority.Configuration.Members.Any(current =>
                 current.Node == self && current.Fingerprint == Certificate.Fingerprint(identity)))
             throw new UnauthorizedAccessException("Действующие полномочия координатора не позволяют выдать эту команду обновления.");
         if (member.Node == self)
-            return await Execute(command, storage, components, token, RequestsSpace(command) ? SignCommand(command) : null);
+            return await Execute(command, storage, components, token, preparationLifetime,
+                RequestsSpace(command) ? SignCommand(command) : null);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(25));
         using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
@@ -199,7 +201,7 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
         new(command, identity.RawData, CoordinatorMigration.Sign(CommandData(command), identity));
 
     async Task<CoordinatorRolloutObservation> Execute(CoordinatorRolloutCommand command, StorageControl? storage,
-        ComponentCache components, CancellationToken token, SignedCoordinatorRolloutCommand? proof)
+        ComponentCache components, CancellationToken token, CancellationToken preparationLifetime, SignedCoordinatorRolloutCommand? proof)
     {
         try
         {
@@ -247,7 +249,8 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
                     {
                         if (cancelingPreparation == command.Operation || local is not { Mode: AuditUpdate } active || !Matches(active, command))
                             throw new IOException("Подготовка обновления PNT уже отменена.");
-                        preparation = preparations.GetOrAdd(command.Operation, _ => new(worker, spec, command.PackageBytes, reclaim, token));
+                        preparation = preparations.GetOrAdd(command.Operation, _ => new(worker, spec, command.PackageBytes,
+                            reclaim, preparationLifetime));
                     }
                     var work = preparation.Work;
                     if (!work.IsCompleted) return new(preparation.ReclaimsStorage ? Reclaiming : "preparing", installed, target,

@@ -4,6 +4,56 @@ namespace Pnt;
 
 static partial class CoordinatorChecks
 {
+    static async Task CheckLocalPreparationLifetime(string directory)
+    {
+        using var leader = Certificate.Load(Path.Combine(directory, "preparation-lifetime.pfx"));
+        var leaderId = Certificate.Id(leader);
+        using var db = Create(Path.Combine(directory, "preparation-lifetime.db"), leader, [leader]);
+        var audit = CoordinatorState.Bootstrap(db, leader, Release);
+        CoordinatorState.Activate(db);
+        var revision = CoordinatorState.Complete(db, leader, audit.Configuration.Revision).Configuration.Revision;
+        var operation = CoordinatorUpdateState.Accept(db, leaderId, revision, Guid.NewGuid(), leaderId);
+        var target = new string('d', 40);
+        CoordinatorRolloutState.PinRelease(db, leaderId, revision, operation.Id, target);
+        CoordinatorRolloutState.Begin(db, leaderId, revision, operation.Id, target,
+            [new(leaderId, "linux-x64-debian13", new string('a', 64))]);
+
+        var scheduler = new CoordinatorRolloutRuntime(db, leader);
+        using var service = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var finishPreparation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = CancellationToken.None;
+        var preparationLifetime = CancellationToken.None;
+        Task preparation = Task.CompletedTask;
+
+        await scheduler.WorkUntilCanceled(operation.Id, (passToken, lifetime) =>
+        {
+            pass = passToken;
+            preparationLifetime = lifetime;
+            preparation = finishPreparation.Task.WaitAsync(lifetime);
+            return Task.CompletedTask;
+        }, service.Token);
+        Require(pass.IsCancellationRequested && !preparationLifetime.IsCancellationRequested && !preparation.IsCompleted,
+            "Finishing a coordinator poll interrupted its local preparation");
+        finishPreparation.SetResult();
+        await preparation.WaitAsync(service.Token);
+
+        var polling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextPass = scheduler.WorkUntilCanceled(operation.Id, (passToken, _) =>
+        {
+            polling.SetResult();
+            return Task.Delay(Timeout.InfiniteTimeSpan, passToken);
+        }, service.Token);
+        await polling.Task.WaitAsync(service.Token);
+        Require(CoordinatorUpdateState.Abort(db, leaderId, revision, operation.Id), "The preparation could not be aborted");
+        await nextPass.WaitAsync(service.Token);
+        Require(CoordinatorUpdateState.Load(db)?.Phase == CoordinatorUpdateState.Aborting,
+            "Canceling the poll lost the persisted abort request");
+
+        service.Cancel();
+        Require(preparationLifetime.IsCancellationRequested, "Stopping the service did not cancel the preparation lifetime");
+        Console.WriteLine("PASS: coordinator preparation survives polling, and abort and service shutdown remain cancellable");
+    }
+
     static void CheckUpdateCommands(string directory)
     {
         using var leader = Certificate.Load(Path.Combine(directory, "update-control-leader.pfx"));

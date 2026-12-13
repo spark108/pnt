@@ -113,8 +113,9 @@ internal sealed partial class CoordinatorRolloutRuntime
                     {
                         operation = pending;
                         if (pending.Phase is CoordinatorUpdateState.Requested or CoordinatorRolloutState.Preparing)
-                            await WorkUntilCanceled(pending, state, storage, components, routing, token);
-                        else await Work(pending, state, storage, components, routing, token);
+                            await WorkUntilCanceled(pending.Id, (passToken, preparationLifetime) =>
+                                Work(pending, state, storage, components, routing, passToken, preparationLifetime), token);
+                        else await Work(pending, state, storage, components, routing, token, token);
                     }
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
@@ -139,13 +140,13 @@ internal sealed partial class CoordinatorRolloutRuntime
         ? plan.Revision == operation.Revision && CoordinatorRolloutState.BoundToAuthority(plan, authority)
         : operation.Revision == authority.Configuration.Revision;
 
-    async Task WorkUntilCanceled(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
-        ComponentCache components, RouteTransport routing, CancellationToken token)
+    internal async Task WorkUntilCanceled(Guid operation, Func<CancellationToken, CancellationToken, Task> work,
+        CancellationToken serviceLifetime)
     {
-        using var working = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var monitor = WatchAbort(operation.Id, working);
-        try { await Work(operation, state, storage, components, routing, working.Token); }
-        catch (OperationCanceledException) when (working.IsCancellationRequested && !token.IsCancellationRequested) { }
+        using var working = CancellationTokenSource.CreateLinkedTokenSource(serviceLifetime);
+        var monitor = WatchAbort(operation, working);
+        try { await work(working.Token, serviceLifetime); }
+        catch (OperationCanceledException) when (working.IsCancellationRequested && !serviceLifetime.IsCancellationRequested) { }
         finally
         {
             working.Cancel();
@@ -169,7 +170,7 @@ internal sealed partial class CoordinatorRolloutRuntime
     }
 
     async Task Work(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
-        ComponentCache components, RouteTransport routing, CancellationToken token)
+        ComponentCache components, RouteTransport routing, CancellationToken token, CancellationToken preparationLifetime)
     {
         var plan = CoordinatorRolloutState.Load(db);
         if (plan?.Id != operation.Id)
@@ -182,7 +183,7 @@ internal sealed partial class CoordinatorRolloutRuntime
             Observe(Command(operation, state, member.Node, verb, plan.Release, member.Target, member.Sha256,
                 member.Grant, administrator, restricted, member.FailedAttempts + 1,
                 packageBytes: verb is "prepare" or "prepare-space" ? member.PackageBytes : 0, spaceUntil: spaceUntil),
-                state, storage, components, routing, token);
+                state, storage, components, routing, token, preparationLifetime);
         if (operation.Phase == CoordinatorUpdateState.Aborting)
             await AbortPlan(plan, member => Ask(member, "cancel"), token);
         else if (plan.Phase == CoordinatorRolloutState.Preparing)
@@ -345,12 +346,13 @@ internal sealed partial class CoordinatorRolloutRuntime
             operation.Revision == state.Revision ? null : state.Revision, packageBytes, spaceUntil);
 
     async Task<CoordinatorRolloutObservation> Observe(CoordinatorRolloutCommand command, CoordinatorConfiguration state,
-        StorageControl storage, ComponentCache components, RouteTransport routing, CancellationToken token)
+        StorageControl storage, ComponentCache components, RouteTransport routing, CancellationToken token,
+        CancellationToken? preparationLifetime = null)
     {
         try
         {
             var member = state.Members.Single(item => item.Node == command.Node);
-            return await Send(command, member, storage, components, routing, token);
+            return await Send(command, member, storage, components, routing, token, preparationLifetime ?? token);
         }
         catch (Exception error) when (!token.IsCancellationRequested)
         {
