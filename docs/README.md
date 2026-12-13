@@ -42,7 +42,7 @@ The installer prepares Git/.NET, registers the automatic `PNT` service under Loc
 
 Interactive local installation and updates on Debian and Windows show progress and a live log. Redirected output streams plain text. The installer keeps recovery data in case an update fails.
 
-`pnt update` and `pnt update status` show the coordinator's rollout status, package availability in PNT Storage, node progress, successful operations and coordinator errors. `pnt update check` compares the installed and available versions. The `pnt update --check` alias performs the same check.
+`pnt update` and `pnt update status` show the cluster state, package availability in PNT Storage, node progress, current package and node errors, and the last successful operations. `pnt update logs` shows the coordinator's saved error log with timestamps and operation IDs. `pnt update check` compares the installed and available versions. The `pnt update --check` alias performs the same check.
 
 `pnt update prepare` builds and publishes packages without starting a rollout. `pnt update start` checks for a release, uses compatible packages already in PNT Storage and schedules sequential installation after every participant confirms preparation. A repeated `start` reports the active rollout. `pnt update abort` cancels the operation before installation starts. After manually restoring a skipped node, run `pnt update resolve <node>` on the coordinator. See the [update plan](updates/PNT_UPDATE_PLAN.md) for recovery details.
 

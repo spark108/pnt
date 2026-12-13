@@ -7,13 +7,26 @@ internal static class UpdateCommand
 {
     internal static async Task<int> Run(X509Certificate2 identity, string action)
     {
-        Print(await CoordinatorUpdateControl.Request(identity, action), action);
+        // The existing read-only status request also works with coordinators that predate the logs command.
+        Print(await CoordinatorUpdateControl.Request(identity, action == "logs" ? "status" : action), action);
         return 0;
     }
 
-    static void Print(CoordinatorUpdateView view, string action)
+    internal static void Print(CoordinatorUpdateView view, string action)
     {
         var writer = Console.Out;
+        if (action == "logs")
+        {
+            if (view.Errors is not { Length: > 0 } errors)
+            {
+                writer.WriteLine("Журнал ошибок обновления пуст.");
+                return;
+            }
+            writer.WriteLine("Ошибки координатора");
+            foreach (var error in errors) writer.WriteLine($"{Stamp(error.At)} · {error.Operation:N} · {Value(error.Detail)}");
+            return;
+        }
+
         if (action == "check")
         {
             writer.WriteLine($"Текущая версия — {Value(view.CurrentVersion)}");
@@ -54,11 +67,6 @@ internal static class UpdateCommand
                     node.Failures.ToString() }));
             foreach (var node in view.Nodes.Where(node => !string.IsNullOrWhiteSpace(node.Error)))
                 writer.WriteLine($"Узел {Value(node.Id)} — {Value(node.Error)}");
-        }
-        if (view.Errors is { Length: > 0 } errors)
-        {
-            writer.WriteLine("Ошибки координатора");
-            foreach (var error in errors) writer.WriteLine($"{Stamp(error.At)} · {error.Operation:N} · {Value(error.Detail)}");
         }
     }
 

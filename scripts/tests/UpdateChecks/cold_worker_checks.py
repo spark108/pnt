@@ -235,7 +235,7 @@ esac
         self.run_worker()
 
     def test_public_cold_update_is_unavailable(self):
-        self.run_worker(public=True, rejected="Use update status, check, prepare, start, abort, resolve NODE")
+        self.run_worker(public=True, rejected="Use update status, logs, check, prepare, start, abort, resolve NODE")
 
     def test_passes_exact_legacy_sha_to_first_coordinator(self):
         self.run_worker(retire_wave=LEGACY_WAVE)

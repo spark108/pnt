@@ -324,7 +324,7 @@ root = freshRoot;
 await Invoke("node","identity", "--fingerprint");
 Require(executed!.SequenceEqual(new[] { "identity", "--fingerprint" }), "Boolean option binding failed");
 Require((await Invoke("update")).Code == 17 && executed is ["update", "status"], "Bare update must only show status");
-foreach (var action in new[] { "status", "check", "start", "prepare", "abort" })
+foreach (var action in new[] { "status", "logs", "check", "start", "prepare", "abort" })
     Require((await Invoke("update", action)).Code == 17 && executed is ["update", var verb] && verb == action,
         $"Update {action} was not dispatched to its own handler");
 Require((await Invoke("update", "--check")).Code == 17 && executed is ["update", "check"], "Legacy update check must reach the read-only handler");
@@ -333,7 +333,7 @@ Require((await Invoke("update", "start", "--check")).Code != 17 && executed is n
 Require((await Invoke("update", "--check", "false", "start")).Code != 17 && executed is null, "An explicit check flag must not allow update start");
 var updateHelp = await Invoke("update", "--help");
 Require(updateHelp.Code == 0 && updateHelp.Output.Contains("prepare") && updateHelp.Output.Contains("abort") &&
-    updateHelp.Output.Contains("resolve") && executed is null,
+    updateHelp.Output.Contains("resolve") && updateHelp.Output.Contains("logs") && executed is null,
     "Update help must show the supported actions without executing them");
 Require((await Invoke("update", "resolve", "recovered-node")).Code == 17 && executed is ["update", "resolve", "recovered-node"],
     "Update resolve lost its recovered node");

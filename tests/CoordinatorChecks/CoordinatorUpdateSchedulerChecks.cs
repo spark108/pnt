@@ -56,6 +56,7 @@ static partial class CoordinatorChecks
 
     static void CheckUpdateCommands(string directory)
     {
+        CheckUpdateOutput();
         using var leader = Certificate.Load(Path.Combine(directory, "update-control-leader.pfx"));
         var leaderId = Certificate.Id(leader);
         var path = Path.Combine(directory, "update-control.db");
@@ -170,5 +171,38 @@ static partial class CoordinatorChecks
         Require(persisted.LastPrepared == lastPreparation && persisted.LastUpdated == lastUpdate,
             "Update history was lost when the coordinator database was reopened");
         Console.WriteLine("PASS: prepare-only, guarded abort, and durable update history");
+    }
+
+    static void CheckUpdateOutput()
+    {
+        var operation = Guid.NewGuid();
+        const long at = 1_700_000_000_000;
+        var view = new CoordinatorUpdateView("ready", "coordinator", "1.1.5", null, null, null, null,
+            [new("linux-x64-debian13", "failed", null, "current package error")], [],
+            LastUpdate: new(operation, new string('a', 40), at),
+            Errors: [new(operation, at, "recorded coordinator error")]);
+
+        string Output(string action, CoordinatorUpdateView snapshot)
+        {
+            var original = Console.Out;
+            using var captured = new StringWriter();
+            try
+            {
+                Console.SetOut(captured);
+                UpdateCommand.Print(snapshot, action);
+                return captured.ToString();
+            }
+            finally { Console.SetOut(original); }
+        }
+
+        var status = Output("status", view);
+        Require(status.Contains("current package error") && status.Contains("Последнее успешное обновление") &&
+            !status.Contains("recorded coordinator error"), "Update status omitted current information or included the coordinator log");
+        var logs = Output("logs", view);
+        Require(logs.Contains("recorded coordinator error") && logs.Contains(operation.ToString("N")) &&
+            logs.Contains("2023-11-14 22:13:20Z") && !logs.Contains("current package error"),
+            "Update logs did not show the historical entries separately");
+        Require(Output("logs", view with { Errors = [] }).Contains("Журнал ошибок обновления пуст."),
+            "Update logs omitted the empty journal message");
     }
 }

@@ -435,7 +435,8 @@ static class CommandLine
         var updateCheck = new Option<bool>("--check") { Description = "Сокращение для pnt update check." };
         update.Options.Add(updateCheck);
         update.SetAction((result, _) => execute(["update", result.GetValue(updateCheck) ? "check" : "status"]));
-        Leaf("update status", "Показать состояние кластера, комплектов и узлов, историю и ошибки обновления.");
+        Leaf("update status", "Показать состояние кластера, комплектов и узлов, а также последние успешные операции.");
+        Leaf("update logs", "Показать журнал ошибок обновления у координатора.");
         Leaf("update check", "Узнать установленную версию PNT и проверить доступную версию у координатора.");
         Leaf("update prepare", "Поручить координатору подготовить и опубликовать комплекты без установки.");
         Leaf("update start", "Отправить координатору заявку на обновление кластера.");

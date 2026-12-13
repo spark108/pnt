@@ -33,6 +33,7 @@ Usage: sudo ./pnt.sh <command>
   install -r root@ip --package FILE
                           Transfer a local release kit to the remote server
   update [status]         Show cluster update progress, kits and participating nodes
+  update logs             Show the coordinator's stored update error log
   update check            Check the installed and available versions with the coordinator
   update prepare          Build and publish kits without starting the update
   update start            Request a coordinated update
@@ -1030,7 +1031,7 @@ case "$command_name" in
         esac ;;
     update)
         case "$#:${1:-}" in
-            0:|1:status|1:check|1:prepare|1:start|1:abort|1:--check|1:--help|1:-h|1:-\?|2:resolve)
+            0:|1:status|1:logs|1:check|1:prepare|1:start|1:abort|1:--check|1:--help|1:-h|1:-\?|2:resolve)
                 exec "$BIN" update "$@" ;;
         esac
         if [ "$#" -eq 3 ] && [ "$1" = --local-only ] && [ "$2" = --package ]; then
@@ -1045,7 +1046,7 @@ case "$command_name" in
             launch_operation update --package "$package"
             exit $?
         fi
-        die 'Use update status, check, prepare, start, abort, resolve NODE or --local-only --package FILE.' ;;
+        die 'Use update status, logs, check, prepare, start, abort, resolve NODE or --local-only --package FILE.' ;;
     _worker) worker "$@" ;;
     _kit-dependencies) [ "$#" -eq 1 ] || die 'Specify a release build directory.'; download_kit_dependencies "$1" ;;
     _worker-current) worker update "$1" "${2:-}" current ;;
