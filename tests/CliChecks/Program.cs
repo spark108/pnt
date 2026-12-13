@@ -66,6 +66,17 @@ Require((await Invoke("vpn", "server", "Amsterdam", "split", "enable", "invalid"
 Require((await Invoke("vpn", "server", "split", "show")).Code != 0 && executed is null, "VPN policy accepted a missing server");
 foreach(var verb in new[]{"enable","disable","status"}){await Invoke("ftp",verb);Require(executed!.SequenceEqual(new[]{"ftp",verb}),"FTPS command dispatch failed");}
 Require((await Invoke("ftp","enable","extra")).Code!=0&&executed is null,"FTPS accepted unknown arguments");
+Require((await Invoke("pki", "status", "--json")).Code == 17 && executed is ["pki", "status", "--json"],
+    "PKI status lost its JSON switch.");
+Require((await Invoke("pki", "revoke", "0123456789abcdef", "ftps")).Code == 17 &&
+    executed is ["pki", "revoke", "0123456789abcdef", "ftps"], "PKI revocation lost the node or profile.");
+Require((await Invoke("pki", "revoke", "0123456789abcdef")).Code != 0 && executed is null,
+    "PKI revocation dispatched without a profile.");
+Require((await Invoke("pki", "import-crl", @"C:\Списки отзыва\ПНТ.crl")).Code == 17 &&
+    executed is ["pki", "import-crl", @"C:\Списки отзыва\ПНТ.crl"], "PKI CRL import lost the local path.");
+Require((await Invoke("pki", "rotate-root", "compromised")).Code == 17 &&
+    executed is ["pki", "rotate-root", "compromised"], "PKI root rotation lost its mode.");
+Require((await Invoke("pki", "rotate-root")).Code != 0 && executed is null, "PKI root rotation dispatched without a mode.");
 await Invoke("tap","enable","--subnet","10.234.42.0/24");
 Require(executed is ["tap","enable","--subnet","10.234.42.0/24"],"TAP enable lost the subnet.");
 await Invoke("tap","status","0123456789abcdef");

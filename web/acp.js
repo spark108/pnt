@@ -34,6 +34,7 @@ const sections = {
   map:{path:'/map',title:'Карта',icon:'map',subtitle:'Расположение узлов и действующие прямые каналы.'},
   settings:{path:'/settings',title:'Настройки кластера',icon:'layers',subtitle:'Координатор и общая сеть TAP.'},
   storage:{path:'/storage',title:'Хранилище',icon:'layers',subtitle:'Области и политика репликации.'},
+  pki:{path:'/pki',title:'Центр сертификации',icon:'check',subtitle:'Сертификаты служб и журнал выпуска.'},
   proxy:{path:'/proxy',title:'Прокси',icon:'proxy',subtitle:'Правила выхода и общие группы адресов.'},
   forwards:{path:'/forwards',title:'Пробросы портов',icon:'plug',subtitle:'Входящие TCP-соединения, передаваемые через сеть PNT.'}
 };
@@ -68,6 +69,7 @@ let receivedAt=Date.now(), active='overview', subpage='', targetId=null, online=
 let nodeQuery='', regularCollapsed=false, globeCollapsed=true, globe=null, selectedMap=null, globeInfoOpen=!matchMedia('(max-width:700px)').matches;
 let proxyData=null, proxyError='', proxyRequest=null, proxyKey=null, mutation=false, groupId=null;
 let metrics=null, metricsRequest=null, metricsNode=null;
+let pkiData=null, pkiIssue='', pkiRequest=null;
 let topologyData=null, topologyLoading=false, mapObserver=null, nodeLocationMap=null;
 const routeState={from:'',to:'',hops:[],channel:'',highlighted:false};
 const pathGet = key => sections[key].path;
@@ -77,6 +79,7 @@ const now = () => state.time ? state.time+Date.now()-receivedAt : Date.now();
 const scopedPath = (target,page,...detail) => (target?nodePath('node',target)+(page==='overview'?'/overview':pathGet(page)):pathGet(page))+
   detail.map(value=>'/'+encodeURIComponent(value)).join('');
 const scopePath = (page,...detail) => scopedPath(targetId,page,...detail);
+const pkiAvailable = target => !target || target===(state.pkiCoordinator??state.coordinator);
 const pageTitle = key => key==='proxy'&&!targetId?'Группы прокси':sections[key].title;
 const navItem = key => {
   const title=pageTitle(key), path=key==='proxy'?scopePath(key,targetId?'rules':'groups'):scopePath(key);
@@ -1232,7 +1235,7 @@ function closeMobileMenu() {
   $('mobile-menu').setAttribute('aria-expanded','false');
 }
 
-const nodePages=new Set(['overview','proxy','forwards','storage']);
+const nodePages=new Set(['overview','proxy','forwards','storage','pki']);
 
 function activePath(pathname) {
   let parts;
@@ -1241,9 +1244,11 @@ function activePath(pathname) {
   const [root='',argument='',section='',...scopedDetail]=parts;
   if(root==='node'){
     if(!/^[a-f0-9]{16}$/i.test(argument)||!nodePages.has(section))return null;
+    if(section==='pki'&&scopedDetail.length&&(scopedDetail.length!==1||scopedDetail[0]!=='history'))return null;
     return {page:section,target:argument.toLowerCase(),detail:scopedDetail};
   }
   const page=Object.keys(sections).find(key=>pathGet(key)==='/'+root);
+  if(page==='pki'&&parts.length>1&&(parts.length!==2||argument!=='history'))return null;
   return page?{page,target:null,detail:parts.slice(1)}:null;
 }
 
@@ -1274,6 +1279,77 @@ function updateTargetContext() {
     '</span><span class="crumb-divider" aria-hidden="true">/</span>'+esc(pageTitle(active)));
 }
 
+const pkiClock = new Intl.DateTimeFormat('ru-RU',{dateStyle:'short',timeStyle:'short'});
+const pkiStatuses = new Map(Object.entries({
+  active:['Действует','green'],valid:['Действует','green'], expiring:['Истекает','orange'],
+  expired:['Истёк','secondary'],revoked:['Отозван','red'],pending:['Ожидает','orange']
+}));
+const pkiActions = new Map(Object.entries({issued:'Выпуск',renewed:'Продление',reissued:'Перевыпуск',revoked:'Отзыв',applied:'Применение',
+  'root-issued':'Выпуск корневого сертификата','root-trusted':'Установка доверенного корня','root-rotating':'Плановая смена корня',
+  'root-compromised':'Экстренная смена корня','root-retired':'Снятие доверия к прежнему корню',
+  'issuer-revoked':'Отзыв выпускающего ЦС','issuer-replaced':'Замена выпускающего ЦС',error:'Ошибка',failed:'Ошибка',waiting:'Ожидание'}));
+const pkiResults = new Map(Object.entries({ok:'Успешно',ready:'Готово',success:'Успешно',failed:'Ошибка',pending:'Ожидает','key-compromise':'Компрометация ключа'}));
+const pkiPurpose = entry => entry.purpose||(entry.profile==='acp'?'HTTPS для ACP':entry.profile==='ftps'?'TLS для FTPS':entry.profile)||'—';
+const pkiSerial = (label,serial) => serial?'<div class="text-secondary text-break"><small>'+label+' <code>'+esc(serial)+'</code></small></div>':'';
+
+function pkiDate(value) {
+  if(value===null||value===undefined||value==='')return '—';
+  const date=new Date(value);
+  return Number.isFinite(date.getTime())?'<time datetime="'+date.toISOString()+'">'+esc(pkiClock.format(date))+'</time>':'—';
+}
+
+function pkiPage() {
+  const journal=subpage==='history';
+  const tab=(name,path,current)=>'<a class="nav-link'+(current?' active':'')+'" href="'+esc(path)+'"'+
+    (current?' aria-current="page"':'')+'>'+name+'</a>';
+  return header()+'<div id="pki-warning"></div><nav class="nav nav-pills compact-tabs mb-3" aria-label="Центр сертификации">'+
+    tab('Сертификаты',scopePath('pki'),!journal)+tab('Журнал',scopePath('pki','history'),journal)+'</nav><div id="pki-records"></div>';
+}
+
+function updatePki() {
+  const warning=pkiData?.backupPath?'<div class="alert alert-warning" role="alert"><h2 class="alert-title">Сохраните резервную копию корневого ключа</h2>'+
+    '<div>Файл находится на главном координаторе <strong>'+esc(nodeName(pkiData.coordinator))+'</strong>. Скопируйте его через административный доступ к узлу.</div>'+
+    '<code class="d-block mt-2 text-break">'+esc(pkiData.backupPath)+'</code></div>':'';
+  const rotation=pkiData?.rotation?.phase==='distributing'?'<div class="alert alert-info" role="status">Кластер переносит службы на новый корневой сертификат.</div>':'';
+  patch('pki-warning',warning+rotation);
+  const problem=pkiIssue||pkiData?.error;
+  const issue=problem?'<div class="alert alert-danger" role="alert">'+esc(problem)+'</div>':'';
+  if(!pkiData){patch('pki-records',issue||viewportEmpty('Загрузка центра сертификации…'));return;}
+  const journal=subpage==='history';
+  const records=journal?pkiData.journal:pkiData.certificates;
+  const rows=Array.isArray(records)?records.map(entry=>{
+    if(journal)return '<li class="list-group-item pki-row"><div class="pki-id"><strong>'+esc(pkiActions.get(entry.action)??entry.action??'Событие')+'</strong>'+
+      '<div class="text-secondary text-break">'+esc(nodeName(entry.node))+(entry.profile?' · '+esc(pkiPurpose(entry)):'')+'</div></div>'+
+      '<div class="pki-event-result text-secondary text-break">'+esc(pkiResults.get(entry.result)??entry.result??'—')+
+      pkiSerial('Предыдущий №',entry.previous)+pkiSerial('Сертификат №',entry.serial)+'</div>'+
+      '<div class="text-secondary">'+pkiDate(entry.at)+'</div></li>';
+    const [status,tone]=pkiStatuses.get(entry.status)??[entry.status??'—','secondary'];
+    const dates=[['Выдан',entry.issued],['Действует с',entry.notBefore],['Действует до',entry.notAfter]];
+    return '<li class="list-group-item pki-row"><div class="pki-id"><strong class="text-break">'+esc(nodeName(entry.node))+'</strong>'+
+      '<div class="text-secondary text-break">'+esc(pkiPurpose(entry))+'</div>'+pkiSerial('Сертификат №',entry.serial)+'</div><dl class="pki-dates">'+
+      dates.map(([name,date])=>'<div><dt>'+name+'</dt><dd>'+pkiDate(date)+'</dd></div>').join('')+'</dl>'+
+      '<div class="pki-cert-state">'+badge(status,tone)+(typeof entry.applied==='boolean'?badge(entry.applied?'Применён':'Не применён',entry.applied?'green':'secondary'):'')+'</div></li>';
+  }).join(''):'';
+  const empty=journal?'В журнале пока нет событий.':'Сертификаты пока не выпущены.';
+  patch('pki-records',issue+(rows?'<section class="card">'+cardHead(journal?'Журнал сертификатов':'Выпущенные сертификаты')+
+    '<ul class="list-group list-group-flush">'+rows+'</ul></section>':viewportEmpty(empty)));
+}
+
+async function refreshPki() {
+  if(active!=='pki'||pkiRequest||!pkiAvailable(targetId))return;
+  const controller=new AbortController();
+  pkiRequest=controller;
+  try{
+    const query=targetId?'?target='+encodeURIComponent(targetId):'';
+    const data=await request('/api/pki'+query,{signal:controller.signal});
+    if(pkiRequest===controller){pkiData=data;pkiIssue='';}
+  }catch(error){
+    if(pkiRequest===controller)pkiIssue=error.message;
+  }finally{
+    if(pkiRequest===controller){pkiRequest=null;updatePki();}
+  }
+}
+
 function selectTarget(id) {
   const selected=id||null;
   if(selected&&!node(selected))return;
@@ -1288,6 +1364,10 @@ function selectTarget(id) {
   }
   if(active==='storage'){
     navigate(targetId&&selected&&subpage==='blocks'?scopedPath(selected,'storage','blocks'):scopedPath(selected,'storage'));
+    return;
+  }
+  if(active==='pki'&&pkiAvailable(selected)){
+    navigate(subpage==='history'?scopedPath(selected,'pki','history'):scopedPath(selected,'pki'));
     return;
   }
   navigate(scopedPath(selected,active==='forwards'?'forwards':'overview'));
@@ -1312,19 +1392,30 @@ function updateVisiblePage() {
   if(active==='proxy')updateProxy();
   if(active==='forwards')updateForwards();
   if(active==='storage')storageView.onState?.();
+  if(active==='pki')updatePki();
 }
 
 function updateNavigation() {
   const network=targetId?'':'<div class="nav-section">Сеть</div>'+navItem('nodes')+navItem('routes')+navItem('map')+navItem('settings');
   patch('navigation',navItem('overview')+network+'<div class="nav-section">Данные</div>'+navItem('storage')+
-    '<div class="nav-section">Доступ</div>'+navItem('proxy')+navItem('forwards'));
+    '<div class="nav-section">Доступ</div>'+navItem('proxy')+navItem('forwards')+(pkiAvailable(targetId)?navItem('pki'):''));
 }
 
 function renderPage(focus=false) {
-  const route=activePath(location.pathname)??{page:'overview',target:null,detail:[]};
+  let route=activePath(location.pathname)??{page:'overview',target:null,detail:[]};
+  if(loaded&&route.page==='pki'&&!pkiAvailable(route.target)){
+    history.replaceState(null,'',scopedPath(route.target,'overview'));
+    route={page:'overview',target:route.target,detail:[]};
+  }
   const {page,target,detail}=route, previous=active;
   const [selected='']=detail;
   if(previous==='storage')storageView.dispose?.();
+  if(previous==='pki'&&(page!=='pki'||target!==targetId)){
+    pkiRequest?.abort();
+    pkiRequest=null;
+    pkiData=null;
+    pkiIssue='';
+  }
   if(page!=='map'&&globe){globe.dispose();globe=null;}
   if(page==='map'&&previous!=='map')globeCollapsed=true;
   if(page==='map')selectedMap=selected||null;
@@ -1350,7 +1441,7 @@ function renderPage(focus=false) {
     mapObserver?.disconnect();
     clearNodeLocationMap();
     const pages={overview:target?nodeOverviewPage:overviewPage,nodes:nodesPage,routes:routesPage,map:globePage,proxy:proxyPage,
-      forwards:forwardsPage,settings:clusterSettingsPage,storage:()=>storageView.render({target,detail})};
+      forwards:forwardsPage,settings:clusterSettingsPage,storage:()=>storageView.render({target,detail}),pki:pkiPage};
     $('main').innerHTML=pages[active]();
     if(active==='map'){
       const host=$('globe-scene');
@@ -1366,6 +1457,7 @@ function renderPage(focus=false) {
   }
   updateVisiblePage();
   if(active==='storage')void storageView.refresh?.();
+  void refreshPki();
   void refreshMetrics();
   void refreshProxy();
   if(focus){
@@ -1405,11 +1497,16 @@ function applyState(data, onlineNow=false) {
       esc(self.name)+'</strong><small>Локальный узел</small></div>');
   }
   reportConnection();
+  if(active==='pki'&&!pkiAvailable(targetId)){
+    renderPage();
+    return;
+  }
   updateNavigation();
   updateTargetContext();
   if(targetId)document.title=pageTitle(active)+' · '+nodeName(targetId)+' · PNT';
   updateVisiblePage();
   if(detailNodeId()&&metricsNode!==detailNodeId())void refreshMetrics();
+  if(active==='pki'&&!pkiData&&!pkiIssue)void refreshPki();
 }
 
 async function refreshState() {
@@ -1483,7 +1580,7 @@ window.addEventListener('resize',()=>{
   if(active==='routes')updateRoutes();
 });
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden){void refreshMetrics();void refreshProxy();}
+  if(!document.hidden){void refreshMetrics();void refreshProxy();void refreshPki();}
 });
 renderPage();
 void refreshState();
@@ -1501,4 +1598,5 @@ window.setInterval(()=>{
   if(document.hidden)return;
   void refreshMetrics();
   void refreshProxy();
+  void refreshPki();
 },5000);

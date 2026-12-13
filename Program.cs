@@ -155,6 +155,12 @@ static class App
                 return await UpdateCommand.Run(updateIdentity, action);
             }
             if(a is ["install"])return await Management.Local(a[0]);
+            if (a is ["pki", .. var pkiArgs])
+            {
+                LocalAccess.DemandAdministrator();
+                using var certificate = LoadServiceCertificate();
+                return await PkiCommand.Run(certificate, pkiArgs);
+            }
             if (a is ["storage", .. var storageArgs])
             {
                 LocalAccess.DemandAdministrator();

@@ -17,6 +17,131 @@ static class FtpChecks
     static void Assert(bool value,string text){if(!value)throw new Exception(text);}
     static async Task Denied(Func<Task> action,string text){try{await action();}catch(IOException){return;}throw new Exception(text);}
     static string Portable(string path)=>OperatingSystem.IsWindows()?"/"+path.Replace(":","").Replace('\\','/'):path;
+
+    static async Task CheckManagedFtps(string directory, Store db, X509Certificate2 identity, CancellationToken token)
+    {
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        token = budget.Token;
+        var node = Certificate.Id(identity);
+        var data = Directory.CreateDirectory(Path.Combine(directory, "ftps-ca")).FullName;
+        var names = new[] { "localhost" };
+        using var ca = PntPkiAuthority.Open(data);
+        using var root = X509Certificate2.CreateFromPem(ca.RootPem);
+        const string profile = "ftps";
+        var request = PntPkiCrypto.CreateRequest(data, node, profile, names);
+        var now = DateTimeOffset.UtcNow;
+        var first = ca.Issue(node, profile, request, names, now);
+        var second = ca.Issue(node, profile, request, names, now.AddSeconds(1));
+        SslStreamCertificateContext Context(PntPkiLeaf leaf) =>
+            PntPkiCrypto.OpenEndpoint(data, node, profile, leaf, ca.RootPem, ca.IssuerPem, ca.RootFingerprint, names, now);
+
+        SslStreamCertificateContext? active = null;
+        string? revoked = null;
+        var gateway = new FtpGateway(db, identity, 0, 49332, 49349)
+        {
+            PkiRequired = () => true,
+            PkiCertificate = () => Volatile.Read(ref active),
+            PkiCertificateUsable = context => context.TargetCertificate.SerialNumber != Volatile.Read(ref revoked)
+        };
+        try
+        {
+            await gateway.Refresh();
+            Assert(string.IsNullOrEmpty(db.Get(FtpGateway.CertificateStatusKey)),
+                "Pending FTPS advertised a transport certificate as the service certificate.");
+            using var firstClient = new TcpClient();
+            await firstClient.ConnectAsync(IPAddress.Loopback, gateway.ListeningPort, token);
+            var wire = firstClient.GetStream();
+            Assert((await Line(wire)).StartsWith("220 ", StringComparison.Ordinal), "Managed FTPS banner missing.");
+            Assert((await Command(wire, "AUTH TLS")).StartsWith("431 ", StringComparison.Ordinal),
+                "Managed FTPS offered a fallback TLS certificate while waiting for issuance.");
+
+            Volatile.Write(ref active, Context(first));
+            await gateway.Refresh();
+            Assert(db.Get(FtpGateway.CertificateStatusKey) == Certificate.Fingerprint(active!.TargetCertificate),
+                "FTPS status did not publish the digest of its current certificate.");
+            using var firstControl = await Authenticate(wire, first.Serial);
+            Assert((await Command(firstControl, "USER admin")).StartsWith("331 ", StringComparison.Ordinal), "FTPS USER failed.");
+            Assert((await Command(firstControl, "PASS ftp-test-password")).StartsWith("230 ", StringComparison.Ordinal), "FTPS PASS failed.");
+            Assert((await Command(firstControl, "PBSZ 0")).StartsWith("200 ", StringComparison.Ordinal) &&
+                (await Command(firstControl, "PROT P")).StartsWith("200 ", StringComparison.Ordinal), "FTPS data protection unavailable.");
+
+            Volatile.Write(ref active, Context(second));
+            await gateway.Refresh();
+            Assert(db.Get(FtpGateway.CertificateStatusKey) == Certificate.Fingerprint(active!.TargetCertificate),
+                "FTPS status kept the fingerprint of the previous certificate.");
+            using var secondClient = new TcpClient();
+            await secondClient.ConnectAsync(IPAddress.Loopback, gateway.ListeningPort, token);
+            var nextWire = secondClient.GetStream();
+            Assert((await Line(nextWire)).StartsWith("220 ", StringComparison.Ordinal), "FTPS did not accept a new control connection after rotation.");
+            using var secondControl = await Authenticate(nextWire, second.Serial);
+
+            var passive = await Command(firstControl, "EPSV");
+            var address = passive.Split('|');
+            Assert(passive.StartsWith("229 ", StringComparison.Ordinal) && address.Length == 5, "EPSV was not advertised.");
+            using var dataClient = new TcpClient();
+            await dataClient.ConnectAsync(IPAddress.Loopback, int.Parse(address[3], System.Globalization.CultureInfo.InvariantCulture), token);
+            Assert((await Command(firstControl, "NLST")).StartsWith("150 ", StringComparison.Ordinal), "FTPS data channel did not open.");
+            using (var protectedData = new SslStream(dataClient.GetStream()))
+            using (var listing = new MemoryStream())
+            {
+                await protectedData.AuthenticateAsClientAsync(ClientOptions(first.Serial), token);
+                await protectedData.CopyToAsync(listing, token);
+                Assert(listing.Length > 0, "Protected FTPS listing was empty.");
+            }
+            Assert((await Line(firstControl)).StartsWith("226 ", StringComparison.Ordinal), "FTPS did not complete the protected data transfer.");
+
+            Volatile.Write(ref revoked, first.Serial);
+            Assert((await Command(firstControl, "NOOP")).StartsWith("421 ", StringComparison.Ordinal),
+                "An existing FTPS session continued using a revoked certificate.");
+            Assert((await Command(secondControl, "NOOP")).StartsWith("200 ", StringComparison.Ordinal),
+                "FTPS rejected a currently valid replacement certificate.");
+            Console.WriteLine("PASS: FTPS waits for CA issuance, sends a trusted chain, keeps one certificate for control and data, rotates and rejects revoked sessions.");
+        }
+        finally { await gateway.Stop(); }
+
+        async Task<string> Command(Stream stream, string command)
+        {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(command + "\r\n"), token);
+            return await Line(stream);
+        }
+
+        async Task<string> Line(Stream stream)
+        {
+            var reply = new StringBuilder();
+            var value = new byte[1];
+            while (await stream.ReadAsync(value, token) > 0 && value[0] != '\n') reply.Append((char)value[0]);
+            return reply.ToString().TrimEnd('\r');
+        }
+
+        async Task<SslStream> Authenticate(Stream stream, string serial)
+        {
+            Assert((await Command(stream, "AUTH TLS")).StartsWith("234 ", StringComparison.Ordinal), "Managed FTPS AUTH TLS failed.");
+            var secure = new SslStream(stream);
+            try
+            {
+                await secure.AuthenticateAsClientAsync(ClientOptions(serial), token);
+                return secure;
+            }
+            catch { secure.Dispose(); throw; }
+        }
+
+        SslClientAuthenticationOptions ClientOptions(string serial) => new()
+        {
+            TargetHost = "localhost",
+            AllowTlsResume = false,
+            CertificateChainPolicy = new X509ChainPolicy
+            {
+                TrustMode = X509ChainTrustMode.CustomRootTrust,
+                CustomTrustStore = { root },
+                RevocationMode = X509RevocationMode.NoCheck,
+                DisableCertificateDownloads = true
+            },
+            RemoteCertificateValidationCallback = (_, presented, _, errors) =>
+                errors == SslPolicyErrors.None && presented?.GetSerialNumberString() == serial
+        };
+    }
+
     sealed class BreakStream(byte[] bytes,Action cut):MemoryStream(bytes)
     {
         bool broken;
@@ -503,6 +628,7 @@ static class FtpChecks
         }
         try
         {
+            await CheckManagedFtps(directory, stores[0], certs[0], stop.Token);
             await Link(0,1);await Link(1,2);await Link(0,3);await Link(3,2);Routes();
             await CheckStorage();
             var db=stores[2];var target=Path.Combine(directory,"atomic.bin");await File.WriteAllTextAsync(target,"original");var path=Portable(target);var transfer=Guid.NewGuid().ToString("N");

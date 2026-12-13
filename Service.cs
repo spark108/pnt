@@ -57,6 +57,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     Task vpnUsageWork = Task.CompletedTask;
     Task ticketSyncWork = Task.CompletedTask;
     CoordinatorNodeOperations? nodeOperations;
+    PkiService? pki;
     readonly WebPanel web = new(db, cert, proxyService, webPort);
     readonly TapService tap = new(db, cert);
     readonly ProxyService proxy = proxyService;
@@ -76,6 +77,17 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
         web.SubmitNodeOperation = nodeOperations.Submit;
         web.Routing = routing;
+        if (Storage is { } certificateStorage && Migration is { } certificateAuthority)
+        {
+            pki = new PkiService(db, cert, certificateStorage, certificateAuthority, routing, App.Dir);
+            web.PkiCertificate = () => pki.Endpoint;
+            web.PkiRequired = () => db.Get("cluster") is not null;
+            web.PkiCoordinator = () => pki.MainCoordinator;
+            web.ReadPki = pki.View;
+            ftp.PkiCertificate = () => pki.EndpointFor("ftps");
+            ftp.PkiRequired = () => db.Get("cluster") is not null;
+            ftp.PkiCertificateUsable = pki.IsUsable;
+        }
         if (Storage is { } sensorStorage)
         {
             RegisterNodeDevices(sensorStorage);
@@ -130,6 +142,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var storageWork = Storage is { } storage ?
             Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
+        var certificateWork = pki?.Run(stop.Token) ?? Task.CompletedTask;
         var componentWork = Storage is null ? Task.CompletedTask :
             Task.WhenAll(components.MaintainStorage(stop.Token), components.ReplicateSystemDistribution(stop.Token),
                 components.MaintainWebPublication(stop.Token));
@@ -161,6 +174,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             await proxyWork;
             await storageWork;
             await mountWork;
+            await certificateWork;
             await componentWork;
             await diagnosticsWork;
             await ftp.Stop();
@@ -204,7 +218,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var request = await Peer.Read(peer.Stream);
         if (request == null) return;
         if (request.Type is LocalStore.RequestType or NodeVersionLookup.LocalRequest or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
-            CoordinatorNodeOperations.LocalRequest or
+            CoordinatorNodeOperations.LocalRequest or PkiCommand.Request or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
             CoordinatorUpdateControl.LocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest or
@@ -221,6 +235,19 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await Peer.Send(peer.Stream, await nodeVersions.ResolveLocal(request, Migration?.Current?.Configuration, routing, stop.Token), stop.Token);
             else if (request.Type == CoordinatorUpdateControl.LocalRequest)
                 await Peer.Send(peer.Stream, await updateControl.Local(request, Storage, routing, stop.Token), stop.Token);
+            else if (request.Type == PkiCommand.Request)
+            {
+                Message reply;
+                try
+                {
+                    if (Storage?.HasLocalAuthority(request.Secret) != true || pki is null)
+                        throw new UnauthorizedAccessException("Управление ЦС PNT требует локальных прав администратора.");
+                    reply = new(request.Type, StoreData: await pki.Administer(request, stop.Token));
+                }
+                catch (Exception error) when (!stop.IsCancellationRequested)
+                { reply = new(request.Type, Error: error.GetBaseException().Message); }
+                await Peer.Send(peer.Stream, reply, stop.Token);
+            }
             else if (request.Type == CoordinatorNodeOperations.LocalRequest)
             {
                 var needsAdministrator = CoordinatorNodeOperations.RequiresLocalAdministrator(request.Name);
@@ -662,6 +689,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
+            case PkiService.Request when routed && pki is { } certificateService:
+                await Peer.Send(stream, await certificateService.Receive(request, stop.Token), stop.Token);
+                break;
             case ComponentCache.WebAssetRequest when routed:
                 await components.ServeWebAsset(stream, request, stop.Token);
                 break;
@@ -770,7 +800,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or NodeDeviceRequest or
                 CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
-                ComponentCache.DistributionHint or ComponentCache.WebAssetRequest or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorUpdateControl.RemoteRequest or
+                ComponentCache.DistributionHint or ComponentCache.WebAssetRequest or PkiService.Request or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorUpdateControl.RemoteRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
                 CoordinatorSettingsRouting.Request or CoordinatorTopology.PartitionSettingsRequest or CoordinatorTopology.PartitionSettingsReport or
                 CoordinatorTickets.RemoteList or CoordinatorTickets.RemoteResolve or CoordinatorTopology.EditRequest or

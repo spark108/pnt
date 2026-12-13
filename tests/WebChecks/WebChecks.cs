@@ -145,6 +145,7 @@ static class WebChecks
         const string activationError = "Тестовая ошибка запуска прокси.";
         var proxy = new ProxyService(db, cert, new((_, _) => Task.FromException<ProxyRuntime>(new IOException(activationError)),
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
+        await PkiWebChecks.Run(db, cert, proxy, self);
         var revision=new string('a',40);
         using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
         storage.CanPublishWebFiles = () => true;
@@ -181,7 +182,9 @@ static class WebChecks
         {
             ReadSensorFile = storage.ReadSensorFile,
             Storage = storage,
-            SubmitNodeOperation = storageOperations.Submit
+            SubmitNodeOperation = storageOperations.Submit,
+            ReadPki = _ => Task.FromResult(PkiWebChecks.Fixture(self)),
+            PkiCoordinator = () => self
         };
         await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};

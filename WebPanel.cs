@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -8,6 +9,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Pnt;
@@ -29,6 +31,10 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     internal RouteTransport? Routing { get; set; }
     internal Func<CoordinatorNodeOperation, CancellationToken, Task<JsonElement?>>? SubmitNodeOperation { get; set; }
     internal Func<string, CancellationToken, Task<byte[]>>? ReadSensorFile { get; set; }
+    internal Func<SslStreamCertificateContext?>? PkiCertificate { get; set; }
+    internal Func<bool>? PkiRequired { get; set; }
+    internal Func<CancellationToken, Task<JsonElement>>? ReadPki { get; set; }
+    internal Func<string?>? PkiCoordinator { get; set; }
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Dictionary<string, (int Failures, long Until)> attempts = new();
     readonly string csrfToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -37,7 +43,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     Task geoWork=Task.CompletedTask;
     CancellationTokenSource? geoStop;
     WebApplication? app;
-    X509Certificate2? webCertificate;
+    Lazy<X509Certificate2>? webCertificate;
 
     public async Task Refresh()
     {
@@ -62,8 +68,32 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     async Task Start()
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [] });
-        var webCert = LoadWebCertificate();
-        builder.WebHost.ConfigureKestrel(options => { options.Limits.MaxRequestBodySize=16*1024; options.ListenAnyIP(listenPort, endpoint => endpoint.UseHttps(webCert)); });
+        var pkiCertificate = PkiCertificate;
+        var webCert = new Lazy<X509Certificate2>(LoadWebCertificate);
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Limits.MaxRequestBodySize = 16 * 1024;
+            options.ListenAnyIP(listenPort, endpoint =>
+            {
+                if (pkiCertificate is null)
+                {
+                    endpoint.UseHttps(webCert.Value);
+                    return;
+                }
+                endpoint.UseHttps(new TlsHandshakeCallbackOptions
+                {
+                    OnConnection = _ =>
+                    {
+                        if (PkiRequired?.Invoke() == false)
+                            return ValueTask.FromResult(new SslServerAuthenticationOptions { ServerCertificate = webCert.Value });
+                        var certificate = pkiCertificate();
+                        return certificate is null
+                            ? ValueTask.FromException<SslServerAuthenticationOptions>(new AuthenticationException("ACP ожидает сертификат ЦС PNT."))
+                            : ValueTask.FromResult(new SslServerAuthenticationOptions { ServerCertificateContext = certificate });
+                    }
+                });
+            });
+        });
         var server = builder.Build();
         var imagery=new NasaImagery();
         server.Lifetime.ApplicationStopped.Register(imagery.Dispose);
@@ -97,8 +127,9 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         }
         const string html = "text/html; charset=utf-8";
         foreach (var route in new[] { "/", "/nodes", "/nodes/{id}", "/routes", "/routes/{id}", "/map", "/map/{id}",
-            "/settings", "/proxy/rules", "/proxy/groups", "/forwards", "/storage/{**detail}",
-            "/node/{id}/overview", "/node/{id}/proxy/{**detail}", "/node/{id}/forwards", "/node/{id}/storage/{**detail}" })
+            "/settings", "/proxy/rules", "/proxy/groups", "/forwards", "/storage/{**detail}", "/pki", "/pki/history",
+            "/node/{id}/overview", "/node/{id}/proxy/{**detail}", "/node/{id}/forwards", "/node/{id}/storage/{**detail}",
+            "/node/{id}/pki", "/node/{id}/pki/history" })
             MapAsset(route, "index.html", html);
         MapAsset("/proxy", "proxy/index.html", html, fallbackPath: "index.html");
         foreach (var file in WebBundle.AcpAssets)
@@ -159,6 +190,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         });
         server.MapGet("/api/imagery/nasa/{z:int}/{y:int}/{x:int}.jpg",imagery.Tile);
         server.MapGet("/api/state", () => Results.Json(State()));
+        server.MapGet("/api/pki", (string? target, CancellationToken token) => PkiState(target, token));
         new WebStorage(db, Storage, SubmitNodeOperation).Map(server);
         server.MapGet("/api/storage/system/dev/cluster/sensors/{id}", async (string id, CancellationToken token) =>
         {
@@ -233,7 +265,24 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             Firewall.Open(ListeningPort);
             Console.WriteLine($"pnt: web listening on HTTPS {ListeningPort}");
         }
-        catch { await server.DisposeAsync(); webCert.Dispose(); throw; }
+        catch { await server.DisposeAsync(); DisposeWebCertificate(webCert); throw; }
+    }
+
+    async Task<IResult> PkiState(string? target, CancellationToken token)
+    {
+        var coordinator = PkiCoordinator?.Invoke() ?? CoordinatorState.LoadConfiguration(db, requireActivated: true)?.Coordinator;
+        if (target is not null && !string.Equals(target, coordinator, StringComparison.OrdinalIgnoreCase)) return Results.NotFound();
+        if (ReadPki is { } read)
+        {
+            try
+            {
+                var snapshot = await read(token);
+                if (snapshot.ValueKind == JsonValueKind.Object) return Results.Json(snapshot);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            { Console.Error.WriteLine("pnt: web pki: " + error.Message); }
+        }
+        return Results.Json(new { error = "Состояние центра сертификации недоступно." }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 
     async Task<IResult> ChangeNode(string id, string kind, JsonElement input, CancellationToken token)
@@ -394,7 +443,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         var tap = tapMap.Addresses.ToDictionary(address => address.Node, StringComparer.Ordinal);
         return new
         {
-            self, csrfToken, coordinator = authority?.Coordinator,
+            self, csrfToken, coordinator = authority?.Coordinator, pkiCoordinator = PkiCoordinator?.Invoke() ?? authority?.Coordinator,
             tap = new { tapMap.Enabled, tapMap.Subnet, tapMap.Coordinated, tapMap.Authoritative },
             nodes = members.Select(node => new
             {
@@ -482,9 +531,14 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         app = null;
         await old.StopAsync();
         await old.DisposeAsync();
-        webCertificate?.Dispose();
+        DisposeWebCertificate(webCertificate);
         webCertificate = null;
         Firewall.Close(ListeningPort);
         Console.WriteLine("pnt: web stopped");
+    }
+
+    static void DisposeWebCertificate(Lazy<X509Certificate2>? certificate)
+    {
+        if (certificate is { IsValueCreated: true }) certificate.Value.Dispose();
     }
 }

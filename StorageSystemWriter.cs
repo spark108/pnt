@@ -70,7 +70,7 @@ internal sealed partial class StorageFileSystem
         var keys = parts.Select(StoragePath.Key).ToArray();
         var allowed = writer switch
         {
-            StorageSystemWriter.Configuration => keys is ["ETC", "PNT", not "LOCAL", ..],
+            StorageSystemWriter.Configuration => keys is ["ETC", "PNT", not ("LOCAL" or "PKI"), ..],
             StorageSystemWriter.Logs => keys is ["VAR", "LOGS", var owner, _, _, ..] && owner != "LOCAL" && owner == StoragePath.Key(node),
             _ => false
         };

@@ -28,7 +28,10 @@ static class FtpControl
             Console.WriteLine("FTPS в кластере: "+(db.Ftp()?.Enabled==true?"включён":"выключен"));
             Console.WriteLine("Явный TLS (AUTH TLS), TCP 440; защищённые пассивные соединения TCP 44100–44131.");
             Console.WriteLine("Логин admin; пароль — исходный ключ кластера. Режим передачи файлов: двоичный.");
-            Console.WriteLine("SHA-256 сертификата этого узла: "+Certificate.Fingerprint(cert));
+            var fingerprint = db.Get(FtpGateway.CertificateStatusKey);
+            Console.WriteLine(fingerprint is { Length: 64 }
+                ? "SHA-256 сертификата, который использует FTPS: " + fingerprint
+                : db.Ftp()?.Enabled == true ? "FTPS ожидает действующий сертификат." : "Слушатель FTPS отключён.");
             Console.WriteLine("Состояние слушателя: "+(db.Get("ftp_listener")??"ещё не объявлено службой")+" (обновлено: "+(db.Get("ftp_listener_time")??"—")+").");
         }
         else throw new ArgumentException("pnt ftp on|off|status");

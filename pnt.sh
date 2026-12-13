@@ -141,6 +141,10 @@ install_dependencies() {
     install -d -m 755 "$TEMP_DIR/apt" "$TEMP_DIR/apt/partial"
     apt-get update
     apt_install install -y ${RUNTIME_PACKAGES% libmsquic}
+    if [ ! -x /usr/sbin/update-ca-certificates ]; then
+        apt_install install --reinstall -y ca-certificates
+        [ -x /usr/sbin/update-ca-certificates ] || die 'Не удалось установить update-ca-certificates для ЦС PNT.'
+    fi
     configure_microsoft_packages "$TEMP_DIR/packages-microsoft-prod.deb"
     apt_install install -y libmsquic
     [ "${1:-}" != runtime ] || return 0
@@ -152,6 +156,7 @@ install_dependencies() {
 }
 
 runtime_installed() {
+    [ -x /usr/sbin/update-ca-certificates ] || return 1
     for package in $RUNTIME_PACKAGES; do
         [ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" = 'install ok installed' ] || return 1
     done

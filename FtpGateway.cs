@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -10,6 +12,7 @@ namespace Pnt;
 sealed class FtpGateway(Store db,X509Certificate2 certificate,int port=440,int passiveFirst=44100,int passiveLast=44131)
 {
     public const int Port=440,PassiveFirst=44100,PassiveLast=44131;
+    internal const string CertificateStatusKey = "ftp_certificate_sha256";
     readonly SemaphoreSlim gate=new(1,1),sessions=new(16,16);
     readonly ConcurrentDictionary<TcpClient,Task> clients=new();
     readonly Dictionary<string,(int Count,long Until)> attempts=new();
@@ -23,6 +26,33 @@ sealed class FtpGateway(Store db,X509Certificate2 certificate,int port=440,int p
     bool shuttingDown;
     internal int ListeningPort {get;private set;}
     internal FtpStorage? Storage { get; set; }
+    internal Func<SslStreamCertificateContext?>? PkiCertificate { get; set; }
+    internal Func<bool>? PkiRequired { get; set; }
+    internal Func<SslStreamCertificateContext, bool>? PkiCertificateUsable { get; set; }
+
+    internal SslServerAuthenticationOptions? OpenTls()
+    {
+        var pki = PkiCertificate;
+        var options = new SslServerAuthenticationOptions { EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13 };
+        if (!(PkiRequired?.Invoke() ?? pki is not null)) options.ServerCertificate = certificate;
+        else
+        {
+            if (pki?.Invoke() is not { } context || !CanUseCertificate(context)) return null;
+            options.ServerCertificateContext = context;
+        }
+        return options;
+    }
+
+    internal bool CanUseTls(SslServerAuthenticationOptions tls) =>
+        tls.ServerCertificateContext is not { } context || CanUseCertificate(context);
+
+    bool CanUseCertificate(SslStreamCertificateContext context)
+    {
+        var now = DateTime.UtcNow;
+        return context.TargetCertificate.NotBefore.ToUniversalTime() <= now &&
+            context.TargetCertificate.NotAfter.ToUniversalTime() > now && PkiCertificateUsable?.Invoke(context) != false;
+    }
+
     internal bool Authenticate(string user,string password,IPAddress address)
     {
         var key=address.ToString();lock(attempts)
@@ -62,6 +92,10 @@ sealed class FtpGateway(Store db,X509Certificate2 certificate,int port=440,int p
                 Status("listening TCP "+ListeningPort);Console.WriteLine("pnt: FTPS listening on TCP "+ListeningPort+", passive "+passiveFirst+"-"+passiveLast);
                 accept=Accept(socket,settings,stop.Token);
             }
+            var tls = enabled ? OpenTls() : null;
+            var servedCertificate = tls?.ServerCertificateContext?.TargetCertificate ?? tls?.ServerCertificate as X509Certificate2;
+            var fingerprint = servedCertificate is null ? "" : Certificate.Fingerprint(servedCertificate);
+            if ((db.Get(CertificateStatusKey) ?? "") != fingerprint) db.Set(CertificateStatusKey, fingerprint);
             if(App.Now-cleaned>60000&&cleanup.IsCompleted){cleaned=App.Now;cleanup=Task.Run(Clean);}
         }
         catch(Exception e){Status("error: "+e.Message);throw;}
@@ -84,6 +118,7 @@ sealed class FtpGateway(Store db,X509Certificate2 certificate,int port=440,int p
         stop?.Cancel();listener?.Stop();if(accept is not null)await accept;
         var work=clients.Values.ToArray();foreach(var client in clients.Keys)client.Dispose();await Task.WhenAll(work);await cleanup;
         if(listener is not null){Firewall.Close(ListeningPort);Firewall.CloseRange(passiveFirst,passiveLast);Status("stopped");}
+        if (db.Get(CertificateStatusKey) is { Length: > 0 }) db.Set(CertificateStatusKey, "");
         listener=null;accept=null;settings=null;ListeningPort=0;stop?.Dispose();stop=null;
     }
 }

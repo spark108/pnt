@@ -1370,3 +1370,36 @@ svg.icon {
   text-align: center;
   color: var(--muted);
 }
+.pki-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem 1.5rem;
+}
+.pki-id {
+  min-width: 0;
+  flex: 1 1 10rem;
+}
+.pki-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1rem;
+  margin: 0;
+}
+.pki-dates dt {
+  color: var(--muted);
+  font-size: .75rem;
+  font-weight: normal;
+}
+.pki-dates dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.pki-event-result {
+  flex: 1 1 10rem;
+}
+.pki-cert-state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .375rem;
+}

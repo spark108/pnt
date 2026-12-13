@@ -13,7 +13,8 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
     Stream control=client.GetStream();
     readonly IPAddress remote=((IPEndPoint)client.Client.RemoteEndPoint!).Address;
     TcpListener? passive;
-    bool tls,authenticated,protectedData,pbsz,binary=true;
+    SslServerAuthenticationOptions? tls;
+    bool authenticated,protectedData,pbsz,binary=true;
     string user="",cwd="/";
     long restart;
     sealed record FtpPath(Node? Node, string Path, string? Area = null)
@@ -70,7 +71,7 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
     }
     async Task Data(Func<Stream,CancellationToken,Task> action)
     {
-        if(!protectedData||!pbsz){await Reply(536,"Use PBSZ 0 and PROT P.");return;}
+        if(!protectedData||!pbsz||tls is not { } sessionTls){await Reply(536,"Use PBSZ 0 and PROT P.");return;}
         if(passive is null){await Reply(425,"Use EPSV or PASV first.");return;}
         var socket=passive;passive=null;
         using var budget=CancellationTokenSource.CreateLinkedTokenSource(stopped);budget.CancelAfter(TimeSpan.FromMinutes(3));
@@ -82,7 +83,8 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
             using(data)
             using(var stream=new SslStream(data.GetStream(),false))
             {
-                await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{ServerCertificate=cert,EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},acceptLimit.Token);
+                if (!gateway.CanUseTls(sessionTls)) throw new AuthenticationException("FTPS certificate is no longer valid.");
+                await stream.AuthenticateAsServerAsync(sessionTls,acceptLimit.Token);
                 using var progress=new FtpDataStream(stream,budget);
                 await action(progress,budget.Token);await stream.FlushAsync(budget.Token);await stream.ShutdownAsync().WaitAsync(budget.Token);
             }
@@ -127,21 +129,41 @@ sealed class FtpSession(FtpGateway gateway,Store db,X509Certificate2 cert,TcpCli
         {
             if(!FileService.Valid(db,settings)){await Reply(421,"File access disabled.");break;}
             var line=await Line();if(line is null)break;var space=line.IndexOf(' ');var command=(space<0?line:line[..space]).ToUpperInvariant();var argument=space<0?"":line[(space+1)..];
+            if (tls is { } established && !gateway.CanUseTls(established))
+            {
+                await Reply(421, "FTPS certificate is no longer valid.");
+                break;
+            }
             if(command!="RNTO"&&command!="RNFR")rename=null;
             try
             {
                 if(command=="QUIT"){await Reply(221,"Goodbye.");break;}
                 if(command=="AUTH")
                 {
-                    if(tls||!argument.Equals("TLS",StringComparison.OrdinalIgnoreCase)){await Reply(504,"Use AUTH TLS.");continue;}
-                    await Reply(234,"Proceed with TLS.");var stream=new SslStream(control,false);control=stream;
-                    using var limit=CancellationTokenSource.CreateLinkedTokenSource(stopped);limit.CancelAfter(TimeSpan.FromSeconds(15));
-                    await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions{ServerCertificate=cert,EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13},limit.Token);tls=true;continue;
+                    if (tls is not null || !argument.Equals("TLS", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await Reply(504, "Use AUTH TLS.");
+                        continue;
+                    }
+                    if (gateway.OpenTls() is not { } sessionTls)
+                    {
+                        await Reply(431, "FTPS is waiting for its PNT CA certificate.");
+                        continue;
+                    }
+                    await Reply(234, "Proceed with TLS.");
+                    var stream = new SslStream(control, false);
+                    control = stream;
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopped);
+                    limit.CancelAfter(TimeSpan.FromSeconds(15));
+                    try { await stream.AuthenticateAsServerAsync(sessionTls, limit.Token); }
+                    catch (Exception e) when (e is AuthenticationException or IOException) { break; }
+                    tls = sessionTls;
+                    continue;
                 }
                 if(command=="FEAT"){await control.WriteAsync(Encoding.UTF8.GetBytes("211-Features\r\n AUTH TLS\r\n PBSZ\r\n PROT\r\n UTF8\r\n EPSV\r\n SIZE\r\n MDTM\r\n MLST type*;size*;modify*;create*;\r\n REST STREAM\r\n TVFS\r\n211 End\r\n"),stopped);continue;}
                 if(command=="SYST"){await Reply(215,"UNIX Type: L8");continue;}
                 if(command=="NOOP"){await Reply(200,"OK");continue;}
-                if(!tls){await Reply(534,"AUTH TLS required before authentication.");continue;}
+                if(tls is null){await Reply(534,"AUTH TLS required before authentication.");continue;}
                 if(command=="PBSZ"){pbsz=argument=="0";await Reply(pbsz?200:501,pbsz?"PBSZ=0":"Use PBSZ 0.");continue;}
                 if(command=="PROT"){protectedData=pbsz&&argument.Equals("P",StringComparison.OrdinalIgnoreCase);await Reply(protectedData?200:536,protectedData?"Private data connections required.":"Use PBSZ 0 and PROT P.");continue;}
                 if(command=="USER"){authenticated=false;user=argument;await Reply(331,"Password required.");continue;}
