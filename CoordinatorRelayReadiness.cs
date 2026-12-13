@@ -188,7 +188,7 @@ internal sealed partial class CoordinatorTopology
     }
 
     bool RelayPreparationAllowed() => CoordinatorRolloutRuntime.CanRecoverCoordinator(db) &&
-        CoordinatorUpdateState.Load(db) is null or { Phase: CoordinatorRolloutState.Ready };
+        !CoordinatorUpdateState.BlocksClusterChanges(db);
 
     static bool RelayPreparationLive(long expires)
     {

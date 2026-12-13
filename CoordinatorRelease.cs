@@ -71,11 +71,18 @@ internal static class CoordinatorRelease
     }
 
     internal static async Task<(string Path, string Digest)> Prepare(ComponentCache cache, string revision, string target,
-        CancellationToken token, Func<string, string, CancellationToken, Task<(string Path, string Digest)?>>? build = null)
+        CancellationToken token, Func<string, string, CancellationToken, Task<(string Path, string Digest)?>>? build = null,
+        Action<string, string?>? progress = null)
     {
         var name = PackageName(revision, target);
         List<string> errors = [];
+        void RecordFailure(string stage, Exception error)
+        {
+            errors.Add(error.Message);
+            progress?.Invoke(stage, error.Message);
+        }
         var names = IsLinux(target) ? new[] { name, $"pnt-release-{revision}-{target}" } : [name];
+        progress?.Invoke("fetching", null);
         foreach (var candidate in names)
         {
             if (await cache.GetNamed(candidate, token) is not { } path) continue;
@@ -83,9 +90,10 @@ internal static class CoordinatorRelease
             try { digest = await Verify(path, revision, target, token); }
             catch (Exception error) when (error is IOException or InvalidDataException)
             {
-                errors.Add(error.Message);
+                RecordFailure("fetching", error);
                 continue;
             }
+            progress?.Invoke("publishing", null);
             await cache.Publish(name, path, token, expectedHash: digest);
             return (path, digest);
         }
@@ -108,15 +116,16 @@ internal static class CoordinatorRelease
                 }
                 catch (Exception error) when (error is IOException or HttpRequestException or InvalidDataException)
                 {
-                    errors.Add(error.Message);
+                    RecordFailure("fetching", error);
                     File.Delete(destination);
                 }
             }
             if (package is null)
             {
+                progress?.Invoke("building", null);
                 try { package = await BuildLocal(revision, target, destination, token); }
                 catch (Exception error) when (error is IOException or InvalidDataException or System.ComponentModel.Win32Exception)
-                { errors.Add(error.Message); }
+                { RecordFailure("building", error); }
             }
             if (package is null && build is not null)
             {
@@ -131,6 +140,7 @@ internal static class CoordinatorRelease
             var digest = await Verify(prepared.Path, revision, target, token);
             if (!string.Equals(prepared.Digest, digest, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Контрольная сумма собранного комплекта PNT не совпала.");
+            progress?.Invoke("publishing", null);
             await cache.Publish(name, prepared.Path, token, expectedHash: digest);
             var stored = await cache.GetPinned(digest, ComponentCache.MaxSize,
                 _ => throw new IOException("Не удалось подтвердить сохранение комплекта в PNT Storage."), token);

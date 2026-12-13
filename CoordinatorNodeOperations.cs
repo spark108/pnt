@@ -221,7 +221,7 @@ internal sealed partial class CoordinatorNodeOperations(Store db, X509Certificat
             throw new UnauthorizedAccessException("Операция требует действующего подписанного состава PNT.");
         VerifyMember(state, self);
         if (!allowDuringRollout && (!CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
-            CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready }))
+            CoordinatorUpdateState.BlocksClusterChanges(db)))
             throw new IOException("Операции над узлами приостановлены на время обновления PNT.");
         return state;
     }

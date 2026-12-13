@@ -62,7 +62,7 @@ internal static class CoordinatorSettingsRouting
     internal static void Initialize(Store db, X509Certificate2 identity, CoordinatorMigration migration)
     {
         if (!migration.SystemWrites || migration.Current?.Configuration is not { Mode: CoordinatorState.Ready, SettingsHash: null } state ||
-            CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready } || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db)) return;
+            CoordinatorUpdateState.BlocksClusterChanges(db) || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db)) return;
         CoordinatorState.ChangeSettings(db, identity, new(Guid.NewGuid(), state.Revision, state.Coordinator, state.Cluster, state.Coordinator, []));
         migration.Refresh();
     }

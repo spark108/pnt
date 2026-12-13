@@ -112,6 +112,39 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         finally { Gate.Release(); }
     }
 
+    internal async Task RemovePreparation(CoordinatorUpdatePackageSpec spec, CancellationToken token)
+    {
+        LocalAccess.DemandAdministrator();
+        Validate(spec);
+        await Gate.WaitAsync(token);
+        try
+        {
+            var directory = Path.Combine(root, spec.Operation.ToString("N"));
+            if (!Directory.Exists(directory)) return;
+            StorageDisk.CheckPath(directory);
+            var receipt = Path.Combine(directory, PreparedReceipt);
+            if (Read<Preparation>(receipt) is { } prepared && prepared.Package != spec) throw WrongPlan();
+            if (Attempts(directory).Any()) throw new IOException("Установка PNT уже началась. Отмена обновления недоступна.");
+            var deploy = Path.Combine(directory, "deploy");
+            var hasDeploy = Directory.Exists(deploy);
+            if (hasDeploy) StorageDisk.CheckPath(deploy);
+            File.Delete(ArchivePath(directory));
+            foreach (var name in OperatingSystem.IsWindows() ? WindowsScripts : LinuxScripts)
+                if (hasDeploy || !name.StartsWith("deploy/", StringComparison.Ordinal)) File.Delete(Path.Combine(directory, name));
+            File.Delete(receipt);
+            foreach (var partial in Directory.EnumerateFiles(directory, "*.part"))
+            {
+                var name = Path.GetFileNameWithoutExtension(partial);
+                var separator = name.IndexOf('-');
+                if (separator > 0 && name[..separator] is "package" or "state" &&
+                    Guid.TryParseExact(name[(separator + 1)..], "N", out _)) File.Delete(partial);
+            }
+            if (hasDeploy && !Directory.EnumerateFileSystemEntries(deploy).Any()) Directory.Delete(deploy);
+            if (!Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
+        }
+        finally { Gate.Release(); }
+    }
+
     internal async Task VerifyHandoffFiles(CoordinatorUpdatePackageSpec spec, string status, Guid? grant, int failedAttempts,
         string previous, CancellationToken token)
     {

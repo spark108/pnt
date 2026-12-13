@@ -9,18 +9,11 @@ namespace Pnt;
 internal sealed record CoordinatorHandoff(string Target, SignedCoordinatorConfiguration State, byte[] Certificate, byte[] Signature);
 internal sealed record CoordinatorReadiness(string Challenge, string Node, string Cluster, Guid Revision, string Release);
 internal sealed record SignedCoordinatorReadiness(CoordinatorReadiness Readiness, byte[] Certificate, byte[] Signature);
-internal sealed record CoordinatorUpdateIntent(Guid Request, string Requester, string Cluster, Guid Revision, string Coordinator);
-internal sealed record SignedCoordinatorUpdateIntent(CoordinatorUpdateIntent Intent, byte[] Certificate, byte[] Signature);
-internal sealed record SignedCoordinatorUpdateReceipt(CoordinatorUpdateIntent Intent, CoordinatorUpdateOperation Operation,
-    byte[] Certificate, byte[] Signature);
 
 internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
 {
     internal const string FinishRequest = "local-coordinator-finish";
     internal const string VerifyRequest = "local-coordinator-verify";
-    internal const string UpdateLocalRequest = "local-coordinator-update";
-    internal const string UpdateRequest = "coordinator-update";
-    const string UpdateReply = "coordinator-update-result";
     internal const string ProbeRequest = "coordinator-migration-probe";
     const string ProbeReply = "coordinator-migration-ready";
     const int MaxHandoffSize = 1024 * 1024;
@@ -233,14 +226,6 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
     internal static Task RequestFinish(X509Certificate2 identity, CancellationToken token = default) =>
         Request(identity, new Message(FinishRequest, Secret: StorageControl.ReadLocalAuthority(App.Dir)), TimeSpan.FromMinutes(2), token);
 
-    internal static async Task<CoordinatorUpdateOperation> RequestUpdate(X509Certificate2 identity, CancellationToken token = default)
-    {
-        var response = await Request(identity,
-            new Message(UpdateLocalRequest, Secret: StorageControl.ReadLocalAuthority(App.Dir)), TimeSpan.FromSeconds(45), token);
-        return response.StoreData?.Deserialize<CoordinatorUpdateOperation>(App.Json) ??
-            throw new IOException("Служба PNT не вернула идентификатор заявки.");
-    }
-
     internal static async Task<Message> Request(X509Certificate2 identity, Message message, TimeSpan timeout, CancellationToken token = default)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -330,55 +315,6 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
         return new Message(ProbeReply, Id: local, RequestId: request.RequestId, Error: "Узел ещё не готов к завершению перехода.");
     }
 
-    internal async Task<CoordinatorUpdateOperation> SubmitUpdate(RouteTransport routing, CancellationToken token)
-    {
-        if (!started || Current?.Configuration is not { Mode: CoordinatorState.Ready } state)
-            throw new IOException("Запрос на обновление доступен после завершения холодного перехода.");
-        var intent = new CoordinatorUpdateIntent(Guid.NewGuid(), local, state.Cluster, state.Revision, state.Coordinator);
-        if (state.Coordinator == local)
-            return CoordinatorUpdateState.Accept(db, local, state.Revision, intent.Request, intent.Requester);
-
-        var coordinator = state.Members.Single(member => member.Node == state.Coordinator);
-        var proof = new SignedCoordinatorUpdateIntent(intent, identity.RawData, Sign(UpdateIntentData(intent), identity));
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromSeconds(35));
-        using var peer = await routing.Connect(coordinator.Node, cancellation: budget.Token);
-        var sent = await RouteTransport.SendTask(peer, new Message(UpdateRequest, Id: local, Target: coordinator.Node,
-            StoreData: JsonSerializer.SerializeToElement(proof, App.Json)));
-        var reply = await RouteTransport.ReadResult(peer, sent.RequestId, TimeSpan.FromSeconds(10), budget.Token);
-        if (reply.Type != UpdateReply || reply.Id != coordinator.Node || reply.Error is not null ||
-            reply.StoreData?.Deserialize<SignedCoordinatorUpdateReceipt>(App.Json) is not { } receipt || receipt.Intent != intent ||
-            receipt.Operation is not { } operation || operation.Revision != intent.Revision ||
-            !Verify(UpdateReceiptData(intent, operation), coordinator.Node, coordinator.Fingerprint, receipt.Certificate, receipt.Signature))
-            throw new IOException(reply.Error ?? "Координатор не подтвердил приём заявки на обновление.");
-        return operation;
-    }
-
-    internal Message ReceiveUpdate(Message request)
-    {
-        try
-        {
-            if (!started || Current?.Configuration is not { Mode: CoordinatorState.Ready } state ||
-                state.Coordinator != local || request.Target != local ||
-                request.StoreData?.Deserialize<SignedCoordinatorUpdateIntent>(App.Json) is not { Intent: { } intent } proof ||
-                intent.Cluster != state.Cluster || intent.Revision != state.Revision || intent.Coordinator != local ||
-                intent.Requester != request.Id ||
-                state.Members.FirstOrDefault(member => member.Node == intent.Requester) is not { } sender ||
-                !Verify(UpdateIntentData(intent), sender.Node, sender.Fingerprint, proof.Certificate, proof.Signature))
-                throw new UnauthorizedAccessException("Заявка не подписана участником для действующего координатора.");
-            var operation = CoordinatorUpdateState.Accept(db, local, state.Revision, intent.Request, intent.Requester);
-            var receipt = new SignedCoordinatorUpdateReceipt(intent, operation, identity.RawData,
-                Sign(UpdateReceiptData(intent, operation), identity));
-            return new Message(UpdateReply, Id: local, RequestId: request.RequestId,
-                StoreData: JsonSerializer.SerializeToElement(receipt, App.Json));
-        }
-        catch (Exception error) when (error is IOException or InvalidOperationException or
-            UnauthorizedAccessException or ArgumentException or JsonException)
-        {
-            return new Message(UpdateReply, Id: local, Error: error.Message, RequestId: request.RequestId);
-        }
-    }
-
     internal static bool VerifyProbe(Message reply, CoordinatorReadiness expected, string fingerprint) =>
         reply.Type == ProbeReply && reply.Id == expected.Node && reply.Error is null &&
         reply.StoreData?.Deserialize<SignedCoordinatorReadiness>(App.Json) is { } proof && proof.Readiness == expected &&
@@ -389,12 +325,6 @@ internal sealed class CoordinatorMigration(Store db, X509Certificate2 identity)
 
     static byte[] ProbeData(CoordinatorReadiness readiness) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-readiness-v1", Readiness = readiness }, App.Json);
-
-    static byte[] UpdateIntentData(CoordinatorUpdateIntent intent) =>
-        JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-v1", Intent = intent }, App.Json);
-
-    static byte[] UpdateReceiptData(CoordinatorUpdateIntent intent, CoordinatorUpdateOperation operation) =>
-        JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-receipt-v1", Intent = intent, Operation = operation }, App.Json);
 
     internal static byte[] Sign(byte[] data, X509Certificate2 certificate)
     {

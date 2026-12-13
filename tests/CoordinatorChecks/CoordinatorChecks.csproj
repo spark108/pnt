@@ -24,6 +24,7 @@
     <Compile Include="CoordinatorRecoveryIntegration.cs"/>
     <Compile Include="CoordinatorTapChecks.cs"/>
     <Compile Include="CoordinatorRolloutHandoffIntegration.cs"/>
+    <Compile Include="CoordinatorUpdateSchedulerChecks.cs"/>
     <EmbeddedResource Include="../../web/index.html" Link="web/index.html"/>
     <FrameworkReference Include="Microsoft.AspNetCore.App"/>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14"/>

@@ -36,6 +36,7 @@ static partial class CoordinatorChecks
             CheckColdReturnPaths();
             await CheckMigration(temporary.FullName);
             CheckRollout(temporary.FullName);
+            CheckUpdateCommands(temporary.FullName);
             await CheckActiveRolloutHandoff(temporary.FullName);
         }
         finally { temporary.Delete(recursive: true); }
@@ -308,29 +309,38 @@ static partial class CoordinatorChecks
         var rolloutRuntime = new CoordinatorRolloutRuntime(leading, leader);
         var coordinatorService = new Service(leading, leader, 0) { Migration = coordinator, Rollout = rolloutRuntime };
         using var followerKey = follower.GetECDsaPrivateKey()!;
-        var intent = new CoordinatorUpdateIntent(Guid.NewGuid(), followerId, ready.Cluster, ready.Revision, leaderId);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-v1", Intent = intent }, App.Json);
-        var signed = new SignedCoordinatorUpdateIntent(intent, follower.RawData, followerKey.SignData(bytes, HashAlgorithmName.SHA256));
-        Message UpdateRequest(SignedCoordinatorUpdateIntent value) =>
-            new(CoordinatorMigration.UpdateRequest, Id: followerId, Target: leaderId,
-                StoreData: JsonSerializer.SerializeToElement(value, App.Json));
+        byte[] SignUpdate<T>(T query) => followerKey.SignData(JsonSerializer.SerializeToUtf8Bytes(
+            new { Purpose = "pnt-coordinator-update-control-v1", Intent = query }, App.Json), HashAlgorithmName.SHA256);
+        Message UpdateRequest<T>(T query, byte[] signature) => new(CoordinatorUpdateControl.RemoteRequest, Id: followerId,
+            Target: leaderId, StoreData: JsonSerializer.SerializeToElement(new { Intent = query,
+                Certificate = follower.RawData, Signature = signature }, App.Json));
+        static CoordinatorUpdateView? View(Message reply) => reply.StoreData?.GetProperty("view").Deserialize<CoordinatorUpdateView>(App.Json);
         try
         {
-            var invalid = await ProbeThroughLoopback(coordinatorService, follower, leader,
-                UpdateRequest(signed with { Intent = intent with { Request = Guid.NewGuid() } }));
-            Require(invalid.Error is not null && CoordinatorUpdateState.Load(leading) is null,
-                "Changing the signed update request created an operation");
-            var accepted = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(signed));
-            var reply = accepted.StoreData?.Deserialize<SignedCoordinatorUpdateReceipt>(App.Json);
-            Require(accepted.Error is null && reply?.Intent == intent && reply.Operation == CoordinatorUpdateState.Load(leading) &&
-                reply.Operation.Id == intent.Request && CoordinatorUpdateState.Load(following) is null,
+            var statusIntent = new { Nonce = Guid.NewGuid(), Action = "status", Requester = followerId, Coordinator = leaderId,
+                Cluster = ready.Cluster, Authority = ready.Revision, ExpectedOperation = (Guid?)null, Expires = App.Now + 30_000 };
+            var statusSignature = SignUpdate(statusIntent);
+            var status = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(statusIntent, statusSignature));
+            var view = View(status);
+            Require(status.Error is null && view?.Coordinator == leaderId && view.Operation is null && view.Nodes.Length == 2 &&
+                CoordinatorUpdateState.Load(leading) is null, "Reading update status queued a request or omitted participants");
+            var start = statusIntent with { Nonce = Guid.NewGuid(), Action = "start", ExpectedOperation = Guid.Empty };
+            var changed = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(start, statusSignature));
+            Require(changed.Error is not null && CoordinatorUpdateState.Load(leading) is null,
+                "A signed status request could be repurposed as a start request");
+
+            var accepted = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(start, SignUpdate(start)));
+            var started = View(accepted);
+            Require(accepted.Error is null && started is { Changed: true, Operation: { } operation } &&
+                operation == CoordinatorUpdateState.Load(leading) && operation.Id == start.Nonce && CoordinatorUpdateState.Load(following) is null,
                 "Update request was not acknowledged and saved only on the coordinator");
-            var repeated = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(signed));
-            Require(repeated.StoreData?.Deserialize<SignedCoordinatorUpdateReceipt>(App.Json)?.Operation == reply!.Operation,
+            var retry = start with { Nonce = Guid.NewGuid(), ExpectedOperation = start.Nonce };
+            var repeated = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(retry, SignUpdate(retry)));
+            Require(View(repeated) is { Changed: false, Operation: { } active } && active == started?.Operation,
                 "A retried network request yielded another operation");
 
             var command = new CoordinatorRolloutCommand(Guid.NewGuid(), ready.Cluster, ready.Revision, followerId, leaderId,
-                intent.Request, App.Now, "platform");
+                start.Nonce, App.Now, "platform");
             var forged = new SignedCoordinatorRolloutCommand(command, follower.RawData, CoordinatorMigration.Sign(
                 JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-command-v1", Command = command }, App.Json),
                 follower));
@@ -352,6 +362,16 @@ static partial class CoordinatorChecks
                 StoreData: JsonSerializer.SerializeToElement(installProof, App.Json)), CoordinatorState.Load(leading), localStorage, cache, default);
             Require(early.StoreData?.Deserialize<SignedCoordinatorRolloutObservation>(App.Json)?.Observation.Phase == "waiting" &&
                 !rolloutRuntime.ReadOnly, "Installation ran without a prepared local audit lease");
+
+            var abort = retry with { Nonce = Guid.NewGuid(), Action = "abort" };
+            var aborted = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(abort, SignUpdate(abort)));
+            Require(View(aborted) is { Changed: true, Operation: { Phase: CoordinatorUpdateState.Aborted } } &&
+                CoordinatorUpdateState.Load(leading)?.Id == start.Nonce, "Abort did not cancel the exact pending update");
+            var prepare = abort with { Nonce = Guid.NewGuid(), Action = "prepare" };
+            var prepared = await ProbeThroughLoopback(coordinatorService, follower, leader, UpdateRequest(prepare, SignUpdate(prepare)));
+            Require(View(prepared) is { Changed: true, Operation: { PrepareOnly: true, Id: var preparation } } &&
+                preparation == prepare.Nonce && CoordinatorRolloutState.Load(leading) is null,
+                "Prepare started an installation plan or failed to persist a new package request");
         }
         finally
         {
@@ -402,11 +422,21 @@ static partial class CoordinatorChecks
             Require(migration.Current?.Configuration.Revision == detached.Configuration.Revision,
                 "Successor did not catch up through both signed placement changes");
 
+            var preparationId = Guid.NewGuid();
+            owner.WriteCoordinatorMetadata((read, write) =>
+            {
+                CoordinatorRolloutRuntime.RecordPreparation(read, write, preparationId, ready.Configuration.Release);
+                return true;
+            });
             var transfer = former.Transfer(detached.Configuration.Revision, after);
             Require(!former.SystemWrites && !migration.SystemWrites, "Transfer enabled two writers before remote activation");
             var challenge = Guid.NewGuid().ToString("N");
+            var history = CoordinatorRolloutRuntime.History(owner);
+            var historyProof = new SignedUpdateHistoryTransfer(history,
+                CoordinatorMigration.Sign(CoordinatorTopology.UpdateHistoryBytes(transfer.Configuration, history), predecessor));
             var request = new Message(CoordinatorTopology.HandoffRequest, Id: before, Target: after,
-                Secret: challenge, Name: transfer.Configuration.Revision.ToString("N"), Coordinator: transfer);
+                Secret: challenge, Name: transfer.Configuration.Revision.ToString("N"), Coordinator: transfer,
+                StoreData: JsonSerializer.SerializeToElement(historyProof, App.Json));
             var forged = await ProbeThroughLoopback(service, predecessor, successor, request with
             {
                 Coordinator = transfer with { Signature = new byte[transfer.Signature.Length] }
@@ -419,6 +449,8 @@ static partial class CoordinatorChecks
                 proof.Presence == presence && CoordinatorMigration.Verify(bytes, after, Certificate.Fingerprint(successor),
                     proof.Certificate, proof.Signature) && !former.SystemWrites && migration.SystemWrites,
                 "Successor did not return a signed network confirmation for the exact handoff");
+            Require(CoordinatorRolloutRuntime.History(receiver).LastPrepared == history.LastPrepared,
+                "The successor lost signed update history when no rollout was active");
         }
         finally
         {

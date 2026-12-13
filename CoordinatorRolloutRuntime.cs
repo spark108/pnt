@@ -32,14 +32,49 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     const string LocalKey = "coordinator:local-rollout";
     readonly string self = Certificate.Id(identity);
     LocalCoordinatorRollout? local = ReadLocal(db);
-    readonly ConcurrentDictionary<Guid, Lazy<Task>> preparations = new();
+    readonly ConcurrentDictionary<Guid, PendingPreparation> preparations = new();
     readonly ConcurrentDictionary<(Guid Operation, string Target), Lazy<Task<string>>> builds = new();
     readonly object vpnGate = new();
     CancellationTokenSource vpn = NewVpnGate(ReadLocal(db)?.Restricted == true);
+    Guid? cancelingPreparation;
+
+    sealed class PendingPreparation : IDisposable
+    {
+        readonly CancellationTokenSource lifetime;
+        readonly Lazy<Task> work;
+
+        internal PendingPreparation(CoordinatorUpdateWorker worker, CoordinatorUpdatePackageSpec spec, CancellationToken token)
+        {
+            lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var preparationToken = lifetime.Token;
+            work = new(() => worker.Prepare(spec, preparationToken));
+        }
+
+        internal Task Work => work.Value;
+        internal void Cancel()
+        {
+            lock (work) { if (!disposed) lifetime.Cancel(); }
+        }
+
+        bool disposed;
+        public void Dispose()
+        {
+            lock (work)
+            {
+                if (disposed) return;
+                disposed = true;
+                lifetime.Dispose();
+            }
+        }
+    }
 
     internal bool ReadOnly => Volatile.Read(ref local)?.Restricted == true;
     internal CancellationToken VpnToken { get { lock (vpnGate) return vpn.Token; } }
-    internal static string? LocalMode(Store db) => ReadLocal(db)?.Mode;
+    internal static string? LocalMode(Store db) => ReadLocal(db)?.Mode switch
+    {
+        CoordinatorUpdateState.Aborted => CoordinatorState.Ready,
+        var mode => mode
+    };
     internal static bool LocalVpnRestricted(Store db) => ReadLocal(db)?.Restricted == true;
     internal static long LastLocalGeneration(Store db) => ReadLocal(db)?.Generation ?? 0;
 
@@ -165,13 +200,24 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
                 if (!storage.AuditReady(token)) return new("preparing", installed, target, Previous: state.Previous);
                 if (!state.Prepared)
                 {
-                    var work = preparations.GetOrAdd(command.Operation, _ =>
-                        new Lazy<Task>(() => worker.Prepare(spec, token))).Value;
+                    PendingPreparation preparation;
+                    lock (localGate)
+                    {
+                        if (cancelingPreparation == command.Operation || local is not { Mode: AuditUpdate } active || !Matches(active, command))
+                            throw new IOException("Подготовка обновления PNT уже отменена.");
+                        preparation = preparations.GetOrAdd(command.Operation, _ => new(worker, spec, token));
+                    }
+                    var work = preparation.Work;
                     if (!work.IsCompleted) return new("preparing", installed, target, Audit: true, Previous: state.Previous);
                     try { await work; MarkPrepared(command); }
-                    finally { preparations.TryRemove(command.Operation, out _); }
+                    finally { ForgetPreparation(command.Operation, preparation); }
                 }
                 return new("prepared", installed, target, Audit: true, Prepared: true, Previous: state.Previous);
+            }
+            if (command.Verb == "cancel")
+            {
+                await CancelPreparation(storage, command, worker, spec, installed, token);
+                return new(CoordinatorUpdateState.Aborted, installed, target);
             }
             if (command.Verb == "finish")
             {
@@ -230,6 +276,8 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     {
         var state = storage.ChangeAuditState(() => ChangeLocal(old =>
         {
+            if (cancelingPreparation == command.Operation)
+                throw new IOException("Подготовка обновления PNT отменяется.");
             if (old is not null && old.Generation >= command.Generation)
             {
                 if (Matches(old, command) && old.Mode == AuditUpdate) return old;
@@ -246,6 +294,50 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     void MarkPrepared(CoordinatorRolloutCommand command) => ChangeLocal(old =>
         old is { Mode: AuditUpdate } && Matches(old, command) ? old with { Prepared = true } :
         throw new IOException("Локальный план подготовки обновления изменился."));
+
+    void ForgetPreparation(Guid operation, PendingPreparation preparation)
+    {
+        if (preparations.TryRemove(new KeyValuePair<Guid, PendingPreparation>(operation, preparation))) preparation.Dispose();
+    }
+
+    async Task CancelPreparation(StorageControl storage, CoordinatorRolloutCommand command, CoordinatorUpdateWorker worker,
+        CoordinatorUpdatePackageSpec spec, string? installed, CancellationToken token)
+    {
+        PendingPreparation? preparation;
+        lock (localGate)
+        {
+            if (cancelingPreparation is not null) throw new IOException("Подготовка обновления PNT уже отменяется.");
+            CheckCancellationLease(local, command);
+            cancelingPreparation = command.Operation;
+            preparations.TryGetValue(command.Operation, out preparation);
+        }
+        try
+        {
+            if (preparation is not null)
+            {
+                preparation.Cancel();
+                try { await preparation.Work; }
+                catch (Exception) when (!token.IsCancellationRequested) { /* A failed or canceled fetch leaves nothing to install. */ }
+                finally { ForgetPreparation(command.Operation, preparation); }
+            }
+            await worker.RemovePreparation(spec, token);
+            storage.ChangeAuditState(() => ChangeLocal(old =>
+            {
+                CheckCancellationLease(old, command);
+                return new LocalCoordinatorRollout(command.Operation, command.Generation, command.Revision, spec.Release, spec.Target,
+                    spec.Sha256, old?.Operation == command.Operation ? old.Previous : installed, CoordinatorUpdateState.Aborted, false, false);
+            }));
+            SyncVpnGate();
+        }
+        finally { lock (localGate) cancelingPreparation = null; }
+    }
+
+    static void CheckCancellationLease(LocalCoordinatorRollout? old, CoordinatorRolloutCommand command)
+    {
+        if (old is null || old.Generation < command.Generation && !old.Restricted) return;
+        if (Matches(old, command) && old.Mode is AuditUpdate or CoordinatorUpdateState.Aborted) return;
+        throw new IOException("Команда отмены не соответствует локальному плану обновления PNT.");
+    }
 
     LocalCoordinatorRollout FinishAudit(StorageControl storage, CoordinatorRolloutCommand command)
     {

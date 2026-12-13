@@ -32,9 +32,11 @@ pnt.bat status
 
 The installer prepares Git/.NET, registers the automatic `PNT` service under LocalSystem and adds `pnt.cmd` to the machine PATH. Open a new terminal afterward. `npt.bat` is a compatibility script name. For old SQLite permission errors, update the checkout and run `pnt.bat repair` as administrator; identity/data are preserved.
 
-Interactive installation and cold updates on Debian and Windows show progress and a live log. Redirected output streams plain text. The installer keeps recovery data in case an update fails.
+Interactive local installation and updates on Debian and Windows show progress and a live log. Redirected output streams plain text. The installer keeps recovery data in case an update fails.
 
-In PNT 1.1.0, `pnt update` submits an update request to the cluster coordinator. The coordinator prepares the rollout kits, waits for each node to stage its package in audit mode, and grants one installation at a time. Inspect progress with `pnt node update status` on the coordinator. `pnt update --check` checks the available Git revision. See the [update plan](PNT_UPDATE_PLAN.md) for cold migration and recovery procedures.
+`pnt update` and `pnt update status` show the coordinator's rollout status, package availability in PNT Storage, node progress, successful operations and coordinator errors. `pnt update check` compares the installed and available versions. The `pnt update --check` alias performs the same check.
+
+`pnt update prepare` builds and publishes packages without starting a rollout. `pnt update start` checks for a release, uses compatible packages already in PNT Storage and schedules sequential installation after every participant confirms preparation. A repeated `start` reports the active rollout. `pnt update abort` cancels the operation before installation starts. After manually restoring a skipped node, run `pnt update resolve <node>` on the coordinator. See the [update plan](PNT_UPDATE_PLAN.md) for recovery details.
 
 ### Remote Debian installation
 

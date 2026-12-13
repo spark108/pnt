@@ -6,6 +6,7 @@ namespace Pnt;
 
 internal sealed record CoordinatorPresence(string Cluster, Guid Revision, string Node, string Coordinator, string Challenge);
 internal sealed record SignedCoordinatorPresence(CoordinatorPresence Presence, byte[] Certificate, byte[] Signature);
+internal sealed record SignedUpdateHistoryTransfer(CoordinatorUpdateHistory History, byte[] Signature);
 
 internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 identity)
 {
@@ -34,17 +35,32 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
 
     internal Message ReceiveHandoff(Message request, CoordinatorMigration migration, StorageControl? storage)
     {
-        if (migration.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
+        if (migration.Current is not { Configuration: { Mode: CoordinatorState.Ready } current } latest ||
             request.Coordinator is not { Configuration: { } next, Authority: { Move: null, ParentMove: null, Rollout: null,
-                AdminKeyPin: null, Recovery: null, Removal: null, Admission: null, Relay: null, Settings: null } } proof ||
+                AdminKeyPin: null, Recovery: null, Removal: null, Admission: null, Relay: null, Settings: null, Departure: null } } proof ||
             request.Target != self || next.Coordinator != self || next.Cluster != current.Cluster ||
-            next.Previous != current.Revision || request.Id != current.Coordinator ||
+            request.Id is not { } sourceId ||
             request.Name != next.Revision.ToString("N") ||
             request.Secret is not { Length: 32 } challenge || !challenge.All(char.IsAsciiHexDigitLower))
             return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Передача полномочий не подтверждена.");
+        var alreadyApplied = current.Revision == next.Revision && next.Previous == current.Previous &&
+            current.Previous is { } previous && CoordinatorState.HasAuthorityRevision(latest, current.Cluster, previous, sourceId);
+        if (!alreadyApplied && (next.Previous != current.Revision || sourceId != current.Coordinator))
+            return new Message(PresenceReply, Id: self, RequestId: request.RequestId, Error: "Передача полномочий не подтверждена.");
         if (request.CoordinatorTapMap is { } tap)
             CoordinatorTap.Accept(db, tap);
-        migration.Accept(proof, storage);
+        if (!alreadyApplied) migration.Accept(proof, storage);
+        if (migration.Current?.Configuration.Revision == next.Revision &&
+            ReadUpdateHistory(request.StoreData) is { History: { } history } handoff &&
+            current.Members.FirstOrDefault(member => member.Node == sourceId) is { } source &&
+            CoordinatorRolloutRuntime.ValidHandoffHistory(history) &&
+            CoordinatorMigration.Verify(UpdateHistoryBytes(next, history), source.Node, source.Fingerprint,
+                alreadyApplied ? latest.Certificate : proof.Certificate, handoff.Signature))
+            db.WriteCoordinatorMetadata((read, write) =>
+            {
+                CoordinatorRolloutRuntime.ImportHistory(read, write, history);
+                return true;
+            });
         return Probe(request, migration);
     }
 
@@ -60,7 +76,7 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
             throw new ArgumentException("Для передачи полномочий выберите другой родительский или независимый узел.");
         if (!await Confirm(current, member, routing, token))
             throw new IOException("Преемник не подтвердил доступность и текущую ревизию координатора.");
-        if (CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+        if (CoordinatorUpdateState.BlocksClusterChanges(db))
         {
             CoordinatorRolloutHandoffState.Request(db, identity, current.Revision, member.Node);
             return (member.Node, null);
@@ -82,9 +98,13 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         {
             var challenge = Guid.NewGuid().ToString("N");
             using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
+            JsonElement? history = null;
+            if (handoff is not null && CoordinatorRolloutRuntime.HandoffHistory(db.Get) is { } updateHistory)
+                history = JsonSerializer.SerializeToElement(new SignedUpdateHistoryTransfer(updateHistory,
+                    CoordinatorMigration.Sign(UpdateHistoryBytes(handoff.Configuration, updateHistory), identity)), App.Json);
             var request = await RouteTransport.SendTask(peer, new Message(handoff is null ? PresenceRequest : HandoffRequest,
                 Id: self, Target: member.Node, Name: state.Revision.ToString("N"), Secret: challenge,
-                Coordinator: handoff, CoordinatorTapMap: tap)).WaitAsync(budget.Token);
+                Coordinator: handoff, CoordinatorTapMap: tap, StoreData: history)).WaitAsync(budget.Token);
             var reply = await RouteTransport.ReadResult(peer, request.RequestId, TimeSpan.FromSeconds(8), budget.Token);
             if (reply.Type != PresenceReply || reply.Id != member.Node || reply.Error is not null ||
                 reply.StoreData?.Deserialize<SignedCoordinatorPresence>(App.Json) is not { } proof) return false;
@@ -107,6 +127,16 @@ internal sealed partial class CoordinatorTopology(Store db, X509Certificate2 ide
         {
             return false;
         }
+    }
+
+    internal static byte[] UpdateHistoryBytes(CoordinatorConfiguration next, CoordinatorUpdateHistory history) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-update-history-v1", next.Cluster,
+            next.Previous, next.Revision, next.Coordinator, History = history }, App.Json);
+
+    static SignedUpdateHistoryTransfer? ReadUpdateHistory(JsonElement? value)
+    {
+        try { return value?.Deserialize<SignedUpdateHistoryTransfer>(App.Json); }
+        catch (JsonException) { return null; }
     }
 
     internal async Task Run(CoordinatorMigration migration, StorageControl? storage, RouteTransport routing, CancellationToken token)

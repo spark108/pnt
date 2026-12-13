@@ -28,7 +28,7 @@ internal static partial class CoordinatorState
                 !CoordinatorRevocations.Contains(db, decision.Revocation.Decision.Node, decision.Revocation.Decision.Fingerprint))
                 throw new InvalidOperationException("Восстановление требует совпадающей ревизии и применённого отзыва текущего координатора PNT.");
             if (!CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
-                CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+                CoordinatorUpdateState.BlocksClusterChanges(db))
                 throw new InvalidOperationException("Восстановление координатора PNT ожидает ручного завершения аудита обновления.");
 
             result = new(next, [], [], AdvanceProof(local.State, null, recovery: recovery));
@@ -59,5 +59,6 @@ internal static partial class CoordinatorState
 
 internal sealed partial class CoordinatorRolloutRuntime
 {
-    internal static bool CanRecoverCoordinator(Store db) => ReadLocal(db) is null or { Mode: CoordinatorState.Ready, Restricted: false };
+    internal static bool CanRecoverCoordinator(Store db) =>
+        ReadLocal(db) is null or { Mode: CoordinatorState.Ready or CoordinatorUpdateState.Aborted, Restricted: false };
 }

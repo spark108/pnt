@@ -27,7 +27,7 @@ static class CommandLine
             if (child is null) { groupsOnly = false; break; }
             current = child;
         }
-        if (groupsOnly && current.Subcommands.Count > 0) args = [.. args, "--help"];
+        if (groupsOnly && current.Subcommands.Count > 0 && args is not ["update"]) args = [.. args, "--help"];
         return root.Parse(args).InvokeAsync(new InvocationConfiguration { EnableDefaultExceptionHandler = false });
     }
 
@@ -55,7 +55,8 @@ static class CommandLine
             var command = new Command(path[(split + 1)..], description);
             var arguments = (parameters ?? []).Select(p => new Argument<string>(p.Name.TrimEnd('?'))
             {
-                Description = p.Description + (path is not ("node list" or "vpn client get")&&p.Name.TrimEnd('?') is "node" or "client" or "from" ? " Селекторы: *, id1,id2, *,-id; требуется Y/N." : ""),
+                Description = p.Description + (path is not ("node list" or "vpn client get" or "update resolve") &&
+                    p.Name.TrimEnd('?') is "node" or "client" or "from" ? " Селекторы: *, id1,id2, *,-id; требуется Y/N." : ""),
                 Arity = p.Name.EndsWith('?') ? ArgumentArity.ZeroOrOne : ArgumentArity.ExactlyOne
             }).ToArray();
             var named = (options ?? []).Select(o => new Option<string>(o.Name)
@@ -82,7 +83,6 @@ static class CommandLine
                 {
                     "--fingerprint" => "Показать отпечаток сертификата.",
                     "--require-cluster" => "Вернуть ошибку, если узел не состоит в активном кластере.",
-                    "--check" => "Только проверить наличие новой версии без установки.",
                     "--confirm" => "Подтвердить исключение пустой области.",
                     "--recursive" => "Рекурсивно удалить записи каталога.",
                     "--deleted" => "Включить историю удалённого файла.",
@@ -193,24 +193,13 @@ static class CommandLine
         Leaf("node invite accept", "Вступить в кластер по приглашению.", [("invite", "Ключ приглашения.")], dispatch:"accept cluster", hidden:clustered);
         Leaf("node invite list", "Показать выданные приглашения.", dispatch:"cluster invites", hidden:!clustered);
         Leaf("node invite revoke", "Отозвать приглашение.", [("id", "ID приглашения.")], dispatch:"cluster invite revoke", hidden:!clustered);
-        Group("node update", "Служебные события обновления кластера.");
         Group("node maintenance", "Статус обслуживания текущего узла.");
-        Leaf("node update announce", "Объявить коммит в кластере со старым протоколом обновления.", [("commit", "SHA-1 коммита.")], dispatch:"cluster update announce");
-        Leaf("node update applied", "Подтвердить обновление в кластере со старым протоколом.", [("id", "ID события.")], dispatch:"cluster update applied");
-        Leaf("node update status", "Показать ход обновления и состояния узлов.", dispatch:"cluster update status");
-        Leaf("node update resolve", "Подтвердить восстановление узла, который был пропущен при обновлении.",
-            [("node", "ID или имя восстановленного узла.")], dispatch:"cluster update resolve");
-        Group("node coordinator", "Координатор и состояние холодного перехода.");
+        Group("node coordinator", "Координатор и административные операции кластера.");
         Leaf("node coordinator status", "Показать режим, координатора и приоритеты узлов.", flags:["--json"]);
         Leaf("node coordinator tickets", "Показать тикеты администратора.", flags:["--json"]);
         Group("node coordinator ticket", "Разрешение тикетов администратора.");
         Leaf("node coordinator ticket resolve", "Закрыть тикет после проверки указанного расхождения.", [("id", "ID тикета.")],
             options: [("--note", "Примечание к решению.", false)]);
-        Leaf("node coordinator export", "Сохранить подписанное назначение для обновляемого узла.",
-            [("node", "ID или имя узла."), ("file", "Путь для сохранения назначения.")]);
-        Leaf("node coordinator complete", "Проверить участников и завершить холодный переход.");
-        Leaf("node coordinator migrate", "Запустить холодный переход остальных узлов по проверенным административным SSH-каналам.",
-            [("inventory", "JSON-список участников, адресов SSH и платформ.")]);
         Leaf("node coordinator transfer", "Передать полномочия и действующий план обновления доступному узлу.", [("node", "ID или имя преемника.")]);
         Leaf("node coordinator cancel-transfer", "Отменить ожидающую передачу плана обновления.");
         Group("node coordinator admin-key", "Публичный ключ администратора кластера.");
@@ -425,7 +414,24 @@ static class CommandLine
         Leaf("install", "Установить PNT локально или на удалённом сервере.", options:
             [("-r", "SSH-адрес удалённого сервера, например root@192.0.2.1.", false),
              ("--package", "Путь к готовому комплекту для удалённой установки.", false)]);
-        Leaf("update", "Отправить координатору заявку на обновление PNT.", flags: ["--check"]);
+        Group("update", "Управление обновлением PNT через координатора. Без аргументов показывает состояние.");
+        var update = groups["update"];
+        var updateCheck = new Option<bool>("--check") { Description = "Сокращение для pnt update check." };
+        update.Options.Add(updateCheck);
+        update.SetAction((result, _) => execute(["update", result.GetValue(updateCheck) ? "check" : "status"]));
+        Leaf("update status", "Показать состояние кластера, комплектов и узлов, историю и ошибки обновления.");
+        Leaf("update check", "Узнать установленную версию PNT и проверить доступную версию у координатора.");
+        Leaf("update prepare", "Поручить координатору подготовить и опубликовать комплекты без установки.");
+        Leaf("update start", "Отправить координатору заявку на обновление кластера.");
+        Leaf("update abort", "Отменить операцию, пока установка на узлах не началась.");
+        Leaf("update resolve", "Подтвердить восстановление узла, который был пропущен при обновлении.",
+            [("node", "ID или имя восстановленного узла.")]);
+        foreach (var command in update.Subcommands)
+            command.Validators.Add(result =>
+            {
+                if (result.GetResult(updateCheck) is { Implicit: false })
+                    result.AddError("Используйте pnt update --check отдельно от подкоманд.");
+            });
         Leaf("serve", "Запустить фоновую службу узла.");
         Leaf("web on", "Включить веб-интерфейс на порту 8016. Пароль запрашивается отдельно.", legacy:"web enable");
         Leaf("web off", "Отключить веб-интерфейс и сбросить пароль.", legacy:"web disable");

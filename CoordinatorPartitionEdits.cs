@@ -231,7 +231,7 @@ internal static class CoordinatorPartitionEdits
             view.Observer != db.Get("self") || view.Cluster != db.Get("cluster") || db.Get("left") == "1" ||
             CoordinatorState.LoadConfiguration(db, requireActivated: true) is not { Mode: CoordinatorState.Ready } current || current.Revision != view.Revision ||
             IssuerRevoked(db, proof) || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
-            CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready }) return null;
+            CoordinatorUpdateState.BlocksClusterChanges(db)) return null;
         var own = current.Members.FirstOrDefault(member => member.Node == view.Observer);
         return own is null || CoordinatorRevocations.Contains(db, own.Node, own.Fingerprint) ? null : proof;
     }

@@ -20,25 +20,21 @@ Usage: sudo ./pnt.sh <command>
   install -r root@ip      Install on another server and prepare cluster enrollment
   install -r root@ip --package FILE
                           Transfer a local release kit to the remote server
-  update                  Request an update plan from the PNT coordinator
+  update [status]         Show cluster update progress, kits and participating nodes
+  update check            Check the installed and available versions with the coordinator
+  update prepare          Build and publish kits without starting the update
+  update start            Request a coordinated update
+  update abort            Cancel the update before any node starts installing
+  update resolve NODE     Confirm a recovered node after a skipped update
   update --local-only --package FILE
                           Update just this server from a verified local kit
-  update --cold [--coordinator-config FILE]
-                          Update an already stopped node from the local Git checkout
-                          and initialize or import its coordinator assignment
-  update --cold --cold-inventory FILE
-                          Initialize the first coordinator and submit its follower inventory
-  update --cold --retire-wave SHA [--cold-inventory FILE]
-                          Initialize the first coordinator and retire the legacy wave for this full Git SHA
-  update --cold --coordinator-config FILE --package FILE --revision SHA --sha256 DIGEST
-                          Update an already stopped follower from a verified local kit
-  update --check          Check GitHub without installing or stopping the service
+  update --check          Alias for update check
   start                   Start pnt.service
   stop                    Stop pnt.service
   restart                 Restart pnt.service
   status                  Show service and recent operation status
 
-Install and update run in a background systemd unit. The terminal shows a
+The local installer runs in a background systemd unit. The terminal shows a
 progress dialog and live log; closing it does not stop the operation.
 Repository: https://github.com/spark108/pnt.git
 EOF
@@ -514,12 +510,6 @@ update_local() {
     printf '✓ Служба запущена с новой версией\n' >> "$PROGRESS"
     publish_web_assets
     [ -n "$KIT_DIR" ] || publish_release
-    if [ -n "$EVENT_ID" ]; then
-        step 'Обновление узла подтверждено' "$BIN" node update applied "$EVENT_ID"
-    elif [ "$LOCAL_ONLY" -eq 0 ] && "$BIN" node status --require-cluster >/dev/null 2>&1; then
-        if [ -z "$RELEASE_COMMIT" ]; then RELEASE_COMMIT=$(as_invoker git -C "$SCRIPT_DIR" rev-parse HEAD); fi
-        step 'Обновление объявлено кластеру' "$BIN" node update announce "$RELEASE_COMMIT"
-    fi
     UPDATE_OK=1
 }
 
@@ -1014,48 +1004,10 @@ case "$command_name" in
             *) die 'Use install, install -r root@ip [--package FILE] or install --package FILE.' ;;
         esac ;;
     update)
-        if [ "$#" -eq 1 ] && [ "$1" = --check ]; then exec "$BIN" update --check; fi
-        if [ "${1:-}" = --cold ]; then
-            require_root
-            require_cold_stopped
-            if [ "$#" -eq 9 ] && [ "$2" = --coordinator-config ] && [ "$4" = --package ] &&
-                [ "$6" = --revision ] && [ "$8" = --sha256 ]; then
-                config=$(realpath -e -- "$3")
-                package=$(realpath -e -- "$5")
-                [ -f "$config" ] && [ -f "$package" ] || die 'Specify the coordinator configuration and release kit files.'
-                launch_operation update --cold "$7" "$config" "$package" "$9"
-                exit $?
-            fi
-            config=''
-            inventory=''
-            retire_wave=''
-            shift
-            if [ "${1:-}" = --retire-wave ]; then
-                retire_wave=${2:-}
-                require_wave_revision "$retire_wave"
-                shift 2
-            fi
-            case "$#:${1:-}" in
-                0:) ;;
-                2:--coordinator-config)
-                    [ -z "$retire_wave" ] || die 'Only the first coordinator may retire a legacy wave.'
-                    config=$(realpath -e -- "$2")
-                    [ -f "$config" ] || die 'Specify a coordinator configuration file.' ;;
-                2:--cold-inventory)
-                    inventory=$(realpath -e -- "$2")
-                    [ -f "$inventory" ] && [ -r "$inventory" ] || die 'Specify a readable cold migration inventory file.' ;;
-                *) die 'Use update --cold [--coordinator-config FILE | [--retire-wave SHA] [--cold-inventory FILE]].' ;;
-            esac
-            revision=$(cold_checkout_revision)
-            if [ -n "$retire_wave" ]; then
-                [ "$retire_wave" != "$revision" ] || die 'The legacy wave must differ from the cold update revision.'
-                launch_operation update --cold "$revision" '' '' '' "$retire_wave"
-            else
-                launch_operation update --cold "$revision" "$config"
-            fi
-            if [ -n "$inventory" ]; then exec "$BIN" node coordinator migrate "$inventory"; fi
-            exit $?
-        fi
+        case "$#:${1:-}" in
+            0:|1:status|1:check|1:prepare|1:start|1:abort|1:--check|1:--help|1:-h|1:-\?|2:resolve)
+                exec "$BIN" update "$@" ;;
+        esac
         if [ "$#" -eq 3 ] && [ "$1" = --local-only ] && [ "$2" = --package ]; then
             package=$(realpath -e -- "$3")
             [ -f "$package" ] || die 'Укажите файл комплекта PNT.'
@@ -1068,8 +1020,7 @@ case "$command_name" in
             launch_operation update --package "$package"
             exit $?
         fi
-        [ "$#" -eq 0 ] || die 'Use update, update --check, update --cold or update --local-only --package FILE.'
-        exec "$BIN" update ;;
+        die 'Use update status, check, prepare, start, abort, resolve NODE or --local-only --package FILE.' ;;
     _worker) worker "$@" ;;
     _kit-dependencies) [ "$#" -eq 1 ] || die 'Specify a release build directory.'; download_kit_dependencies "$1" ;;
     _worker-current) worker update "$1" "${2:-}" current ;;

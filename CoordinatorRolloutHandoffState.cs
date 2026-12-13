@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 
 namespace Pnt;
@@ -13,7 +14,8 @@ internal sealed record CoordinatorRolloutAuthority(Guid Operation, Guid Operatio
 internal sealed record CoordinatorRolloutHandoffIntent(string Cluster, Guid Operation, Guid PriorAuthority, Guid ProposedAuthority,
     string From, string To);
 internal sealed record CoordinatorRolloutCheckpoint(CoordinatorRolloutHandoffIntent Intent, CoordinatorUpdateOperation Request,
-    CoordinatorRolloutPlan Plan, string Release);
+    CoordinatorRolloutPlan Plan, string Release,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorUpdateHistory? History = null);
 internal sealed record SignedCoordinatorRolloutCheckpoint(CoordinatorRolloutCheckpoint Checkpoint, byte[] Certificate, byte[] Signature);
 internal sealed record CoordinatorRolloutActivation(SignedCoordinatorRolloutCheckpoint Checkpoint, SignedCoordinatorConfiguration Authority);
 internal sealed record CoordinatorRolloutCommitNotice(SignedCoordinatorConfiguration Authority, string CheckpointDigest);
@@ -42,6 +44,11 @@ internal static class CoordinatorRolloutHandoffState
 
     internal static bool Pauses(Store db, Guid operation) => Pending(db)?.Operation == operation;
 
+    internal static void ClearPendingForAbort(Func<string, string?> read, Action<string, object?> write, Guid operation)
+    {
+        if (Deserialize<CoordinatorRolloutHandoffIntent>(read(PendingKey))?.Operation == operation) write(PendingKey, null);
+    }
+
     internal static CoordinatorRolloutActivation? PendingActivation(Store db) =>
         Deserialize<CoordinatorRolloutActivation>(db.Get(ActivationKey));
 
@@ -56,7 +63,7 @@ internal static class CoordinatorRolloutHandoffState
                 throw new UnauthorizedAccessException("Укажите доступного независимого участника текущего состава PNT.");
             if (read(ActivationKey) is not null)
                 throw new IOException("Преемник ещё не подтвердил предыдущую передачу обновления PNT.");
-            if (Deserialize<CoordinatorUpdateOperation>(read(CoordinatorUpdateState.Key)) is not { } request ||
+            if (Deserialize<CoordinatorUpdateOperation>(read(CoordinatorUpdateState.Key)) is not { Phase: CoordinatorUpdateState.Requested, PrepareOnly: false } request ||
                 Deserialize<CoordinatorRolloutPlan>(read(CoordinatorRolloutState.Key)) is not { Phase: CoordinatorRolloutState.Installing } plan ||
                 plan.Id != request.Id || (plan.AuthorityRevision ?? plan.Revision) != expectedAuthority)
                 throw new InvalidOperationException("Для передачи нет действующего плана установки PNT.");
@@ -80,12 +87,13 @@ internal static class CoordinatorRolloutHandoffState
         return true;
     });
 
-    internal static SignedCoordinatorRolloutCheckpoint? Checkpoint(Store db, X509Certificate2 identity, CoordinatorRolloutHandoffIntent intent) =>
+    internal static SignedCoordinatorRolloutCheckpoint? Checkpoint(Store db, X509Certificate2 identity, CoordinatorRolloutHandoffIntent intent,
+        bool includeHistory = false) =>
         db.WriteCoordinatorMetadata<SignedCoordinatorRolloutCheckpoint?>((read, _) =>
         {
             var authority = CoordinatorState.HandoffState(db, identity, read(CoordinatorState.Key)).Configuration;
             RequireSource(read, authority, identity, intent);
-            var checkpoint = CurrentCheckpoint(read, authority, intent);
+            var checkpoint = CurrentCheckpoint(read, authority, intent, includeHistory);
             if (checkpoint is null) return null;
             return new(checkpoint, identity.RawData, CoordinatorMigration.Sign(CheckpointBytes(checkpoint), identity));
         });
@@ -133,7 +141,8 @@ internal static class CoordinatorRolloutHandoffState
             previous.Configuration.Revision == intent.ProposedAuthority && Digest(committed.Checkpoint) == digest)
             return committed;
         RequireSource(read, previous.Configuration, identity, intent);
-        if (CurrentCheckpoint(read, previous.Configuration, intent) is not { } current || Digest(current) != digest)
+        if (CurrentCheckpoint(read, previous.Configuration, intent, checkpoint.Checkpoint.History is not null) is not { } current ||
+            Digest(current) != digest)
             throw new IOException("План обновления изменился после подготовки контрольной точки PNT.");
         var marker = new CoordinatorRolloutAuthority(intent.Operation, current.Plan.Revision, digest);
         var next = CoordinatorState.SignRolloutHandoff(previous, identity, intent.To, intent.ProposedAuthority, marker);
@@ -186,6 +195,7 @@ internal static class CoordinatorRolloutHandoffState
             write(CoordinatorUpdateState.Key, checkpoint.Request);
             write(CoordinatorRolloutState.Key, resumed);
             write(CoordinatorRolloutState.ReleaseKey, new ReleasePin(intent.Operation, checkpoint.Plan.Revision, checkpoint.Release));
+            if (checkpoint.History is { } history) CoordinatorRolloutRuntime.ImportHistory(read, write, history);
             write(acceptedKey, accepted);
             write(stageKey, null);
             return next;
@@ -230,7 +240,7 @@ internal static class CoordinatorRolloutHandoffState
     }
 
     static CoordinatorRolloutCheckpoint? CurrentCheckpoint(Func<string, string?> read, CoordinatorConfiguration authority,
-        CoordinatorRolloutHandoffIntent intent)
+        CoordinatorRolloutHandoffIntent intent, bool includeHistory)
     {
         var request = Deserialize<CoordinatorUpdateOperation>(read(CoordinatorUpdateState.Key));
         var plan = Deserialize<CoordinatorRolloutPlan>(read(CoordinatorRolloutState.Key));
@@ -238,10 +248,13 @@ internal static class CoordinatorRolloutHandoffState
         if (plan is { Phase: CoordinatorRolloutState.Installing, Members: { } members } &&
             members.Any(member => member.Status == CoordinatorRolloutState.Running))
             return null;
-        if (request is null || plan is null || pin is null || pin.Operation != intent.Operation || pin.Revision != plan.Revision ||
-            !ValidData(new(intent, request, plan, pin.Release), authority))
+        if (request is null || plan is null || pin is null || pin.Operation != intent.Operation || pin.Revision != plan.Revision)
             throw new IOException("Нельзя сохранить контрольную точку незавершённой или несовместимой установки PNT.");
-        return new(intent, request, plan, pin.Release);
+        var checkpoint = new CoordinatorRolloutCheckpoint(intent, request, plan, pin.Release,
+            includeHistory ? CoordinatorRolloutRuntime.HandoffHistory(read) : null);
+        if (!ValidData(checkpoint, authority))
+            throw new IOException("Нельзя сохранить контрольную точку незавершённой или несовместимой установки PNT.");
+        return checkpoint;
     }
 
     static bool ValidData(CoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration authority)
@@ -257,7 +270,8 @@ internal static class CoordinatorRolloutHandoffState
             !authority.Members.Any(member => member.Node == intent.To && member.Parent is null) ||
             !authority.Members.Any(member => member.Node == request.RequestedBy) ||
             plan.Members is not { Length: > 0 } || plan.Members.Length != authority.Members.Length ||
-            !CoordinatorRolloutState.CanHandoff(plan))
+            !CoordinatorRolloutState.CanHandoff(plan) ||
+            checkpoint.History is { } history && !CoordinatorRolloutRuntime.ValidHandoffHistory(history))
             return false;
         return plan.Members.Select(member => member.Node).ToHashSet(StringComparer.Ordinal)
             .SetEquals(authority.Members.Select(member => member.Node));

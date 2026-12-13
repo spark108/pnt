@@ -82,48 +82,65 @@ internal static class CoordinatorRolloutState
     }
 
     internal static CoordinatorRolloutPlan Begin(Store db, string local, Guid revision, Guid id, string release,
-        CoordinatorRolloutMember[] members)
-    {
-        CoordinatorRolloutPlan? result = null;
-        db.ChangeCoordinatorRollout(old =>
+        CoordinatorRolloutMember[] members) => db.WriteCoordinatorMetadata((read, write) =>
         {
             var configuration = Authority(db, local, revision).Configuration;
-            RequireRequest(db, id, revision);
+            if (RequireRequest(db, id, revision).PrepareOnly)
+                throw new InvalidOperationException("Подготовка комплектов не разрешает запуск установки PNT.");
             RequireRelease(db, id, revision, release);
-            var current = Read(old);
+            var current = Read(read(Key));
             RequireAvailable(current, id);
             var ordered = FreezeRoster(configuration, db.Nodes(), CoordinatorRevocations.Load(db), members);
             if (current?.Id == id)
             {
                 if (current.Revision != revision || current.Release != release || !SameRoster(current.Members, ordered))
                     throw new InvalidOperationException("Для этой заявки PNT уже сохранён другой план обновления.");
-                result = current;
-                return null;
+                return current;
             }
-            result = new(id, revision, release, 1, Preparing, ordered);
-            return JsonSerializer.Serialize(result, App.Json);
+            var result = new CoordinatorRolloutPlan(id, revision, release, 1, Preparing, ordered);
+            write(Key, result);
+            CoordinatorRolloutRuntime.RecordPreparation(read, write, id, release);
+            return result;
         });
-        return result!;
-    }
 
     internal static bool Save(Store db, string local, CoordinatorRolloutPlan expected, CoordinatorRolloutPlan next)
     {
         if (Same(expected, next)) return false;
-        return db.ChangeCoordinatorRollout(old =>
+        return db.WriteCoordinatorMetadata((read, write) =>
         {
             var authority = Authority(db, local, expected.EffectiveAuthorityRevision);
             if (!BoundToAuthority(expected, authority))
                 throw new UnauthorizedAccessException("Действующие полномочия не относятся к этому плану обновления PNT.");
-            RequireRequest(db, expected.Id, expected.Revision);
-            if (Read(old) is not { } current || !Same(current, expected)) return null;
+            if (Read(read(Key)) is not { } current || !Same(current, expected)) return false;
+            if (RequireRequest(db, expected.Id, expected.Revision, allowAborting: true).Phase == CoordinatorUpdateState.Aborting)
+                return false;
             if (!ValidTransition(current, next, authority.Configuration.Coordinator))
                 throw new InvalidOperationException("Некорректное изменение плана обновления PNT.");
             if (current.Phase == Installing && current.Members.All(member => member.Status != Running) &&
                 next.Members.Any(member => member.Status == Running) && CoordinatorRolloutHandoffState.Pauses(db, current.Id))
-                return null;
-            return JsonSerializer.Serialize(next, App.Json);
+                return false;
+            write(Key, next);
+            if (next.Phase == Ready && current.Phase == Completing)
+                CoordinatorRolloutRuntime.RecordSuccessfulUpdate(read, write, next.Id, next.Release);
+            return true;
         });
     }
+
+    internal static bool FinishAbort(Store db, string local, CoordinatorRolloutPlan expected) => db.WriteCoordinatorMetadata((read, write) =>
+    {
+        var authority = Authority(db, local, expected.EffectiveAuthorityRevision);
+        if (!BoundToAuthority(expected, authority)) throw new UnauthorizedAccessException("Полномочия координатора обновления изменились.");
+        if (Read(read(Key)) is not { } current || !Same(current, expected) ||
+            RequireRequest(db, expected.Id, expected.Revision, allowAborting: true).Phase != CoordinatorUpdateState.Aborting)
+            return false;
+        write(Key, current with
+        {
+            Phase = CoordinatorUpdateState.Aborted,
+            Version = checked(current.Version + 1),
+            Members = current.Members.Select(member => member with { AuditReady = false, Staged = false }).ToArray()
+        });
+        return true;
+    });
 
     internal static CoordinatorRolloutPlan MarkPrepared(CoordinatorRolloutPlan plan, string node, bool auditReady, bool staged)
     {
@@ -244,10 +261,13 @@ internal static class CoordinatorRolloutState
         return proof;
     }
 
-    static void RequireRequest(Store db, Guid id, Guid revision)
+    static CoordinatorUpdateOperation RequireRequest(Store db, Guid id, Guid revision, bool allowAborting = false)
     {
-        if (id == Guid.Empty || CoordinatorUpdateState.Load(db) is not { } request || request.Id != id || request.Revision != revision)
+        if (id == Guid.Empty || CoordinatorUpdateState.Load(db) is not { } request || request.Id != id || request.Revision != revision ||
+            request.Phase is CoordinatorUpdateState.Aborted or CoordinatorUpdateState.Prepared or CoordinatorUpdateState.UpToDate ||
+            request.Phase == CoordinatorUpdateState.Aborting && !allowAborting)
             throw new InvalidOperationException("Заявка на обновление PNT не найдена или устарела.");
+        return request;
     }
 
     static void RequireRelease(Store db, Guid operation, Guid revision, string release)
@@ -259,7 +279,7 @@ internal static class CoordinatorRolloutState
 
     static void RequireAvailable(CoordinatorRolloutPlan? current, Guid operation)
     {
-        if (current is not null && current.Id != operation && current.Phase != Ready)
+        if (current is not null && current.Id != operation && current.Phase is not (Ready or CoordinatorUpdateState.Aborted))
             throw new InvalidOperationException("Предыдущее обновление PNT ещё не завершено.");
     }
 

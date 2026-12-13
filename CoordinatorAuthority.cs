@@ -83,7 +83,7 @@ internal static partial class CoordinatorState
         if (signer != current.Coordinator || own.Id != signer || own.Cert != Certificate.Fingerprint(identity) ||
             CoordinatorRevocations.Contains(db, own))
             throw new UnauthorizedAccessException("Изменять полномочия может только действующий координатор PNT.");
-        if (CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+        if (CoordinatorUpdateState.BlocksClusterChanges(db))
             throw new InvalidOperationException("Сначала завершите действующее обновление PNT.");
         if (current.Sequence >= 2 + MaximumAuthoritySteps)
             throw new InvalidOperationException("Достигнут предел цепочки изменений координатора PNT.");

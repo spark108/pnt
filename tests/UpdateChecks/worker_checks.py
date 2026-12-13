@@ -7,6 +7,15 @@ import unittest
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "pnt.sh"
+SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
+
+
+def shell_path(path):
+    if os.name != "nt":
+        return str(path)
+    return subprocess.check_output(
+        [SHELL, "-c", 'PATH=/usr/bin:$PATH; cygpath -u "$1"', "sh", str(path)], text=True
+    ).strip()
 
 
 def function(script, name, body):
@@ -20,48 +29,65 @@ class WorkerChecks(unittest.TestCase):
     def scenario(self, fail_pull=False, fail_dependencies=False, fail_start=False):
         with tempfile.TemporaryDirectory(prefix="pnt-worker-check-") as directory:
             root = Path(directory)
+            fixture = shell_path(root)
             source, commands = root / "source", root / "commands"
             source.mkdir()
             commands.mkdir()
-            script = SOURCE.read_text()
-            for old, new in (("/opt/pnt", str(root / "app")), ("/usr/local/bin/pnt", str(root / "pnt-link")),
-                             ("/etc/systemd/system/pnt.service", str(root / "pnt.service")),
-                             ("/var/lib/pnt/operations", str(root / "operations")),
-                             ("/run/pnt-maintenance.lock", str(root / "maintenance.lock"))):
-                script = script.replace(old, new)
-            script = function(script, "configure_access", "    :")
-            script = function(script, "save_source_dir", "    :")
+            script = SOURCE.read_text(encoding="utf-8")
+            script, count = re.subn(r"(?m)^require_(access|root)\(\) \{[^\n]+\}$", r"require_\1() { :; }", script)
+            self.assertEqual(count, 2)
+            for old, new in (("/opt/pnt", "app"), ("/usr/local/bin/pnt", "pnt-link"),
+                             ("/etc/systemd/system/pnt.service", "pnt.service"),
+                             ("/var/lib/pnt/operations", "operations"),
+                             ("/run/pnt-maintenance.lock", "maintenance.lock")):
+                script = script.replace(old, f"{fixture}/{new}")
+            for name in ("configure_access", "save_source_dir", "prepare_kernel_devices", "publish_release"):
+                script = function(script, name, "    :")
+            script = function(script, "debian_target", "    echo linux-x64-debian13")
             fresh = function(script, "install_dependencies", '    echo new-dependencies >> "$TRACE"\n    [ "${FAIL_DEPS:-0}" = 0 ]')
             old = function(script, "install_dependencies", '    echo old-dependencies >> "$TRACE"\n    return 77')
-            (source / "pnt.sh").write_text(old)
+            (source / ".git").mkdir()
+            (source / "pnt.csproj").touch()
+            (source / "pnt.sh").write_text(old, encoding="utf-8", newline="\n")
             incoming = root / "incoming.sh"
-            incoming.write_text(fresh)
+            incoming.write_text(fresh, encoding="utf-8", newline="\n")
             (source / "deploy").mkdir()
             (source / "deploy/pnt.service").write_text("updated-unit")
             (root / "pnt.service").write_text("old-unit")
             app = root / "app"
             app.mkdir()
-            binary = '#!/bin/sh\necho "pnt $*" >> "$TRACE"\n[ "$*" != "node status --require-cluster" ]\n'
-            (app / "pnt").write_text(binary)
+            binary = ('#!/bin/sh\necho "pnt $*" >> "$TRACE"\n'
+                      'case "$1:$2" in cache:release-get|node:status) exit 1 ;; esac\n')
+            (app / "pnt").write_text(binary, newline="\n")
             (app / "pnt").chmod(0o755)
             stubs = {
                 "git": '#!/bin/sh\ncase "$3" in\n rev-parse) printf "%s\\n" "$2" ;;\n symbolic-ref) echo master ;;\n pull) echo pull >> "$TRACE"; [ "$FAIL_PULL" = 0 ] || exit 42; cp "$INCOMING" "$2/pnt.sh" ;;\nesac\n',
                 "systemctl": '#!/bin/sh\necho "systemctl $*" >> "$TRACE"\nif [ "$FAIL_START" = 1 ] && [ "$1" = start ] && grep -q "# rebuilt" "$OLD_BIN"; then exit 50; fi\n',
                 "sleep": '#!/bin/sh\nexit 0\n',
+                "flock": '#!/bin/sh\nexit 0\n',
+                "cc": '#!/bin/sh\nexit 0\n',
                 "dotnet": '#!/bin/sh\necho build >> "$TRACE"\nwhile [ "$#" -gt 0 ]; do\n if [ "$1" = -o ]; then shift; mkdir -p "$1"; cp "$OLD_BIN" "$1/pnt"; echo "# rebuilt" >> "$1/pnt"; exit 0; fi\n shift\ndone\nexit 1\n'
             }
+            if os.name == "nt":
+                stubs["install"] = ('#!/bin/sh\nif [ "$1" = -d ]; then shift 3; mkdir -p "$@"; '
+                                    'else shift 2; cp "$1" "$2"; fi\n')
             for name, content in stubs.items():
                 path = commands / name
-                path.write_text(content)
+                path.write_text(content, newline="\n")
                 path.chmod(0o755)
             trace = root / "trace"
-            env = dict(os.environ, PATH=str(commands) + ":" + os.environ["PATH"], TRACE=str(trace), INCOMING=str(incoming),
-                       OLD_BIN=str(app / "pnt"), FAIL_PULL=str(int(fail_pull)), FAIL_DEPS=str(int(fail_dependencies)), FAIL_START=str(int(fail_start)))
-            result = subprocess.run(["/bin/sh", str(source / "pnt.sh"), "_worker", "update", "test-event", "a" * 32], env=env, timeout=15)
+            env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", INCOMING=f"{fixture}/incoming.sh",
+                       OLD_BIN=f"{fixture}/app/pnt", PNT_INVOKER="root", FAIL_PULL=str(int(fail_pull)),
+                       FAIL_DEPS=str(int(fail_dependencies)), FAIL_START=str(int(fail_start)))
+            result = subprocess.run(
+                [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
+                 "sh", f"{fixture}/source/pnt.sh", "_worker", "update", "test-event"], env=env, timeout=30,
+            )
+            log = (root / "operations/test-event.log").read_text(encoding="utf-8")
             events = trace.read_text().splitlines()
             code = (root / "operations/test-event.result").read_text().strip()
             self.assertEqual(str(result.returncode), code)
-            self.assertEqual(events.count("pull"), 1)
+            self.assertEqual(events.count("pull"), 1, log)
             self.assertNotIn("old-dependencies", events)
             if fail_pull:
                 self.assertNotEqual(result.returncode, 0)
@@ -71,7 +97,7 @@ class WorkerChecks(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("new-dependencies", events)
                 self.assertNotIn("build", events)
-                self.assertIn("systemctl start pnt.service", events)
+                self.assertNotIn("systemctl stop pnt.service", events)
                 self.assertEqual((app / "pnt").read_text(), binary)
             elif fail_start:
                 self.assertNotEqual(result.returncode, 0)
@@ -79,15 +105,14 @@ class WorkerChecks(unittest.TestCase):
                 self.assertEqual((root / "pnt.service").read_text(), "old-unit")
                 self.assertEqual(events.count("systemctl start pnt.service"), 2)
             else:
-                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 0, log)
                 self.assertLess(events.index("pull"), events.index("systemctl stop pnt.service"))
                 self.assertLess(events.index("new-dependencies"), events.index("build"))
-                self.assertIn("pnt node update applied " + "a" * 32, events)
-                self.assertNotIn("announce", "\n".join(events))
+                self.assertFalse(any(re.search(r"\bupdate (applied|announce)\b", event) for event in events))
                 self.assertIn("# rebuilt", (app / "pnt").read_text())
                 self.assertEqual((root / "pnt.service").read_text(), "updated-unit")
 
-    def test_updated_worker_installs_dependencies_and_preserves_event(self):
+    def test_updated_worker_installs_dependencies_without_legacy_notifications(self):
         self.scenario()
 
     def test_failed_pull_does_not_stop_service(self):

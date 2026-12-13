@@ -1,11 +1,13 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal sealed record CoordinatorRolloutHandoffCheck(string Cluster, Guid Authority, string Coordinator, string Node,
     Guid Operation, Guid Revision, string Release, string Target, string Digest, string Status, Guid? Grant,
     int FailedAttempts, string Challenge);
-internal sealed record SignedCoordinatorRolloutHandoffCheck(CoordinatorRolloutHandoffCheck Check, byte[] Certificate, byte[] Signature);
+internal sealed record SignedCoordinatorRolloutHandoffCheck(CoordinatorRolloutHandoffCheck Check, byte[] Certificate, byte[] Signature,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] byte[]? HistorySupport = null);
 
 internal sealed partial class CoordinatorTopology
 {
@@ -30,7 +32,7 @@ internal sealed partial class CoordinatorTopology
 
             await CheckHandoffFiles(check, storage, components, token);
             var signed = new SignedCoordinatorRolloutHandoffCheck(check, identity.RawData,
-                CoordinatorMigration.Sign(CheckBytes(check), identity));
+                CoordinatorMigration.Sign(CheckBytes(check), identity), CoordinatorMigration.Sign(HistoryCapabilityBytes(check), identity));
             return new Message(RolloutCheckReply, Id: self, RequestId: request.RequestId,
                 StoreData: JsonSerializer.SerializeToElement(signed, App.Json));
         }
@@ -109,7 +111,11 @@ internal sealed partial class CoordinatorTopology
         }
         if (CoordinatorRolloutHandoffState.Checkpoint(db, identity, intent) is not { } checkpoint) return;
 
-        await RequireHandoffPeers(checkpoint.Checkpoint, state, storage, components, routing, token);
+        if (await RequireHandoffPeers(checkpoint.Checkpoint, state, storage, components, routing, token))
+        {
+            if (CoordinatorRolloutHandoffState.Checkpoint(db, identity, intent, includeHistory: true) is not { } withHistory) return;
+            checkpoint = withHistory;
+        }
         var successor = state.Members.Single(member => member.Node == intent.To);
         var staged = await ConfirmReceipt(successor, RolloutStageRequest, checkpoint, intent,
             CoordinatorRolloutHandoffState.Digest(checkpoint), "staged", routing, token);
@@ -172,7 +178,7 @@ internal sealed partial class CoordinatorTopology
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
-    async Task RequireHandoffPeers(CoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration state,
+    async Task<bool> RequireHandoffPeers(CoordinatorRolloutCheckpoint checkpoint, CoordinatorConfiguration state,
         StorageControl storage, ComponentCache components, RouteTransport routing, CancellationToken token)
     {
         using var parallel = new SemaphoreSlim(8);
@@ -190,25 +196,28 @@ internal sealed partial class CoordinatorTopology
                     if (node.Node == self)
                     {
                         await CheckHandoffFiles(check, storage, components, token);
-                        return (node.Node, Error: (string?)null);
+                        return (node.Node, History: true, Error: (string?)null);
                     }
                     var reply = await SendHandoff(node, RolloutCheckRequest, check, routing, token);
                     if (reply.Type != RolloutCheckReply ||
                         reply.StoreData?.Deserialize<SignedCoordinatorRolloutHandoffCheck>(App.Json) is not { } proof || proof.Check != check ||
                         !CoordinatorMigration.Verify(CheckBytes(check), node.Node, node.Fingerprint, proof.Certificate, proof.Signature))
                         throw new IOException("Узел не подтвердил точные параметры проверенного комплекта.");
-                    return (node.Node, Error: (string?)null);
+                    var history = node.Node == checkpoint.Intent.To && proof.HistorySupport is { } signature &&
+                        CoordinatorMigration.Verify(HistoryCapabilityBytes(check), node.Node, node.Fingerprint, proof.Certificate, signature);
+                    return (node.Node, History: history, Error: (string?)null);
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && error is IOException or InvalidDataException or TimeoutException
                     or UnauthorizedAccessException or OperationCanceledException or System.Net.Sockets.SocketException or
                     System.Security.Authentication.AuthenticationException or JsonException)
-                { return (node.Node, Error: error.GetBaseException().Message); }
+                { return (node.Node, History: false, Error: error.GetBaseException().Message); }
             }
             finally { parallel.Release(); }
         }));
         var missing = checkedNodes.Where(result => result.Error is not null).ToArray();
         if (missing.Length != 0)
             throw new IOException($"Проверку передачи ещё не подтвердили {missing.Length} узлов. {string.Join(" | ", missing.Take(4).Select(result => $"{result.Node} {result.Error}"))}");
+        return checkedNodes.Single(node => node.Node == checkpoint.Intent.To).History;
     }
 
     async Task CheckHandoffFiles(CoordinatorRolloutHandoffCheck check, StorageControl storage, ComponentCache components, CancellationToken token)
@@ -239,4 +248,7 @@ internal sealed partial class CoordinatorTopology
 
     static byte[] CheckBytes(CoordinatorRolloutHandoffCheck check) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-handoff-check-v1", Check = check }, App.Json);
+
+    static byte[] HistoryCapabilityBytes(CoordinatorRolloutHandoffCheck check) =>
+        JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-history-capability-v1", Check = check }, App.Json);
 }

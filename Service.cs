@@ -63,6 +63,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
     readonly FtpGateway ftp = new(db, cert);
     readonly RouteTransport routing = new(db, cert, controlPort);
     readonly NodeVersionLookup nodeVersions = new(db, cert);
+    readonly CoordinatorUpdateControl updateControl = new(db, cert);
 
     public async Task Run()
     {
@@ -201,7 +202,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (request.Type is LocalStore.RequestType or NodeVersionLookup.LocalRequest or TapControl.RestartRequest or ProxyControl.Local or StorageControl.Request or
             CoordinatorNodeOperations.LocalRequest or
             StorageControl.DistributionRequest or CoordinatorMigration.FinishRequest or CoordinatorMigration.VerifyRequest or
-            CoordinatorMigration.UpdateLocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
+            CoordinatorUpdateControl.LocalRequest or CoordinatorRolloutRuntime.ResolveRequest or CoordinatorColdMigration.Request or
             CoordinatorTopology.TransferRequest or CoordinatorTopology.LocalPriorityRequest or CoordinatorTopology.LocalPlacementRequest or CoordinatorTopology.LocalRelayRequest or
             CoordinatorTapRequest.Local or CoordinatorTickets.LocalResolve or CoordinatorTopology.RolloutCancelRequest or CoordinatorAdministration.PinRequest or
             CoordinatorAdministration.RevokeRequest or CoordinatorAdministration.RecoveryRequest or CoordinatorAdministration.RemoveRequest or
@@ -214,6 +215,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 await LocalStore.Serve(db, peer.Stream, request, stop.Token);
             else if (request.Type == NodeVersionLookup.LocalRequest)
                 await Peer.Send(peer.Stream, await nodeVersions.ResolveLocal(request, Migration?.Current?.Configuration, routing, stop.Token), stop.Token);
+            else if (request.Type == CoordinatorUpdateControl.LocalRequest)
+                await Peer.Send(peer.Stream, await updateControl.Local(request, Storage, routing, stop.Token), stop.Token);
             else if (request.Type == CoordinatorNodeOperations.LocalRequest)
             {
                 var needsAdministrator = CoordinatorNodeOperations.RequiresLocalAdministrator(request.Name);
@@ -346,23 +349,6 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 }
                 catch (Exception e) when (!stop.IsCancellationRequested) { error = e.GetBaseException().Message; }
                 await Peer.Send(peer.Stream, new Message(request.Type, Error: error), stop.Token);
-            }
-            else if (request.Type == CoordinatorMigration.UpdateLocalRequest)
-            {
-                Message reply;
-                try
-                {
-                    if (Storage?.HasLocalAuthority(request.Secret) != true)
-                        throw new UnauthorizedAccessException("Заявка на обновление требует локальных прав администратора PNT.");
-                    if (Migration is null) throw new IOException("Координатор PNT не назначен.");
-                    var operation = await Migration.SubmitUpdate(routing, stop.Token);
-                    reply = new Message(request.Type, StoreData: JsonSerializer.SerializeToElement(operation, App.Json));
-                }
-                catch (Exception e) when (!stop.IsCancellationRequested)
-                {
-                    reply = new Message(request.Type, Error: e.GetBaseException().Message);
-                }
-                await Peer.Send(peer.Stream, reply, stop.Token);
             }
             else if (request.Type == CoordinatorMigration.FinishRequest)
             {
@@ -582,9 +568,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     ? await rollout.Receive(request, Migration?.Current, Storage, components, stop.Token)
                     : new Message("error", Error: "Штатное обновление координатором недоступно.", RequestId: request.RequestId), stop.Token);
                 break;
-            case CoordinatorMigration.UpdateRequest:
-                await Peer.Send(stream, Migration?.ReceiveUpdate(request) ??
-                    new Message("error", Error: "Координатор PNT не назначен.", RequestId: request.RequestId), stop.Token);
+            case CoordinatorUpdateControl.RemoteRequest:
+                await Peer.Send(stream, await updateControl.Receive(request, stop.Token), stop.Token);
                 break;
             case CoordinatorMigration.ProbeRequest:
                 await Peer.Send(stream, Migration?.Probe(request, Storage) ??
@@ -778,7 +763,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or NodeDeviceRequest or
                 CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
-                ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
+                ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorUpdateControl.RemoteRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
                 CoordinatorSettingsRouting.Request or CoordinatorTopology.PartitionSettingsRequest or CoordinatorTopology.PartitionSettingsReport or
                 CoordinatorTickets.RemoteList or CoordinatorTickets.RemoteResolve or CoordinatorTopology.EditRequest or

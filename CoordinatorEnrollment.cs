@@ -129,7 +129,7 @@ internal static class CoordinatorEnrollment
             CoordinatorRevocations.Contains(db, self) || !config.Members.Any(member => member.Node == id && member.Fingerprint == fingerprint))
             throw new UnauthorizedAccessException("Подписанную заявку может обслужить только действующий координатор PNT.");
         if (!CoordinatorRolloutRuntime.CanRecoverCoordinator(db) ||
-            CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready })
+            CoordinatorUpdateState.BlocksClusterChanges(db))
             throw new InvalidOperationException("Приём узлов приостановлен до завершения обновления PNT.");
         return state;
     }

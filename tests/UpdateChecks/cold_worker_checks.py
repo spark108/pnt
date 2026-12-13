@@ -7,24 +7,15 @@ import tarfile
 import tempfile
 import unittest
 
-from worker_checks import SOURCE, function
+from worker_checks import SHELL, SOURCE, function, shell_path
 
 
 REVISION = "b" * 40
 LEGACY_WAVE = "a" * 40
-SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
-
-
-def shell_path(path):
-    if os.name != "nt":
-        return str(path)
-    return subprocess.check_output(
-        [SHELL, "-c", 'PATH=/usr/bin:$PATH; cygpath -u "$1"', "sh", str(path)], text=True
-    ).strip()
 
 
 class ColdWorkerChecks(unittest.TestCase):
-    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure="", inventory=False,
+    def run_worker(self, *, active=False, follower=False, package=False, bootstrap="prepared", failure="", public=False,
                    retire_wave=None, rejected=None):
         with tempfile.TemporaryDirectory(prefix="pnt-cold-worker-") as directory:
             root = Path(directory)
@@ -47,7 +38,6 @@ class ColdWorkerChecks(unittest.TestCase):
             for name in ("runtime_packages", "runtime_installed"):
                 script = function(script, name, "    :")
             script = function(script, "debian_target", "    echo linux-x64-debian13")
-            script = function(script, "launch_operation", '    action=$1; shift\n    /bin/sh "$SCRIPT_DIR/pnt.sh" _worker "$action" cold-test "$@"')
             script = function(script, "publish_source", """
     [ "$1" = "$REVISION" ] && [ -f "$SCRIPT_DIR/deploy/pnt.service" ] || return 1
     mkdir -p "$TEMP_DIR/build"
@@ -57,7 +47,6 @@ class ColdWorkerChecks(unittest.TestCase):
             (root / "source-tree/deploy/pnt.service").write_text("new unit")
             (root / "unit").write_text("old unit")
             (root / "configuration").write_text("signed configuration")
-            (root / "inventory").write_text("fixture inventory")
             (root / "active").write_text("active" if active else "inactive")
 
             def executable(relative, body):
@@ -127,10 +116,6 @@ echo "unexpected old $*" >> "$TRACE"; exit 48
             executable("candidate", """
 if [ "$1" = --version ]; then echo "1.1.0+$REVISION"; exit 0; fi
 echo "candidate $*" >> "$TRACE"
-if [ "$1:$2:$3" = node:coordinator:migrate ]; then
-    [ "$4" = "$FIXTURE/inventory" ] || exit 96
-    exit 63
-fi
 [ "$1" = _coordinator-bootstrap ] || exit 49
 case "$2" in
     verify) [ "$3" = "$REVISION" ] && [ "$FAILURE" != verify ] ;;
@@ -155,7 +140,9 @@ esac
             original = (root / "app/pnt").read_bytes()
             staged = (root / "candidate").read_bytes()
             arguments = ["--cold", REVISION]
-            if follower:
+            if retire_wave is not None:
+                arguments.extend((f"{fixture}/configuration" if follower else "", "", "", retire_wave))
+            elif follower:
                 arguments.append(f"{fixture}/configuration")
             if package:
                 (root / "revision").write_text(REVISION)
@@ -172,16 +159,7 @@ esac
                 arguments.extend((f"{fixture}/package.tar.gz", digest))
             env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", PNT_INVOKER="root",
                        REVISION=REVISION, BOOTSTRAP=bootstrap, FAILURE=failure, RETIRE_WAVE=retire_wave or "")
-            if inventory or retire_wave is not None:
-                action = ["update", "--cold"]
-                if retire_wave is not None:
-                    action.extend(("--retire-wave", retire_wave))
-                if inventory:
-                    action.extend(("--cold-inventory", f"{fixture}/inventory"))
-                if follower:
-                    action.extend(("--coordinator-config", f"{fixture}/configuration"))
-            else:
-                action = ["_worker", "update", "cold-test", *arguments]
+            action = ["update", "--cold"] if public else ["_worker", "update", "cold-test", *arguments]
             result = subprocess.run(
                 [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
                  "sh", f"{fixture}/source/pnt.sh", *action],
@@ -197,7 +175,7 @@ esac
             self.assertTrue(log_path.exists(), result.stdout + result.stderr)
             log = log_path.read_text(encoding="utf-8")
             worker_code = int((root / "operations/cold-test.result").read_text())
-            self.assertEqual(worker_code, 0 if inventory else result.returncode, log)
+            self.assertEqual(worker_code, result.returncode, log)
             events = (root / "trace").read_text().splitlines()
             self.assertFalse(any("unexpected" in event or "update announce" in event for event in events), events)
             installed = (root / "app/pnt").read_bytes()
@@ -227,7 +205,7 @@ esac
                 else:
                     self.assertIn("systemctl stop pnt.service", events)
             else:
-                self.assertEqual(result.returncode, 63 if inventory else 0, log)
+                self.assertEqual(result.returncode, 0, log)
                 self.assertEqual(installed, staged)
                 self.assertEqual((root / "unit").read_text(), "new unit")
                 startup = events.index("systemctl start pnt.service")
@@ -247,9 +225,6 @@ esac
                 self.assertLess(events.index(prepare_event), startup)
                 verified = events.index(f"candidate _coordinator-bootstrap verify {REVISION}")
                 self.assertLess(startup, verified)
-                if inventory:
-                    self.assertLess(verified, events.index(f"candidate node coordinator migrate {fixture}/inventory"))
-                    self.assertFalse(any("rollback" in event for event in events))
             if not failure or failure == "reload":
                 self.assertFalse(recovery)
 
@@ -259,16 +234,14 @@ esac
     def test_coordinator_prepared_before_start_and_verified_after(self):
         self.run_worker()
 
-    def test_inventory_submission_failure_preserves_activated_coordinator(self):
-        self.run_worker(inventory=True)
+    def test_public_cold_update_is_unavailable(self):
+        self.run_worker(public=True, rejected="Use update status, check, prepare, start, abort, resolve NODE")
 
     def test_passes_exact_legacy_sha_to_first_coordinator(self):
-        for inventory in (False, True):
-            with self.subTest(inventory=inventory):
-                self.run_worker(retire_wave=LEGACY_WAVE, inventory=inventory)
+        self.run_worker(retire_wave=LEGACY_WAVE)
 
     def test_rejects_invalid_legacy_sha_before_launch(self):
-        for invalid in ("", LEGACY_WAVE[:7], LEGACY_WAVE[:-1] + "g", LEGACY_WAVE.upper()):
+        for invalid in (LEGACY_WAVE[:7], LEGACY_WAVE[:-1] + "g", LEGACY_WAVE.upper()):
             with self.subTest(invalid=invalid):
                 self.run_worker(retire_wave=invalid, rejected="full lowercase Git SHA")
         self.run_worker(retire_wave=REVISION, rejected="must differ from the cold update revision")

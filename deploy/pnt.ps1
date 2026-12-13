@@ -143,7 +143,7 @@ try {
     . (Join-Path $PSScriptRoot 'access.ps1')
     if($Action -eq 'repair'){
         Repair-PntAccess -DataPath (Join-Path $root 'data')
-        Write-Output 'PNT data permissions repaired. Database and certificates preserved. Run pnt.bat update next.'
+        Write-Output 'PNT data permissions repaired. Database and certificates preserved. Run pnt.bat update status to check the cluster.'
         exit 0
     }
     if($Action -in @('start','stop','restart')){
@@ -383,11 +383,6 @@ try {
         if(-not $LocalOnly -and (!$kit -or $Action -eq 'install') -and $releaseRevision -match '^[a-f0-9]{40}$'){
             try{Native $exe -Arguments @('cache','release-publish',$releaseRevision,$rid,$exe,$source)}
             catch{Write-Output ("PNT release could not be cached: " + $_.Exception.Message)}
-        }
-        if($Action -eq 'update'){
-            if($EventId){Native $exe -Arguments @('node','update','applied',$EventId)}elseif(-not $LocalOnly){
-                if((Cluster-Available) -and $releaseRevision -match '^[a-f0-9]{40}$'){Native $exe -Arguments @('node','update','announce',$releaseRevision)}
-            }
         }
         $success=$true;Begin-Stage 'Operation completed' 100;Stage 'Operation completed'
     }finally{

@@ -27,7 +27,7 @@ internal static class CoordinatorPartitionSettings
         if (CoordinatorPartitionState.Load(db) is not { Observation: { } observation } proof ||
             CoordinatorState.LoadConfiguration(db) is not { Mode: CoordinatorState.Ready, SettingsHash: not null } authority ||
             authority.Revision != observation.Revision || !CoordinatorRolloutRuntime.CanRecoverCoordinator(db) || db.Get("left") == "1" ||
-            CoordinatorUpdateState.Load(db) is { Phase: not CoordinatorRolloutState.Ready } ||
+            CoordinatorUpdateState.BlocksClusterChanges(db) ||
             db.Self() is not { Removed: false } local || local.Id != observation.Observer || CoordinatorRevocations.Contains(db, local) ||
             !authority.Members.Any(member => member.Node == local.Id && member.Fingerprint == local.Cert) ||
             authority.Members.FirstOrDefault(member => member.Node == observation.Candidate) is not { } candidate ||

@@ -24,6 +24,20 @@ static partial class CoordinatorChecks
         var ready = CoordinatorState.Complete(owner, first, audit.Configuration.Revision);
         Require(CoordinatorState.Accept(receiver, ready), "Successor did not establish the immutable baseline");
         var revision = ready.Configuration.Revision;
+        var canceledOperation = CoordinatorUpdateState.Accept(owner, oldId, revision, Guid.NewGuid(), oldId);
+        CoordinatorRolloutState.PinRelease(owner, oldId, revision, canceledOperation.Id, release);
+        var canceledPlan = CoordinatorRolloutState.Begin(owner, oldId, revision, canceledOperation.Id, release,
+            [new(oldId, target, digest), new(newId, target, digest)]);
+        foreach (var node in canceledPlan.Members.Select(member => member.Node))
+        {
+            var staged = CoordinatorRolloutState.MarkPrepared(canceledPlan, node, true, true);
+            Require(CoordinatorRolloutState.Save(owner, oldId, canceledPlan, staged), "Failed to stage the cancellable handoff");
+            canceledPlan = staged;
+        }
+        CoordinatorRolloutHandoffState.Request(owner, first, revision, newId);
+        Require(CoordinatorUpdateState.Abort(owner, oldId, revision, canceledOperation.Id) &&
+            CoordinatorRolloutHandoffState.Pending(owner) is null && CoordinatorRolloutState.FinishAbort(owner, oldId, canceledPlan),
+            "An uncommitted handoff prevented cancellation before the first installation");
         var operation = CoordinatorUpdateState.Accept(owner, oldId, revision, Guid.NewGuid(), oldId);
         CoordinatorRolloutState.PinRelease(owner, oldId, revision, operation.Id, release);
         var plan = CoordinatorRolloutState.Begin(owner, oldId, revision, operation.Id, release,
@@ -52,10 +66,17 @@ static partial class CoordinatorChecks
         var service = new Service(receiver, successor, 0) { Migration = migrating, Topology = new(receiver, successor) };
         try
         {
-            var snapshot = CoordinatorRolloutHandoffState.Checkpoint(owner, first, intent)!;
+            var legacySnapshot = CoordinatorRolloutHandoffState.Checkpoint(owner, first, intent)!;
+            var snapshot = CoordinatorRolloutHandoffState.Checkpoint(owner, first, intent, includeHistory: true)!;
+            Require(legacySnapshot.Checkpoint.History is null &&
+                snapshot.Checkpoint.History?.LastPrepared is { } prior && prior.Operation == operation.Id && prior.Release == release,
+                "Handoff history was omitted for the capable successor or sent to a legacy successor");
             var hash = CoordinatorRolloutHandoffState.Digest(snapshot);
             Message Wire<T>(string type, T body) => new(type, Id: oldId, Target: newId,
                 Secret: Guid.NewGuid().ToString("N"), StoreData: JsonSerializer.SerializeToElement(body, App.Json));
+            var tampered = snapshot with { Checkpoint = snapshot.Checkpoint with { History = null } };
+            var forgedHistory = await ProbeThroughLoopback(service, first, successor, Wire(CoordinatorTopology.RolloutStageRequest, tampered));
+            Require(forgedHistory.Error is not null, "The successor accepted a checkpoint with tampered update history");
             var stage = Wire(CoordinatorTopology.RolloutStageRequest, snapshot);
             var reply = await ProbeThroughLoopback(service, first, successor, stage);
             var staged = reply.StoreData?.Deserialize<SignedCoordinatorRolloutHandoffReceipt>(App.Json);
@@ -89,6 +110,7 @@ static partial class CoordinatorChecks
                 active.Revision == revision && active.EffectiveAuthorityRevision == intent.ProposedAuthority &&
                 active.Members.SequenceEqual(plan.Members) && CoordinatorRolloutState.PinnedRelease(receiver, operation.Id) == release &&
                 CoordinatorUpdateState.Load(receiver)?.Created == operation.Created &&
+                CoordinatorRolloutRuntime.History(receiver).LastPrepared == snapshot.Checkpoint.History?.LastPrepared &&
                 CoordinatorRolloutRuntime.IsPreparedForHandoff(receiver, active, newId),
                 "The successor did not inherit the exact rollout, package pin, prior attempts and audit lease");
             var next = CoordinatorRolloutState.GrantNext(active, newId);

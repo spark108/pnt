@@ -4,17 +4,67 @@ namespace Pnt;
 
 internal sealed record CoordinatorRolloutProgress(Guid Operation, string Detail);
 internal sealed record CoordinatorRolloutTicket(Guid Operation, string Release, CoordinatorRolloutMember[] Conflicts);
+internal sealed record CoordinatorRolloutPackageProgress(string Platform, string State, string? Sha256, string? Error);
+internal sealed record CoordinatorRolloutParticipantProgress(string Node, string? Platform, string? Installed, string? Error);
+internal sealed record CoordinatorRolloutArtifactProgress(Guid Operation, string Release, CoordinatorRolloutPackageProgress[] Packages,
+    CoordinatorRolloutParticipantProgress[] Participants);
+internal sealed record CoordinatorUpdateMilestone(Guid Operation, string Release, long At);
+internal sealed record CoordinatorUpdateIssue(Guid Operation, long At, string Stage, string Message);
+internal sealed record CoordinatorUpdateHistory(CoordinatorUpdateMilestone? LastPrepared, CoordinatorUpdateMilestone? LastUpdated,
+    CoordinatorUpdateIssue[] Errors);
 
 internal sealed partial class CoordinatorRolloutRuntime
 {
     const string ProgressKey = "coordinator:rollout-progress";
     const string TicketKey = "coordinator:rollout-ticket";
+    const string ArtifactsKey = "coordinator:rollout-artifacts";
+    const string HistoryKey = "coordinator:rollout-history";
 
     internal static CoordinatorRolloutProgress? Progress(Store db) =>
         db.Get(ProgressKey) is { } value ? JsonSerializer.Deserialize<CoordinatorRolloutProgress>(value, App.Json) : null;
 
     internal static CoordinatorRolloutTicket? Ticket(Store db) =>
         db.Get(TicketKey) is { } value ? JsonSerializer.Deserialize<CoordinatorRolloutTicket>(value, App.Json) : null;
+    internal static CoordinatorRolloutArtifactProgress? Artifacts(Store db) =>
+        db.Get(ArtifactsKey) is { } value ? JsonSerializer.Deserialize<CoordinatorRolloutArtifactProgress>(value, App.Json) : null;
+
+    internal static CoordinatorUpdateHistory History(Store db) => ReadHistory(db.Get(HistoryKey));
+
+    static CoordinatorUpdateHistory ReadHistory(string? value) => value is null ? new(null, null, []) :
+        JsonSerializer.Deserialize<CoordinatorUpdateHistory>(value, App.Json) ?? new(null, null, []);
+
+    internal static void RecordPreparation(Func<string, string?> read, Action<string, object?> write, Guid operation, string release) =>
+        write(HistoryKey, ReadHistory(read(HistoryKey)) with { LastPrepared = new(operation, release, App.Now) });
+
+    internal static void RecordSuccessfulUpdate(Func<string, string?> read, Action<string, object?> write, Guid operation, string release) =>
+        write(HistoryKey, ReadHistory(read(HistoryKey)) with { LastUpdated = new(operation, release, App.Now) });
+
+    internal static CoordinatorUpdateHistory? HandoffHistory(Func<string, string?> read)
+    {
+        var history = ReadHistory(read(HistoryKey));
+        return history.LastPrepared is null && history.LastUpdated is null && history.Errors.Length == 0 ? null : history;
+    }
+
+    internal static bool ValidHandoffHistory(CoordinatorUpdateHistory history) =>
+        ValidMilestone(history.LastPrepared) && ValidMilestone(history.LastUpdated) && history.Errors is { Length: <= 24 } &&
+        history.Errors.All(error => error is not null && error.Operation != Guid.Empty && ValidTimestamp(error.At) &&
+            error.Stage is { Length: > 0 and <= 600 } && error.Message is { Length: > 0 and <= 600 });
+
+    static bool ValidMilestone(CoordinatorUpdateMilestone? value) => value is null ||
+        value.Operation != Guid.Empty && UpdateRollout.Revision(value.Release) && ValidTimestamp(value.At);
+
+    static bool ValidTimestamp(long time) => time is > 0 and <= 253_402_300_799_999;
+
+    internal static void ImportHistory(Func<string, string?> read, Action<string, object?> write, CoordinatorUpdateHistory incoming)
+    {
+        var previous = ReadHistory(read(HistoryKey));
+        static CoordinatorUpdateMilestone? Latest(CoordinatorUpdateMilestone? first, CoordinatorUpdateMilestone? second) =>
+            first is not null && (second is null || first.At > second.At) ? first : second;
+        var errors = incoming.Errors.Concat(previous.Errors).OrderByDescending(error => error.At)
+            .DistinctBy(error => (error.Operation, error.Stage, error.Message)).Take(24).ToArray();
+        write(HistoryKey, new CoordinatorUpdateHistory(Latest(previous.LastPrepared, incoming.LastPrepared),
+            Latest(previous.LastUpdated, incoming.LastUpdated), errors));
+    }
 
     internal async Task Resolve(string target, CoordinatorMigration migration, StorageControl storage,
         ComponentCache components, RouteTransport routing, CancellationToken token)
@@ -52,17 +102,24 @@ internal sealed partial class CoordinatorRolloutRuntime
                     if (migration.Current is { Configuration: { Mode: CoordinatorState.Ready } state } authority &&
                         state.Coordinator == self && migration.SystemWrites &&
                         CoordinatorUpdateState.Load(db) is { } pending &&
-                        pending.Phase is not (CoordinatorRolloutState.Ready or CoordinatorRolloutState.AuditAdministrator) &&
+                        !CoordinatorUpdateState.Terminal(pending.Phase) &&
                         CanRun(pending, authority, CoordinatorRolloutState.Load(db)))
                     {
                         operation = pending;
-                        await Work(pending, state, storage, components, routing, token);
+                        if (pending.Phase is CoordinatorUpdateState.Requested or CoordinatorRolloutState.Preparing)
+                            await WorkUntilCanceled(pending, state, storage, components, routing, token);
+                        else await Work(pending, state, storage, components, routing, token);
                     }
                 }
                 catch (Exception error) when (!token.IsCancellationRequested)
                 {
                     delay = TimeSpan.FromSeconds(30);
-                    if (operation is not null) Report(operation.Id, error.GetBaseException().Message);
+                    if (operation is not null)
+                    {
+                        var message = error.GetBaseException().Message;
+                        RecordIssue(operation.Id, operation.Phase, message);
+                        Report(operation.Id, message);
+                    }
                     else Console.Error.WriteLine("pnt: update state: " + error.GetBaseException().Message);
                 }
                 await Task.Delay(delay, token);
@@ -75,6 +132,35 @@ internal sealed partial class CoordinatorRolloutRuntime
         CoordinatorRolloutPlan? plan) => plan?.Id == operation.Id
         ? plan.Revision == operation.Revision && CoordinatorRolloutState.BoundToAuthority(plan, authority)
         : operation.Revision == authority.Configuration.Revision;
+
+    async Task WorkUntilCanceled(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
+        ComponentCache components, RouteTransport routing, CancellationToken token)
+    {
+        using var working = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var monitor = WatchAbort(operation.Id, working);
+        try { await Work(operation, state, storage, components, routing, working.Token); }
+        catch (OperationCanceledException) when (working.IsCancellationRequested && !token.IsCancellationRequested) { }
+        finally
+        {
+            working.Cancel();
+            await monitor;
+        }
+    }
+
+    async Task WatchAbort(Guid operation, CancellationTokenSource working)
+    {
+        try
+        {
+            while (!working.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), working.Token);
+                if (CoordinatorUpdateState.Load(db) is { } current && current.Id == operation &&
+                    current.Phase is not (CoordinatorUpdateState.Aborting or CoordinatorUpdateState.Aborted)) continue;
+                working.Cancel();
+            }
+        }
+        catch (OperationCanceledException) when (working.IsCancellationRequested) { }
+    }
 
     async Task Work(CoordinatorUpdateOperation operation, CoordinatorConfiguration state, StorageControl storage,
         ComponentCache components, RouteTransport routing, CancellationToken token)
@@ -89,7 +175,9 @@ internal sealed partial class CoordinatorRolloutRuntime
             bool administrator = false, bool restricted = false) =>
             Observe(Command(operation, state, member.Node, verb, plan.Release, member.Target, member.Sha256,
                 member.Grant, administrator, restricted, member.FailedAttempts + 1), state, storage, components, routing, token);
-        if (plan.Phase == CoordinatorRolloutState.Preparing)
+        if (operation.Phase == CoordinatorUpdateState.Aborting)
+            await AbortPlan(plan, member => Ask(member, "cancel"), token);
+        else if (plan.Phase == CoordinatorRolloutState.Preparing)
             await PrepareNodes(plan, member => Ask(member, "prepare"), token);
         else if (plan.Phase == CoordinatorRolloutState.Installing)
             await InstallNext(plan, state.Coordinator, member => Ask(member, "install"), member => Ask(member, "check"), token);
@@ -97,11 +185,28 @@ internal sealed partial class CoordinatorRolloutRuntime
             await Complete(plan, Ask, token);
     }
 
+    async Task AbortPlan(CoordinatorRolloutPlan plan, Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> cancel,
+        CancellationToken token)
+    {
+        var results = await Batch(plan.Members, async member => (member.Node, Reply: await cancel(member)), token);
+        ObserveParticipants(plan.Id, results, "отмена подготовки");
+        var waiting = results.Where(result => result.Reply is not { Phase: CoordinatorUpdateState.Aborted, Audit: false }).ToArray();
+        if (waiting.Length != 0)
+        {
+            Report(plan.Id, "Ожидается снятие ограничений на узлах " + string.Join(", ", waiting.Select(result => result.Node).Take(12)) +
+                FirstError(waiting.Select(result => result.Reply)));
+            return;
+        }
+        if (CoordinatorRolloutState.FinishAbort(db, self, plan))
+            Report(plan.Id, "Обновление отменено. Все участники подтвердили снятие ограничений.");
+    }
+
     async Task PrepareNodes(CoordinatorRolloutPlan plan, Func<CoordinatorRolloutMember, Task<CoordinatorRolloutObservation>> prepare,
         CancellationToken token)
     {
         var waiting = plan.Members.Where(member => !member.AuditReady || !member.Staged).ToArray();
         var results = await Batch(waiting, async member => (member.Node, Reply: await prepare(member)), token);
+        ObserveParticipants(plan.Id, results, "подготовка узлов");
         foreach (var (node, reply) in results)
         {
             var next = CoordinatorRolloutState.MarkPrepared(plan, node, reply.Audit, reply.Prepared && reply.Phase == "prepared");
@@ -123,10 +228,11 @@ internal sealed partial class CoordinatorRolloutRuntime
         {
             if (CoordinatorRolloutHandoffState.Pauses(db, plan.Id)) return;
             var members = plan.Members.Where(member => member.Status != CoordinatorRolloutState.Skipped).ToArray();
-            var observations = await Batch(members, check, token);
-            if (observations.Any(observation => observation is not { Phase: "prepared", Audit: true, Prepared: true }))
+            var observations = await Batch(members, async member => (member.Node, Reply: await check(member)), token);
+            ObserveParticipants(plan.Id, observations, "подтверждение перед установкой");
+            if (observations.Any(observation => observation.Reply is not { Phase: "prepared", Audit: true, Prepared: true }))
             {
-                Report(plan.Id, "Следующий перезапуск ждёт свежих подтверждений участников." + FirstError(observations));
+                Report(plan.Id, "Следующий перезапуск ждёт свежих подтверждений участников." + FirstError(observations.Select(item => item.Reply)));
                 return;
             }
             var next = CoordinatorRolloutState.GrantNext(plan, coordinator);
@@ -135,6 +241,7 @@ internal sealed partial class CoordinatorRolloutRuntime
             running = plan.Members.Single(member => member.Status == CoordinatorRolloutState.Running);
         }
         var status = await install(running);
+        ObserveParticipants(plan.Id, [(running.Node, status)], "установка");
         var confirmed = status.Audit && status.Prepared;
         if (status.Phase == "succeeded" && confirmed && status.Installed == plan.Release)
             CoordinatorRolloutState.Save(db, self, plan, CoordinatorRolloutState.RecordSuccess(plan, running.Node, running.Grant!.Value));
@@ -154,11 +261,12 @@ internal sealed partial class CoordinatorRolloutRuntime
             db.WriteCoordinatorRolloutNode(TicketKey, JsonSerializer.Serialize(ticket, App.Json));
         }
         var mode = conflicts.Length == 0 ? CoordinatorState.Ready : AuditAdministrator;
-        var confirmations = await Batch(plan.Members.Where(member => member.Node != self).ToArray(), member =>
-            ask(member, "finish", conflicts.Length != 0, member.Status == CoordinatorRolloutState.Skipped), token);
-        if (confirmations.Any(reply => reply.Phase != mode))
+        var confirmations = await Batch(plan.Members.Where(member => member.Node != self).ToArray(), async member =>
+            (member.Node, Reply: await ask(member, "finish", conflicts.Length != 0, member.Status == CoordinatorRolloutState.Skipped)), token);
+        ObserveParticipants(plan.Id, confirmations, "завершение");
+        if (confirmations.Any(confirmation => confirmation.Reply.Phase != mode))
         {
-            Report(plan.Id, "Ожидаются подтверждения завершения обновления." + FirstError(confirmations));
+            Report(plan.Id, "Ожидаются подтверждения завершения обновления." + FirstError(confirmations.Select(item => item.Reply)));
             return;
         }
         var own = plan.Members.Single(member => member.Node == self);
@@ -201,11 +309,20 @@ internal sealed partial class CoordinatorRolloutRuntime
             return;
         }
         var candidate = CoordinatorRolloutState.PinnedRelease(db, operation.Id) ?? await CoordinatorRelease.ResolveHead(token);
+        token.ThrowIfCancellationRequested();
         var revision = CoordinatorRolloutState.PinRelease(db, self, operation.Revision, operation.Id, candidate);
         Report(operation.Id, $"Определение платформ участников для выпуска {revision}.");
         var found = await Batch(state.Members, async member =>
             (Member: member, Reply: await Observe(Command(operation, state, member.Node, "platform"), state, storage,
                 components, routing, token)), token);
+        token.ThrowIfCancellationRequested();
+        var previousPackages = Artifacts(db) is { } previous && previous.Operation == operation.Id ? previous.Packages : [];
+        var targets = found.Select(result => result.Reply.Target).OfType<string>().Where(CoordinatorRelease.IsTarget)
+            .Distinct(StringComparer.Ordinal).ToArray();
+        var packages = targets.Select(target => previousPackages.FirstOrDefault(package => package.Platform == target) ??
+            new CoordinatorRolloutPackageProgress(target, "pending", null, null)).ToArray();
+        StoreArtifacts(new(operation.Id, revision, packages, []));
+        ObserveParticipants(operation.Id, found.Select(item => (item.Member.Node, item.Reply)).ToArray(), "определение платформ");
         var missing = found.Where(value => value.Reply is not { Phase: "available", Target: { } target } ||
             !CoordinatorRelease.IsTarget(target)).ToArray();
         if (missing.Length != 0)
@@ -214,15 +331,44 @@ internal sealed partial class CoordinatorRolloutRuntime
                 FirstError(missing.Select(value => value.Reply)));
             return;
         }
+        if (!operation.PrepareOnly && found.All(item => item.Reply.Installed == revision))
+        {
+            if (CoordinatorUpdateState.FinishPreparation(db, self, operation, revision, upToDate: true))
+                Report(operation.Id, $"Все узлы уже используют выпуск {revision}.");
+            return;
+        }
 
         var artifacts = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var target in found.Select(result => result.Reply.Target!).Distinct(StringComparer.Ordinal))
+        foreach (var target in targets)
         {
             Report(operation.Id, $"Подготовка комплекта {target} для {revision}.");
-            var artifact = await CoordinatorRelease.Prepare(components, revision, target, token, (release, requested, ct) =>
-                BuildOnPeer(operation, state, found.Where(item => item.Member.Node != self && item.Reply.Target == requested)
-                    .Select(item => item.Member), release, requested, storage, components, routing, ct));
-            artifacts.Add(target, artifact.Digest);
+            try
+            {
+                var artifact = await CoordinatorRelease.Prepare(components, revision, target, token, (release, requested, ct) =>
+                    BuildOnPeer(operation, state, found.Where(item => item.Member.Node != self && item.Reply.Target == requested)
+                        .Select(item => item.Member), release, requested, storage, components, routing, ct),
+                    (stage, error) =>
+                    {
+                        ReportPackage(operation.Id, new(target, stage, null, error));
+                        if (error is not null) RecordIssue(operation.Id, $"{target} / {stage}", error);
+                    });
+                token.ThrowIfCancellationRequested();
+                artifacts.Add(target, artifact.Digest);
+                ReportPackage(operation.Id, new(target, "stored", artifact.Digest, null));
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                var message = error.GetBaseException().Message;
+                ReportPackage(operation.Id, new(target, "error", null, message));
+                RecordIssue(operation.Id, target, message);
+                throw;
+            }
+        }
+        if (operation.PrepareOnly)
+        {
+            if (CoordinatorUpdateState.FinishPreparation(db, self, operation, revision, upToDate: false))
+                Report(operation.Id, $"Комплекты выпуска {revision} проверены и сохранены в PNT Storage.");
+            return;
         }
         var members = found.Select(value =>
             new CoordinatorRolloutMember(value.Member.Node, value.Reply.Target!, artifacts[value.Reply.Target!])).ToArray();
@@ -244,6 +390,7 @@ internal sealed partial class CoordinatorRolloutRuntime
                 {
                     var command = Command(operation, state, member.Node, "build", release, target);
                     var reply = await Observe(command, state, storage, components, routing, budget.Token);
+                    if (reply.Error is { Length: > 0 } error) RecordIssue(operation.Id, $"{target} / сборка на {member.Node}", error);
                     if (reply.Phase == "built" && reply.Digest is { } digest &&
                         await components.GetNamed(PackageKey(release, target), budget.Token) is { } path)
                         return (path, digest);
@@ -254,6 +401,52 @@ internal sealed partial class CoordinatorRolloutRuntime
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
         }
         return null;
+    }
+
+    void ReportPackage(Guid operation, CoordinatorRolloutPackageProgress next)
+    {
+        if (Artifacts(db) is not { } progress || progress.Operation != operation) return;
+        if (next.Error is { } error) next = next with { Error = Limit(error) };
+        StoreArtifacts(progress with { Packages = progress.Packages.Select(package => package.Platform == next.Platform ? next : package).ToArray() });
+    }
+
+    void ObserveParticipants(Guid operation, (string Node, CoordinatorRolloutObservation Reply)[] results, string stage)
+    {
+        var progress = Artifacts(db);
+        var participants = progress?.Operation == operation ? progress.Participants.ToDictionary(item => item.Node, StringComparer.Ordinal) : null;
+        foreach (var (node, reply) in results)
+        {
+            var error = reply.Error is { Length: > 0 } message ? Limit(message) : null;
+            if (error is not null) RecordIssue(operation, $"{stage} / {node}", error);
+            if (participants is null) continue;
+            participants.TryGetValue(node, out var previous);
+            participants[node] = new(node, reply.Target ?? previous?.Platform, reply.Installed ?? previous?.Installed, error);
+        }
+        if (participants is not null) StoreArtifacts(progress! with { Participants = participants.Values.ToArray() });
+    }
+
+    static string Limit(string detail) => detail.Length > 600 ? detail[..600] : detail;
+
+    void StoreArtifacts(CoordinatorRolloutArtifactProgress progress)
+    {
+        var serialized = JsonSerializer.Serialize(progress, App.Json);
+        if (serialized != db.Get(ArtifactsKey)) db.WriteCoordinatorRolloutNode(ArtifactsKey, serialized);
+    }
+
+    void RecordIssue(Guid operation, string stage, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        message = Limit(message);
+        bool Known(CoordinatorUpdateHistory history) => history.Errors.Any(error => error.Operation == operation &&
+            error.Stage == stage && error.Message == message);
+        if (Known(History(db))) return;
+        db.WriteCoordinatorMetadata((read, write) =>
+        {
+            var history = ReadHistory(read(HistoryKey));
+            if (Known(history)) return false;
+            write(HistoryKey, history with { Errors = [new(operation, App.Now, stage, message), .. history.Errors.Take(23)] });
+            return true;
+        });
     }
 
     static async Task<TOutput[]> Batch<TInput, TOutput>(TInput[] values, Func<TInput, Task<TOutput>> work, CancellationToken token)

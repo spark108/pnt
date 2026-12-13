@@ -142,14 +142,11 @@ static class App
                 return 0;
             }
 
-            if(a is ["update","--check"])return await Management.CheckUpdate();
-            if (a is ["update"])
+            if (a is ["update", var action])
             {
-                LocalAccess.DemandAdministrator();
+                if (action is "start" or "abort" or "prepare") LocalAccess.DemandAdministrator();
                 using var updateIdentity = LoadServiceCertificate();
-                var request = await CoordinatorMigration.RequestUpdate(updateIdentity);
-                Console.WriteLine($"Координатор принял заявку на обновление {request.Id:N}. Состояние: {request.Phase}.");
-                return 0;
+                return await UpdateCommand.Run(updateIdentity, action);
             }
             if(a is ["install"])return await Management.Local(a[0]);
             if (a is ["storage", .. var storageArgs])
@@ -307,20 +304,6 @@ static class App
                     Secret: StorageControl.ReadLocalAuthority(Dir)), TimeSpan.FromSeconds(42));
                 Console.WriteLine("Решение по тикету подтверждено координатором PNT.");
                 break;
-            case ["node", "coordinator", "migrate", var inventoryFile]:
-                LocalAccess.DemandAdministrator();
-                using (var input = File.OpenRead(inventoryFile))
-                {
-                    if (input.Length > 1024 * 1024) throw new IOException("Файл SSH-списка слишком большой.");
-                    var inventory = JsonSerializer.Deserialize<ColdInventoryEntry[]>(input, Json)
-                        ?? throw new ArgumentException("SSH-список участников пуст.");
-                    var reply = await CoordinatorMigration.Request(cert, new Message(CoordinatorColdMigration.Request,
-                        Secret: StorageControl.ReadLocalAuthority(Dir), StoreData: JsonSerializer.SerializeToElement(inventory, Json)),
-                        TimeSpan.FromSeconds(20));
-                    var plan = reply.StoreData?.Deserialize<Guid>(Json) ?? throw new IOException("Служба не вернула ID миграции.");
-                    Console.WriteLine($"Координатор принял холодный переход {plan:N}.");
-                }
-                break;
             case ["node", "coordinator", "transfer", var successor]:
                 LocalAccess.DemandAdministrator();
                 var transferred = await CoordinatorMigration.Request(cert, new Message(CoordinatorTopology.TransferRequest,
@@ -374,16 +357,6 @@ static class App
                     StoreData: JsonSerializer.SerializeToElement(new[] { moveNode, afterNode, beforeNode }, Json)),
                     TimeSpan.FromSeconds(48));
                 Console.WriteLine("Координатор подтвердил порядок приоритетов.");
-                break;
-            case ["node", "coordinator", "export", var recipient, var assignment]:
-                LocalAccess.DemandAdministrator();
-                CoordinatorMigration.Export(db, cert, recipient, assignment);
-                Console.WriteLine("Назначение узла сохранено.");
-                break;
-            case ["node", "coordinator", "complete"]:
-                LocalAccess.DemandAdministrator();
-                await CoordinatorMigration.RequestFinish(cert);
-                Console.WriteLine("Все узлы подтвердили холодный переход. Кластер переведён в режим ready.");
                 break;
             case ["vpn", .. var vpnArgs]: await VpnControl.Command(db,cert,vpnArgs);break;
             case ["tap", .. var tapArgs]: await TapControl.Command(db,cert,tapArgs);break;
@@ -511,77 +484,12 @@ static class App
                 if (CoordinatorState.Load(db) is not null)
                     throw new IOException("Запросы подписанного приёма отклоняются через pnt node reject.");
                 db.Revoke(id); break;
-            case ["cluster", "update", "announce", var commit]:
-                Active(db);
-                if (CoordinatorState.Load(db) is not null)
-                    throw new IOException("В кластере с координатором используйте pnt update.");
-                if (!string.Equals(ComponentRelease.Installed, commit, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(db.Self()?.SoftwareRevision, commit, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Объявлять волну может узел с уже установленной целевой версией PNT.");
-                var wave = UpdateRollout.Plan(me, db.Nodes(), db.NodePlacements());
-                var current = db.AnnounceUpdate(commit, wave);
-                var origin = db.Self()!;
-                db.Put(origin with { SoftwareRevision = current.Commit, AppliedRollout = current.Id, Version = Math.Max(Now, origin.Version + 1) });
-                Console.WriteLine($"Обновление {current.Commit} объявлено. Этапов: {wave.Order.Length - 1}.");
-                var legacy = db.Nodes().Count(node => node.Id != me && !node.Removed && !UpdateRollout.Revision(node.SoftwareRevision));
-                if (legacy > 0) Console.WriteLine($"Узлов без поддержки волн: {legacy}. Их нужно обновить по одному вручную.");
-                break;
-            case ["cluster", "update", "status"]:
-                if (CoordinatorState.Load(db)?.Configuration is { } coordinated)
-                {
-                    if (coordinated.Coordinator != me)
-                        Console.WriteLine($"Состояние заявок хранится у координатора {coordinated.Coordinator}.");
-                    else if (CoordinatorUpdateState.Load(db) is { } pending)
-                    {
-                        Console.WriteLine($"Заявка {pending.Id:N}. Узел: {pending.RequestedBy}. Состояние: {pending.Phase}.");
-                        if (CoordinatorRolloutRuntime.Progress(db) is { } progress && progress.Operation == pending.Id)
-                            Console.WriteLine(progress.Detail);
-                        if (CoordinatorRolloutState.Load(db) is { } activePlan && activePlan.Id == pending.Id)
-                        {
-                            Console.WriteLine($"Целевая ревизия {activePlan.Release}");
-                            CliOutput.Table(["ID", "Платформа", "Аудит", "Пакет", "Состояние", "Отказы"], activePlan.Members.Select(
-                                member => new CliCell[] { member.Node, member.Target, member.AuditReady ? "да" : "—",
-                                    member.Staged ? "готов" : "—", member.Status, member.FailedAttempts.ToString() }));
-                        }
-                        if (CoordinatorRolloutRuntime.Ticket(db) is { } ticket && ticket.Operation == pending.Id)
-                            foreach (var conflict in ticket.Conflicts)
-                                Console.WriteLine($"Тикет {ticket.Operation:N}. Узел {conflict.Node}: {conflict.Error}");
-                    }
-                    else Console.WriteLine("У координатора нет принятой заявки на обновление.");
-                    break;
-                }
-                if (db.Update() is not { Wave: { } currentWave } activeWave)
-                { Console.WriteLine("Активной волны обновления нет."); break; }
-                Console.WriteLine($"Целевая версия {activeWave.Commit}");
-                var waveMembers = db.Nodes().ToDictionary(node => node.Id);
-                CliOutput.Table(["Этап", "Узел", "Версия", "Состояние"], currentWave.Order.Select((nodeId, position) =>
-                {
-                    var member = waveMembers.GetValueOrDefault(nodeId);
-                    var state = member is null ? "нет данных" : member.Removed ? "исключён" :
-                        member.Updating ? "обновляется" : UpdateRollout.Confirmed(member, activeWave)
-                            ? "подтверждён" : "ожидает";
-                    return new CliCell[] { position.ToString(), member?.Name ?? nodeId, member?.SoftwareRevision ?? "—", state };
-                }));
-                break;
-            case ["cluster", "update", "resolve", var repaired]:
+            case ["update", "resolve", var repaired]:
                 LocalAccess.DemandAdministrator();
                 await CoordinatorMigration.Request(cert, new Message(CoordinatorRolloutRuntime.ResolveRequest,
                     Secret: StorageControl.ReadLocalAuthority(Dir), Target: repaired), TimeSpan.FromSeconds(35));
                 Console.WriteLine("Узел подтвердил целевую ревизию. Восстановление записано в план обновления.");
                 break;
-            case ["cluster", "update", "applied", var updateId]:
-                if (CoordinatorState.Load(db) is not null)
-                    throw new IOException("Координатор принимает результат от подписанного установщика PNT.");
-                if (updateId.Length != 32 || !updateId.All(Uri.IsHexDigit)) throw new Exception("Некорректный ID события обновления.");
-                if (db.Update() is { Wave: not null } rollout)
-                {
-                    if (rollout.Id != updateId || ComponentRelease.Installed != rollout.Commit ||
-                        db.Self() is not { Updating: false } currentNode || currentNode.SoftwareRevision != rollout.Commit)
-                        throw new IOException("Узел ещё не запущен на версии текущего этапа обновления.");
-                    db.Put(currentNode with { AppliedRollout = updateId, Version = Math.Max(Now, currentNode.Version + 1) });
-                }
-                db.Set("update_applied", updateId);
-                Console.WriteLine("Обновление узла подтверждено."); break;
             case ["cluster", "maintenance", "start"]:
                 await SetMaintenance(db, cert, true); break;
             case ["cluster", "maintenance", "done"]:

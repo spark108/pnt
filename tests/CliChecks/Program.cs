@@ -158,17 +158,8 @@ Require((await Invoke("nodes","other")).Code!=0&&executed is null,"Legacy nodes 
 Require((await Invoke("cluster","status")).Code!=0&&executed is null,"Legacy cluster status accepted");
 await Invoke("node","status","--require-cluster");Require(executed!.SequenceEqual(new[]{"node","status","--require-cluster"}),"Cluster status check flag lost");
 await Invoke("node","maintenance","start");Require(executed!.SequenceEqual(new[]{"cluster","maintenance","start"}),"Maintenance worker command failed");
-await Invoke("node","update","applied","id");Require(executed!.SequenceEqual(new[]{"cluster","update","applied","id"}),"Update worker command failed");
-await Invoke("node","update","resolve","member");
-Require(executed is ["cluster","update","resolve","member"],"Administrative update recovery lost its target.");
 await Invoke("node","coordinator","status","--json");
 Require(executed is ["node","coordinator","status","--json"],"Coordinator status lost the JSON option.");
-await Invoke("node","coordinator","export","member","assignment.json");
-Require(executed is ["node","coordinator","export","member","assignment.json"],"Coordinator export lost the target or filename.");
-await Invoke("node","coordinator","complete");
-Require(executed is ["node","coordinator","complete"],"Coordinator completion lost its dispatch.");
-await Invoke("node","coordinator","migrate","inventory.json");
-Require(executed is ["node","coordinator","migrate","inventory.json"],"Cold migration lost its inventory path.");
 await Invoke("node","coordinator","transfer","peer");
 Require(executed is ["node","coordinator","transfer","peer"],"Authority transfer lost its successor.");
 await Invoke("node","coordinator","cancel-transfer");
@@ -300,8 +291,24 @@ Require(shellHelp.Output.Contains("-i") && shellHelp.Output.Contains("--interact
 root = freshRoot;
 await Invoke("node","identity", "--fingerprint");
 Require(executed!.SequenceEqual(new[] { "identity", "--fingerprint" }), "Boolean option binding failed");
-await Invoke("update", "--check");
-Require(executed!.SequenceEqual(new[] { "update", "--check" }), "Update check must reach the read-only handler");
+Require((await Invoke("update")).Code == 17 && executed is ["update", "status"], "Bare update must only show status");
+foreach (var action in new[] { "status", "check", "start", "prepare", "abort" })
+    Require((await Invoke("update", action)).Code == 17 && executed is ["update", var verb] && verb == action,
+        $"Update {action} was not dispatched to its own handler");
+Require((await Invoke("update", "--check")).Code == 17 && executed is ["update", "check"], "Legacy update check must reach the read-only handler");
+Require((await Invoke("update", "--check", "start")).Code != 17 && executed is null, "Update check must not start an update");
+Require((await Invoke("update", "start", "--check")).Code != 17 && executed is null, "Update start must reject a conflicting check flag");
+Require((await Invoke("update", "--check", "false", "start")).Code != 17 && executed is null, "An explicit check flag must not allow update start");
+var updateHelp = await Invoke("update", "--help");
+Require(updateHelp.Code == 0 && updateHelp.Output.Contains("prepare") && updateHelp.Output.Contains("abort") &&
+    updateHelp.Output.Contains("resolve") && executed is null,
+    "Update help must show the supported actions without executing them");
+Require((await Invoke("update", "resolve", "recovered-node")).Code == 17 && executed is ["update", "resolve", "recovered-node"],
+    "Update resolve lost its recovered node");
+foreach (var removed in new string[][] { ["node", "update", "status"], ["node", "update", "resolve", "recovered-node"],
+    ["update", "announce", "revision"], ["update", "applied", "operation"], ["node", "coordinator", "export", "node", "assignment"],
+    ["node", "coordinator", "migrate", "inventory"], ["node", "coordinator", "complete"], ["update", "--cold"] })
+    Require((await Invoke(removed)).Code != 17 && executed is null, $"Retired command still dispatches: {string.Join(' ', removed)}");
 await Invoke("install", "-r", "root@192.0.2.1");
 Require(executed!.SequenceEqual(new[] { "install", "-r", "root@192.0.2.1" }), "Remote install binding failed");
 
@@ -320,6 +327,8 @@ try
     Require(await CommandLine.Run(["help", "vpn", "client", "create"], _ => { throw new Exception("Help executed a command"); }) == 0, "Help alias failed");
     Require(helpOutput.ToString().Contains("--servers"), "Help alias selected the wrong level");
     Require(await CommandLine.Run(["vpn", "client"], _ => { throw new Exception("Group executed a command"); }) == 0, "Bare groups must show help");
+    Require(await CommandLine.Run(["update"], args => { executed = args; return Task.FromResult(17); }) == 17 &&
+        executed is ["update", "status"], "Bare update must execute its read-only status instead of group help");
 }
 finally { Console.SetOut(originalOutput); }
 using(var plain = new StringWriter())
