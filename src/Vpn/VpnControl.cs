@@ -165,6 +165,13 @@ static class VpnControl
         return matches is [var match] ? match : throw new ArgumentException("VPN-сервер не найден или имя неоднозначно; укажите ID.");
     }
     public static bool Permitted(Store db,VpnClient client,string server)=>!client.Removed&&client.Servers.Contains(server)&&db.VpnServers().Any(s=>s.Id==server&&!s.Removed)&&db.Resolve(server)!=null&&db.Get("left")!="1"&&db.Self()?.Removed==false;
+
+    static VpnServer[] CatalogExits(Store db, VpnClient client)
+    {
+        var allowed = client.Servers.ToHashSet(StringComparer.Ordinal);
+        return db.VpnServers().Where(server => !server.Removed && allowed.Contains(server.Id) &&
+            db.Resolve(server.Id)?.Id == server.Id).ToArray();
+    }
     public static async Task Command(Store db,X509Certificate2 cert,string[] args)
     {
         if(db.Self() is null||db.Get("left")=="1")throw new Exception("Сначала присоединитесь к кластеру.");
@@ -501,7 +508,8 @@ static class VpnControl
         if (policy?.Mode is not null && !supported)
             throw new UnauthorizedAccessException("Для этого VPN-сервера обновите PNTVPN: сервер требует раздельное туннелирование.");
     }
-    public static async Task ClientRequest(Store db,X509Certificate2 cert,Peer peer,Message request,CancellationToken token,TapService? tap=null)
+    public static async Task ClientRequest(Store db,X509Certificate2 cert,Peer peer,Message request,CancellationToken token,TapService? tap=null,
+        Func<string, CancellationToken, Task<VpnLoadSample?>>? readLoad = null)
     {
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);timeout.CancelAfter(TimeSpan.FromSeconds(50));
         var tunnelOpened = false;
@@ -539,8 +547,25 @@ static class VpnControl
             }
             if(request.Name=="catalog")
             {
-                var servers=db.VpnServers().Where(s=>Permitted(db,client,s.Id)).ToArray();
-                await Peer.Send(peer.Stream,new Message("vpn-result",VpnServers:servers,Nodes:db.Nodes().Where(n=>servers.Any(s=>s.Id==n.Id)).ToArray(),Entrypoints:db.Nodes().Where(n=>!n.Removed).ToArray()));return;
+                var servers = CatalogExits(db, client);
+                VpnLoadSample[]? loads = null;
+                if (request.Command == VpnLoad.CatalogCommand)
+                {
+                    loads = readLoad is null || servers.Length == 0
+                        ? [] : await VpnLoad.ReadCatalog(servers.Select(server => server.Id), readLoad, timeout.Token);
+                    // The profile or its exit assignments can change while the measurements are in flight.
+                    var current = db.VpnClients().FirstOrDefault(candidate =>
+                        candidate.Id == client.Id && candidate.Cert == client.Cert && !candidate.Removed);
+                    if (current is null || db.Get("left") == "1" || db.Self()?.Removed != false)
+                        throw new UnauthorizedAccessException("Профиль клиента не разрешён или отозван.");
+                    servers = CatalogExits(db, current);
+                }
+                var exitIds = servers.Select(server => server.Id).ToHashSet(StringComparer.Ordinal);
+                var entrypoints = db.Nodes().Where(node => !node.Removed).ToArray();
+                await Peer.Send(peer.Stream, new Message("vpn-result", VpnServers: servers,
+                    Nodes: entrypoints.Where(node => exitIds.Contains(node.Id)).ToArray(), Entrypoints: entrypoints,
+                    VpnLoads: loads?.Where(sample => exitIds.Contains(sample.Node)).ToArray()));
+                return;
             }
             if(request.Target is null||!Permitted(db,client,request.Target))throw new UnauthorizedAccessException("Сервер не разрешён клиенту.");
             if(request.Name is not ("ensure" or "udp" or "stats"))throw new UnauthorizedAccessException("Операция не разрешена клиенту.");

@@ -455,7 +455,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     await Peer.Send(peer.Stream, new Message("error", Name: "audit-update", Error: CoordinatorRolloutRuntime.UpdatingVpn));
                 else await VpnControl.ClientRequest(db, cert, peer, request, vpn.Token, tap);
             }
-            else await VpnControl.ClientRequest(db, cert, peer, request, stop.Token, tap);
+            else await VpnControl.ClientRequest(db, cert, peer, request, stop.Token, tap, ReadVpnNodeLoad);
             return;
         }
         var known = db.Nodes().FirstOrDefault(x => x.Id == request.Id && x.Cert == peer.RemoteFingerprint);

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Pnt.Cluster;
 using Pnt.Storage;
 using Pnt.Transport;
+using Pnt.Vpn;
 
 namespace Pnt.Core;
 
@@ -54,17 +55,31 @@ sealed partial class Service
 
     static StorageDeviceSnapshot SensorSnapshot(NodeDeviceResult result)
     {
-        if (result.Content is { } bytes && result.Status == "ready")
+        if (ReadSensorResult(result) is { } snapshot)
+            return new(result.Content!, snapshot.Series.LastOrDefault()?.Time);
+
+        return StorageDeviceSnapshot.Json(NodeMetricsResult.Empty(result.Status == "unsupported" ? "unsupported" : "unavailable"));
+    }
+
+    static NodeMetricsResult? ReadSensorResult(NodeDeviceResult result)
+    {
+        if (result is { Status: "ready", Content: { } bytes })
         {
             try
             {
                 if (JsonSerializer.Deserialize<NodeMetricsResult>(bytes, App.Json) is { } snapshot && NodeMetrics.ValidRemote(snapshot))
-                    return new(bytes, snapshot.Series.LastOrDefault()?.Time);
+                    return snapshot;
             }
             catch (JsonException) { }
         }
+        return null;
+    }
 
-        return StorageDeviceSnapshot.Json(NodeMetricsResult.Empty(result.Status == "unsupported" ? "unsupported" : "unavailable"));
+    async Task<VpnLoadSample?> ReadVpnNodeLoad(string target, CancellationToken token)
+    {
+        var snapshot = target == id ? nodeMetrics.Read() :
+            ReadSensorResult(await ReadNodeDevice(SensorsDevice, target, token));
+        return snapshot is null ? null : VpnLoad.FromSnapshot(target, snapshot, App.Now);
     }
 
     async Task RunNodeMetrics()

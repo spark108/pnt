@@ -13,6 +13,7 @@ static class VpnChecks
     static void Assert(bool value,string message){if(!value)throw new Exception(message);}
     public static async Task Main()
     {
+        await CheckLoadSamples();
         if(OperatingSystem.IsWindows())
         {
             var name="PNT binding test "+Guid.NewGuid().ToString("N");
@@ -235,6 +236,23 @@ static class VpnChecks
         {
             var catalog=await Request(new Message("vpn-client",profile.ClientId,Name:"catalog"));
             Assert(catalog.Type=="vpn-result"&&catalog.VpnServers?.Single().Id==self,"Authorized catalog missing");
+            Assert(catalog.VpnLoads is null, "Legacy catalog unexpectedly requested load metrics");
+            var loadRequest = new Message("vpn-client", profile.ClientId, Name: "catalog", Command: VpnLoad.CatalogCommand);
+            Message? catalogWithLoad = null;
+            using (var warmup = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
+            {
+                do
+                {
+                    catalogWithLoad = await Request(loadRequest);
+                    Assert(catalogWithLoad.VpnLoads is not null, "Opt-in catalog did not advertise load support");
+                    if (catalogWithLoad.VpnLoads is { Length: > 0 } || !OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) break;
+                    await Task.Delay(100, warmup.Token);
+                }
+                while (true);
+            }
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+                Assert(catalogWithLoad.VpnLoads is [{ Percent: >= 0 and <= 100 } measured] && measured.Node == self,
+                    "Authenticated catalog did not return the authorized local exit's fresh load");
             db.ChangeVpnSplit(self, old => VpnSplit.Change(VpnSplit.Change(old, "set", ["example.com"]), "enable", ["only-listed"]));
             var splitDenied = await Request(new Message("vpn-client", profile.ClientId, Name: "ensure", Target: self));
             Assert(splitDenied.Name == "vpn-device-denied" && splitDenied.Error?.Contains("обновите PNTVPN") == true,
@@ -259,11 +277,14 @@ static class VpnChecks
             using var nextPage = JsonDocument.Parse(next.VpnPayload!);
             Assert(nextPage.RootElement.GetProperty("notifications").GetArrayLength() == 0, "Notification cursor replayed a delivery");
             db.Put(discovered);
+            db.PutVpn(new VpnServer(discovered.Id, "Private exit", App.Now));
             var removed=discovered with{Id="fedcba9876543210",Removed=true};db.Put(removed);
             var announced=await Request(new Message("vpn-client",profile.ClientId,Name:"catalog"));
             Assert(announced.Entrypoints?.Any(n=>n.Id==discovered.Id)==true&&announced.Entrypoints.Any(n=>n.Id==self),"Catalog omitted non-VPN cluster entrypoints");
             Assert(!announced.Entrypoints!.Any(n=>n.Removed||n.Id==removed.Id),"Catalog announced removed entrypoints");
             Assert(announced.Nodes?.Length==1&&announced.VpnServers?.Length==1,"Entrypoint discovery changed exit ACLs");
+            Assert((await Request(loadRequest)).VpnLoads is { } authorizedLoads && authorizedLoads.All(sample => sample.Node == self),
+                "The load catalog exposed a node outside the profile's exits");
             db.Put(discovered with{Removed=true,Version=discovered.Version+1});
             var refreshed=await Request(new Message("vpn-client",profile.ClientId,Name:"catalog"));
             Assert(refreshed.Entrypoints?.Length==1&&refreshed.Entrypoints[0].Id==self,"Removed entrypoint survived catalog refresh");
@@ -417,6 +438,46 @@ static class VpnChecks
             Console.WriteLine("PASS: challenge proof, copied-profile rejection, atomic first bind, unbind/session revocation, device rebind, repeatable encrypted profile exports, cross-node export, no-clobber output, signed profiles, client identity, ACL catalog, member isolation, revoke tombstones, UDP framing and real UDP roundtrip.");
         }
         finally{service.Stop();await running;}
+    }
+
+    static async Task CheckLoadSamples()
+    {
+        const string Node = "0123456789abcdef";
+        var now = App.Now;
+        NodeMetricsResult Ready(params NodeMetricSample[] samples) => new("ready", samples, []);
+
+        var snapshot = Ready(new(now - 15_000, 100, 99, 100, null),
+            new(now - 10_000, 30, 90, 100, null), new(now - 5_000, 60, 90, 100, null), new(now, 45, 65, 100, null));
+        Assert(VpnLoad.FromSnapshot(Node, snapshot, now) == new VpnLoadSample(Node, 65, now),
+            "VPN exit load did not choose the busiest current resource");
+        Assert(VpnLoad.FromSnapshot(Node, Ready(new(now - 5_000, 31, null, null, null), new(now, 44, null, null, null)), now)?.Percent == 38,
+            "VPN exit load did not smooth CPU when RAM measurements were unavailable");
+        Assert(VpnLoad.FromSnapshot(Node, Ready(new NodeMetricSample(now, null, 0, 100, null)), now)?.Percent == 0,
+            "Valid zero load was confused with missing metrics");
+        Assert(VpnLoad.FromSnapshot(Node, Ready(new NodeMetricSample(now, null, null, null, null)), now) is null &&
+            VpnLoad.FromSnapshot(Node, Ready(new NodeMetricSample(now - 15_000, 50, 50, 100, null)), now) is null &&
+            VpnLoad.FromSnapshot(Node, Ready(new NodeMetricSample(now + 5_001, 50, 50, 100, null)), now) is null,
+            "Missing, stale or future load was reported as current");
+
+        var cgroup = NodeMetrics.ReadCgroupV2(["0::/"], ["1 2 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup rw"],
+            true, 2, path => Path.GetFileName(path) switch
+            {
+                "memory.max" => "1000",
+                "memory.current" => "1000",
+                "memory.stat" => "anon 400\nfile 600\ninactive_file 600",
+                _ => null
+            });
+        Assert(cgroup.MemoryUsed == 400 && cgroup.MemoryLimit == 1000,
+            "Reclaimable container file cache was counted as used RAM");
+
+        var values = await VpnLoad.ReadCatalog([Node, "offline", "invalid", "failed"], async (node, token) =>
+        {
+            if (node == "offline") await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            if (node == "failed") throw new IOException("The sensor connection closed.");
+            return new VpnLoadSample(node, node == "invalid" ? 101 : 65, App.Now);
+        }, CancellationToken.None);
+        Assert(values is [{ Percent: 65 } value] && value.Node == Node,
+            "An offline or invalid exit hid fresh measurements in the catalog");
     }
 
     static async Task CheckVpnAuditGate(Store db, X509Certificate2 identity, string self)

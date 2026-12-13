@@ -78,13 +78,15 @@ internal sealed partial class NodeMetrics
             var slots = CountCpuList(read(DevicePath(cpuPath, "cpuset.cpus.effective"))) ?? processorCount;
             var capacity = scopes.Skip(cpuIndex).Aggregate((double)slots,
                 (current, scope) => scope.CpuLimit is { } quota ? Math.Min(current, quota) : current);
-            if (capacity > 0 && CpuUsage(read(DevicePath(cpuPath, "cpu.stat"))) is { } usage)
+            if (capacity > 0 && CgroupCounter(read(DevicePath(cpuPath, "cpu.stat")), "usage_usec") is { } usage)
                 cpu = new(cpuPath, usage, capacity);
         }
 
         if (memIndex < 0) return new(cpu, null, null);
         var memoryPath = scopes[memIndex].Path;
         var memoryUsed = NonNegativeLong(read(DevicePath(memoryPath, "memory.current")));
+        if (memoryUsed is { } used && CgroupCounter(read(DevicePath(memoryPath, "memory.stat")), "inactive_file") is { } inactive)
+            memoryUsed = used - (long)Math.Min((ulong)used, inactive);
         var memoryLimit = scopes.Skip(memIndex).Select(scope => scope.MemoryLimit).Min();
         return new(cpu, memoryUsed, memoryLimit);
     }
@@ -123,13 +125,14 @@ internal sealed partial class NodeMetrics
             ? (double)numerator / denominator : null;
     }
 
-    static ulong? CpuUsage(string? stats)
+    static ulong? CgroupCounter(string? stats, string counter)
     {
         if (stats is null) return null;
         foreach (var line in stats.Split('\n'))
         {
             var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-            if (fields is ["usage_usec", var number] && ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var usage))
+            if (fields is [var name, var number] && name == counter &&
+                ulong.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var usage))
                 return usage;
         }
         return null;

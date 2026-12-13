@@ -27,4 +27,5 @@ record Message(string Type, string? Id = null, string? Name = null, string? Ip =
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRelayJournal? CoordinatorPartitionRelay = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionRankBundle? CoordinatorPartitionRank = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorTicket[]? CoordinatorTickets = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionSettingsJournal? CoordinatorPartitionSettings = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CoordinatorPartitionSettingsJournal? CoordinatorPartitionSettings = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VpnLoadSample[]? VpnLoads = null);

@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Pnt.Core;
 using Pnt.Transport;
@@ -11,6 +12,9 @@ namespace Pnt.Vpn;
 
 static class VpnClientAgent
 {
+    sealed record CatalogResult(bool Ok, VpnServer[]? Servers, Node[]? Nodes, Node[]? Entrypoints, string ClientId,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] VpnLoadSample[]? Loads);
+
     static int relayCursor;
     public static VpnProfile Validate(string json)
     {
@@ -63,7 +67,8 @@ static class VpnClientAgent
             {
                 var result=await Request(profile,identity,"catalog",null);
                 if(result.Entrypoints is not null)Entrypoints(result.Entrypoints);
-                Output(new{ok=true,servers=result.VpnServers,nodes=result.Nodes,entrypoints=result.Entrypoints,clientId=profile.ClientId});return 0;
+                Output(new CatalogResult(true, result.VpnServers, result.Nodes, result.Entrypoints, profile.ClientId, result.VpnLoads));
+                return 0;
             }
             if(action!="connect")throw new ArgumentException("Неизвестная операция клиента.");
             var target=root.GetProperty("server").GetString()??throw new ArgumentException("Сервер не выбран.");
@@ -166,7 +171,8 @@ static class VpnClientAgent
                 peer=await Peer.ConnectRaw(node.Ip,node.Cert,identity,timeout.Token);
                 if(action=="udp")peer.EnableKeepAlive();
                 await Peer.Send(peer.Stream,new Message("vpn-client",profile.ClientId,Name:action,Target:target,DeviceEpoch:epoch,
-                    Command:action=="udp"?"vpn-keepalive-v1":null, SplitPolicyVersion:supportsSplit?VpnSplit.ProtocolVersion:null)).WaitAsync(timeout.Token);
+                    Command:action switch { "udp" => "vpn-keepalive-v1", "catalog" => VpnLoad.CatalogCommand, _ => null },
+                    SplitPolicyVersion:supportsSplit?VpnSplit.ProtocolVersion:null)).WaitAsync(timeout.Token);
                 var reply=await Peer.Read(peer.Stream).WaitAsync(timeout.Token);
                 VpnAuditUpdateException.Check(reply);
                 if(reply?.Name=="vpn-device-denied")throw new UnauthorizedAccessException(reply.Error);
