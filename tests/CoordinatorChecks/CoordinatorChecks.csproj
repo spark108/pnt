@@ -9,7 +9,6 @@
     <SourceRevisionId Condition="'$(SourceRevisionId)' == ''">1111111111111111111111111111111111111111</SourceRevisionId>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../*.cs"/>
     <Compile Include="CoordinatorChecks.cs"/>
     <Compile Include="CoordinatorAuthorityChecks.cs"/>
     <Compile Include="CoordinatorPartitionEditsChecks.cs"/>
@@ -32,4 +31,5 @@
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0"/>
     <PackageReference Include="System.CommandLine" Version="2.0.0"/>
   </ItemGroup>
+  <Import Project="../PntSources.props" />
 </Project>

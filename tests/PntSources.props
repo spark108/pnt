@@ -1,0 +1,21 @@
+<Project>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)../src/**/*.cs"
+             Exclude="$(MSBuildThisFileDirectory)../src/bin/**;$(MSBuildThisFileDirectory)../src/obj/**"
+             LinkBase="src" />
+    <Using Include="Pnt.Cli" />
+    <Using Include="Pnt.Cluster" />
+    <Using Include="Pnt.Core" />
+    <Using Include="Pnt.Ftps" />
+    <Using Include="Pnt.Pki" />
+    <Using Include="Pnt.Platform" />
+    <Using Include="Pnt.Proxy" />
+    <Using Include="Pnt.Shell" />
+    <Using Include="Pnt.Storage" />
+    <Using Include="Pnt.Tap" />
+    <Using Include="Pnt.Transport" />
+    <Using Include="Pnt.Update" />
+    <Using Include="Pnt.Vpn" />
+    <Using Include="Pnt.Web" />
+  </ItemGroup>
+</Project>

@@ -2,8 +2,8 @@ param([string]$AssemblyPath = (Join-Path $PSScriptRoot '../../bin/Release/net10.
 
 $ErrorActionPreference = 'Stop'
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
-$worker = $assembly.GetType('Pnt.CoordinatorUpdateWorker', $true)
-$storage = $assembly.GetType('Pnt.StorageDisk', $true)
+$worker = $assembly.GetType('Pnt.Update.CoordinatorUpdateWorker', $true)
+$storage = $assembly.GetType('Pnt.Storage.StorageDisk', $true)
 $bindings = [Reflection.BindingFlags]'Static, NonPublic'
 
 function Invoke-Worker([string]$Name, [object[]]$Arguments) {

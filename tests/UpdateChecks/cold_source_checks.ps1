@@ -2,7 +2,7 @@ param([string]$AssemblyPath = (Join-Path $PSScriptRoot '../../bin/Release/net10.
 
 $ErrorActionPreference = 'Stop'
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
-$release = $assembly.GetType('Pnt.CoordinatorRelease', $true)
+$release = $assembly.GetType('Pnt.Update.CoordinatorRelease', $true)
 $methods = [Reflection.BindingFlags]'Static, NonPublic'
 $retain = $release.GetMethod('RetainColdSource', $methods)
 $checkout = $release.GetMethod('TryCheckoutRetainedSource', $methods)

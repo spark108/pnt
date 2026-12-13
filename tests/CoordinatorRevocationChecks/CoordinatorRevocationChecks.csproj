@@ -6,7 +6,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../CoordinatorRevocation.cs" />
-    <Compile Include="../../CoordinatorRecovery.cs" />
+    <Compile Include="../../src/Cluster/CoordinatorRevocation.cs" />
+    <Compile Include="../../src/Cluster/CoordinatorRecovery.cs" />
+    <Using Include="Pnt.Cluster" />
   </ItemGroup>
 </Project>

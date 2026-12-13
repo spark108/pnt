@@ -15,12 +15,12 @@ $successor = 'b' * 16
 $peer = 'c' * 16
 $cluster = 'd' * 32
 
-function Read-Model([string]$Name, [hashtable]$Fields) {
-    $type = $assembly.GetType("Pnt.$Name", $true)
+function Read-Model([string]$Name, [hashtable]$Fields, [string]$Namespace = 'Pnt.Update') {
+    $type = $assembly.GetType("$Namespace.$Name", $true)
     return ,([Text.Json.JsonSerializer]::Deserialize(($Fields | ConvertTo-Json -Depth 12 -Compress), $type, $options))
 }
 function Call-Model([string]$Name, [string]$Method, [object[]]$Arguments) {
-    $type = $assembly.GetType("Pnt.$Name", $true)
+    $type = $assembly.GetType("Pnt.Update.$Name", $true)
     $overload = @($type.GetMethods($methods) | Where-Object {
         $_.Name -eq $Method -and $_.GetParameters().Length -eq $Arguments.Length
     })
@@ -43,7 +43,7 @@ $request = Read-Model CoordinatorUpdateOperation @{
 $authority = Read-Model SignedCoordinatorConfiguration @{
     configuration = @{ cluster = $cluster; revision = $nextAuthority; coordinator = $successor; mode = 'ready' }
     authority = @{ rollout = @{ operation = $operation; operationRevision = $revision; checkpointDigest = $checkpoint } }
-}
+} -Namespace 'Pnt.Cluster'
 Assert-Check (Call-Model CoordinatorRolloutState CanHandoff @($plan)) 'A prepared plan between attempts was rejected.'
 $moved = Call-Model CoordinatorRolloutState RebindAuthority @($plan, $nextAuthority, [string]$old)
 Assert-Check ($moved.Revision -eq $revision -and $moved.AuthorityRevision -eq $nextAuthority -and

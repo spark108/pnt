@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><StartupObject>Pnt.VpnChecks</StartupObject></PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../*.cs"/><Compile Include="VpnChecks.cs"/>
+    <Compile Include="VpnChecks.cs"/>
     <EmbeddedResource Include="../../web/index.html" Link="web/index.html"/>
     <EmbeddedResource Include="../../deploy/vpn_adapter.py" Link="deploy/vpn_adapter.py"/>
     <EmbeddedResource Include="../../deploy/vpn_server.py" Link="deploy/vpn_server.py"/>
@@ -10,4 +10,5 @@
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13"/>
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0"/>
   <PackageReference Include="System.CommandLine" Version="2.0.0"/></ItemGroup>
+  <Import Project="../PntSources.props" />
 </Project>
