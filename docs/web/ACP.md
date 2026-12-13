@@ -36,7 +36,7 @@ corresponding local device through the authenticated PNT transport. Private
 local mappings are visible through the local mount and CLI.
 
 Run the WebChecks server described below and use
-`node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright
+`node scripts/tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright
 available to verify proxy rules, groups, and TCP forward dialogs.
 
 The selector in the header switches between the cluster and an individual
@@ -48,7 +48,7 @@ signed coordinator operations. Refresh Storage from the toolbar after a
 background operation or if a node was temporarily unavailable.
 
 With the same test server, run
-`node tests/WebChecks/storage-browser.cjs <printed-BROWSER_URL>` to exercise
+`node scripts/tests/WebChecks/storage-browser.cjs <printed-BROWSER_URL>` to exercise
 area management and inspect a real block created by the fixture.
 
 # Globe assets
@@ -67,7 +67,7 @@ notices are retained in the archive, and Cesium's on-screen credits remain visib
 
 Run backend checks with `dotnet run --project tests/WebChecks -c Release`.
 For browser checks, start the same command with `-- --serve`, then run
-`node tests/WebChecks/browser.cjs <printed-BROWSER_URL>` with Playwright available
+`node scripts/tests/WebChecks/browser.cjs <printed-BROWSER_URL>` with Playwright available
 via `NODE_PATH` and Google Chrome installed. The browser check blocks external
 requests to verify that the globe renders with local assets only. It uses isolated
 test identities, manual test coordinates, a random HTTPS port and temporary data.
@@ -80,7 +80,7 @@ country/city names from [Natural Earth v5.1.2](https://github.com/nvkelso/natura
 (`ne_50m_admin_0_countries` and `ne_50m_populated_places`). Natural Earth data is
 [public domain](https://www.naturalearthdata.com/about/terms-of-use/).
 
-Rebuild with `python web/build_geography.py`. The builder keeps exterior country
+Rebuild with `python scripts/tools/build-geography.py`. The builder keeps exterior country
 rings with coordinates rounded to 0.001 degree, country label locations and ranks,
 and populated places with at least 500,000 people or national-capital status.
 It prefers Russian names and falls back to the source name. Population is used

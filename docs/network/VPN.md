@@ -57,7 +57,7 @@ The PNT-only client has no Premium/Free, SSH server setup, ordinary VPN-key/file
 
 ```sh
 dotnet run --project tests/VpnChecks -c Release
-python3 tests/VpnChecks/adapter_checks.py
+python3 scripts/tests/VpnChecks/adapter_checks.py
 ```
 
 The .NET check uses an isolated random listener port and temporary state, exercises real TLS client authorization, privilege isolation, profile signatures, revocation and a real UDP round trip. Adapter checks exercise native and Docker command paths with simulated VPN backends, profile reuse, address allocation, handshake counters and peer removal without modifying installed VPN services.

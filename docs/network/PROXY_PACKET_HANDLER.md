@@ -9,7 +9,7 @@ Rebuild the payloads and notices from the repository root with Python 3 and
 Go 1.24.10.
 
 ```sh
-python proxy-packets/build.py
+python scripts/tools/build-proxy-packets.py
 ```
 
 Use `--go PATH` to select a Go executable outside PATH. Include the regenerated
