@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 
-repo = Path(__file__).resolve().parents[2]
+repo = Path(__file__).resolve().parents[3]
 source = (repo / "pnt.sh").read_text(encoding="utf-8")
 functions = "\n\n".join(re.search(r"(?ms)^" + name + r"\(\) \{.*?^\}", source).group() for name in (
     "canonical_ipv4", "remote_enrollment_target", "remote_install_target", "prepare_remote_package",
@@ -108,8 +108,8 @@ class RemoteInstall(unittest.TestCase):
             root = Path(temp)
             kit = root / "local kit.tar.gz"
             with tarfile.open(kit, "w:gz") as archive:
-                for name in ("pnt.sh", "deploy/operation-ui.sh"):
-                    archive.add(repo / name, arcname=name)
+                archive.add(repo / "pnt.sh", arcname="pnt.sh")
+                archive.add(repo / "scripts/deploy/operation-ui.sh", arcname="deploy/operation-ui.sh")
             digest = hashlib.sha256(kit.read_bytes()).hexdigest()
             runner = root / "run.sh"
             arguments = ' "$TEST_MODE" "$TEST_PACKAGE"' if mode else ""

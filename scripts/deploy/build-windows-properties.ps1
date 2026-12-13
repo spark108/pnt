@@ -30,7 +30,8 @@ if(-not (Test-Path -LiteralPath $zig -PathType Leaf)){
     Move-Item -LiteralPath (Join-Path $unpacked $package) -Destination $install
 }
 
-$native=Join-Path (Split-Path $PSScriptRoot -Parent) 'storage-native'
+$checkout=Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+$native=Join-Path $checkout 'storage-native'
 & $zig c++ -target $target -std=c++17 -O2 -Wall -Wextra -Werror -DUNICODE -D_UNICODE -shared -static -s -o $Output `
     (Join-Path $native 'windows-properties.cpp') (Join-Path $native 'windows-properties.def') `
     -lcomctl32 -lole32 -lshell32 -luuid -luser32 -lgdi32

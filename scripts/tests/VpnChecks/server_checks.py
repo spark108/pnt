@@ -17,7 +17,7 @@ from unittest.mock import patch
 if os.name == "nt":
     sys.modules["fcntl"] = types.SimpleNamespace(flock=lambda *_: None, LOCK_EX=2, LOCK_NB=4)
 
-source = Path(__file__).resolve().parents[2] / "deploy" / "vpn_server.py"
+source = Path(__file__).resolve().parents[3] / "scripts" / "deploy" / "vpn_server.py"
 spec = importlib.util.spec_from_file_location("vpn_server", source)
 server = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(server)

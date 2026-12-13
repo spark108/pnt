@@ -55,9 +55,9 @@ $compact=Format-PntOperationFrame 5 18 'PNT update' 100 'Complete' @('last log l
 if(-not $compact.Contains("$esc[1;1H"+'100%  Complete') -or -not $compact.Contains("$esc[5;1H"+ "$esc[37;44mlast log line")){
     throw 'Compact view lost the progress or the log.'
 }
-foreach($path in @('deploy/pnt.ps1','deploy/operation-ui.ps1')){
+foreach($path in @('pnt.ps1','scripts/deploy/operation-ui.ps1')){
     $tokens=$null;$errors=$null
-    [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "../../$path"),[ref]$tokens,[ref]$errors) | Out-Null
+    [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot "../../../$path"),[ref]$tokens,[ref]$errors) | Out-Null
     if($errors.Count){throw ($errors | Out-String)}
 }
 Write-Output "PASS: Windows progress dialog, log panel, stdout/stderr, exit code and syntax (terminal=$Terminal)."

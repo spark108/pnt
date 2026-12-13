@@ -12,7 +12,7 @@ from unittest.mock import patch
 if os.name == "nt":
     sys.modules["fcntl"] = types.SimpleNamespace(flock=lambda *_: None, LOCK_EX=2)
 
-source = Path(__file__).resolve().parents[2] / "deploy" / "vpn_adapter.py"
+source = Path(__file__).resolve().parents[3] / "scripts" / "deploy" / "vpn_adapter.py"
 spec = importlib.util.spec_from_file_location("vpn_adapter", source)
 adapter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(adapter)

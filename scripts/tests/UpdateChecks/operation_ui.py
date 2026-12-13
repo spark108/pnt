@@ -12,12 +12,13 @@ import tempfile
 import termios
 import time
 
-repo = Path(__file__).resolve().parents[2]
+repo = Path(__file__).resolve().parents[3]
 watch = re.search(r'(?ms)^watch_operation\(\) \{.*?^\}', (repo / 'pnt.sh').read_text(encoding='utf-8')).group()
+source_file = re.search(r"(?ms)^source_file\(\) \{.*?^\}", (repo / "pnt.sh").read_text(encoding="utf-8")).group()
 with tempfile.TemporaryDirectory(prefix='pnt-tui-') as folder:
     folder = Path(folder)
     runner = folder / 'watch.sh'
-    runner.write_text(f"set -eu\nSCRIPT_DIR='{repo}'\nOPERATIONS='{folder}'\nsystemctl() {{ return 0; }}\n" + watch + '\nwatch_operation test update\n', encoding='utf-8')
+    runner.write_text(f"set -eu\nSCRIPT_DIR='{repo}'\nOPERATIONS='{folder}'\nsystemctl() {{ return 0; }}\n" + source_file + '\n' + watch + '\nwatch_operation test update\n', encoding='utf-8')
     writer = folder / 'writer.sh'
     writer.write_text(f"cd '{folder}'\nprintf '10\\nInstalling packages\\n' > test.stage\n"
                       "i=0;while [ $i -lt 55 ]; do echo package-$i >> test.log;i=$((i+1));done\n"

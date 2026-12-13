@@ -19,7 +19,7 @@ static class Management
         RequireLinux();
         var source = File.Exists("/etc/pnt/source-dir")
             ? File.ReadAllText("/etc/pnt/source-dir").Trim() : Directory.GetCurrentDirectory();
-        var script = Path.Combine(source, "pnt.sh");
+        var script = ReleaseKit.SourceFile(source, "pnt.sh");
         if (!File.Exists(script)) throw new Exception("Не найден pnt.sh. Запустите команду из каталога исходников PNT.");
         using var process = new Process { StartInfo = new ProcessStartInfo("/bin/sh") { UseShellExecute = false } };
         process.StartInfo.ArgumentList.Add(script);
@@ -71,8 +71,8 @@ static class Management
     {
         var sourceFile=Path.Combine(App.ConfigDir,"source-dir");
         var source=File.Exists(sourceFile)?File.ReadAllText(sourceFile).Trim():Directory.GetCurrentDirectory();
-        var script=Path.Combine(source,"deploy","pnt.ps1");
-        if(!File.Exists(script))throw new Exception("Не найден deploy/pnt.ps1. Запустите команду из каталога исходников.");
+        var script=ReleaseKit.SourceFile(source, "deploy/pnt.ps1");
+        if(!File.Exists(script))throw new Exception("Не найден pnt.ps1. Запустите команду из каталога исходников.");
         using var process=new Process{StartInfo=new ProcessStartInfo("powershell.exe"){UseShellExecute=false}};
         foreach(var arg in new[]{"-NoProfile","-ExecutionPolicy","Bypass","-File",script,"-Action",action})process.StartInfo.ArgumentList.Add(arg);
         process.Start();await process.WaitForExitAsync();return process.ExitCode;
@@ -81,7 +81,7 @@ static class Management
     static async Task<int> LocalRemote(string host, string? package)
     {
         var source = File.Exists("/etc/pnt/source-dir") ? File.ReadAllText("/etc/pnt/source-dir").Trim() : Directory.GetCurrentDirectory();
-        var script = Path.Combine(source, "pnt.sh");
+        var script = ReleaseKit.SourceFile(source, "pnt.sh");
         if (!File.Exists(script)) throw new Exception("Не найден pnt.sh в каталоге исходников.");
         using var process = new Process { StartInfo = new ProcessStartInfo("/bin/sh") { UseShellExecute = false } };
         foreach (var argument in new[] { script, "install", "-r", host }) process.StartInfo.ArgumentList.Add(argument);

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "pnt.sh"
+SOURCE = Path(__file__).resolve().parents[3] / "pnt.sh"
 SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
 
 
@@ -26,7 +26,7 @@ def function(script, name, body):
 
 
 class WorkerChecks(unittest.TestCase):
-    def scenario(self, fail_pull=False, fail_dependencies=False, fail_start=False):
+    def scenario(self, fail_pull=False, fail_dependencies=False, fail_start=False, legacy_layout=False):
         with tempfile.TemporaryDirectory(prefix="pnt-worker-check-") as directory:
             root = Path(directory)
             fixture = shell_path(root)
@@ -47,12 +47,15 @@ class WorkerChecks(unittest.TestCase):
             fresh = function(script, "install_dependencies", '    echo new-dependencies >> "$TRACE"\n    [ "${FAIL_DEPS:-0}" = 0 ]')
             old = function(script, "install_dependencies", '    echo old-dependencies >> "$TRACE"\n    return 77')
             (source / ".git").mkdir()
-            (source / "pnt.csproj").touch()
+            project = "pnt.csproj"
+            (source / project).parent.mkdir(exist_ok=True)
+            (source / project).touch()
             (source / "pnt.sh").write_text(old, encoding="utf-8", newline="\n")
             incoming = root / "incoming.sh"
             incoming.write_text(fresh, encoding="utf-8", newline="\n")
-            (source / "deploy").mkdir()
-            (source / "deploy/pnt.service").write_text("updated-unit")
+            unit = source / ("deploy/pnt.service" if legacy_layout else "pnt.service")
+            unit.parent.mkdir(exist_ok=True)
+            unit.write_text("updated-unit")
             (root / "pnt.service").write_text("old-unit")
             app = root / "app"
             app.mkdir()
@@ -66,7 +69,8 @@ class WorkerChecks(unittest.TestCase):
                 "sleep": '#!/bin/sh\nexit 0\n',
                 "flock": '#!/bin/sh\nexit 0\n',
                 "cc": '#!/bin/sh\nexit 0\n',
-                "dotnet": '#!/bin/sh\necho build >> "$TRACE"\nwhile [ "$#" -gt 0 ]; do\n if [ "$1" = -o ]; then shift; mkdir -p "$1"; cp "$OLD_BIN" "$1/pnt"; echo "# rebuilt" >> "$1/pnt"; exit 0; fi\n shift\ndone\nexit 1\n'
+                "dotnet": ('#!/bin/sh\n[ "$1" = publish ] && [ "$2" = "$FIXTURE/source/$TEST_PROJECT" ] || exit 1\n'
+                           'echo build >> "$TRACE"\nwhile [ "$#" -gt 0 ]; do\n if [ "$1" = -o ]; then shift; mkdir -p "$1"; cp "$OLD_BIN" "$1/pnt"; echo "# rebuilt" >> "$1/pnt"; exit 0; fi\n shift\ndone\nexit 1\n')
             }
             if os.name == "nt":
                 stubs["install"] = ('#!/bin/sh\nif [ "$1" = -d ]; then shift 3; mkdir -p "$@"; '
@@ -77,7 +81,8 @@ class WorkerChecks(unittest.TestCase):
                 path.chmod(0o755)
             trace = root / "trace"
             env = dict(os.environ, FIXTURE=fixture, TRACE=f"{fixture}/trace", INCOMING=f"{fixture}/incoming.sh",
-                       OLD_BIN=f"{fixture}/app/pnt", PNT_INVOKER="root", FAIL_PULL=str(int(fail_pull)),
+                       OLD_BIN=f"{fixture}/app/pnt", TEST_PROJECT=project, PNT_INVOKER="root",
+                       FAIL_PULL=str(int(fail_pull)),
                        FAIL_DEPS=str(int(fail_dependencies)), FAIL_START=str(int(fail_start)))
             result = subprocess.run(
                 [SHELL, "-c", 'PATH="$FIXTURE/commands:/usr/bin:$PATH"; export PATH; exec /bin/sh "$@"',
@@ -125,7 +130,7 @@ class WorkerChecks(unittest.TestCase):
         self.scenario(fail_dependencies=True)
 
     def test_failed_start_restores_binary_unit_and_service(self):
-        self.scenario(fail_start=True)
+        self.scenario(fail_start=True, legacy_layout=True)
 
 
 if __name__ == "__main__":

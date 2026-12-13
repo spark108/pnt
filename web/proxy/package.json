@@ -2,7 +2,7 @@
   "name": "pnt-proxy-panel",
   "private": true,
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node ../../scripts/tools/build-proxy.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

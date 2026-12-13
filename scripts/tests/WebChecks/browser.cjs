@@ -8,7 +8,7 @@ const path=require('node:path');
     const context=await browser.newContext({ignoreHTTPSErrors:true,httpCredentials:{username:'admin',password:'web-test-password'},viewport:{width:1500,height:1050}});
     await context.addInitScript(()=>localStorage.setItem('pnt.mapSurface','local'));
     const page=await context.newPage(),errors=[],external=[];
-    const url=process.argv[2];if(!url)throw Error('Usage: node tests/WebChecks/browser.cjs <WebChecks --serve URL>');
+    const url=process.argv[2];if(!url)throw Error('Usage: node scripts/tests/WebChecks/browser.cjs <WebChecks --serve URL>');
     page.on('pageerror',e=>errors.push(e.message));
     const ionTile=await (await page.request.get(url+'/assets/cesium/Assets/Textures/NaturalEarthII/0/0/0.jpg')).body();
     const flatTerrain=Buffer.alloc(65*65*2+1);for(let i=0;i<65*65;i++)flatTerrain.writeUInt16LE(5000,i*2);

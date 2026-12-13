@@ -61,7 +61,7 @@ startupLog.SetAccessControl(startupAcl);
 var diagnosticsDescriptor = diagnostics.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
 var startupDescriptor = startupLog.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm();
 File.SetAttributes(database, FileAttributes.ReadOnly);
-var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/access.ps1"));
+var helper = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../scripts/deploy/access.ps1"));
 // Delete an enumerated SQLite temporary file immediately before SetAccessControl.
 var disappearing=Path.Combine(fixture,"PNT.DB-SHM.tmp");File.WriteAllText(disappearing,"temporary");
 var helperSource=File.ReadAllText(helper);

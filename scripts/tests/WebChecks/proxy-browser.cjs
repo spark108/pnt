@@ -166,5 +166,5 @@ async function checkProxyPanel(url) {
 }
 
 const url = process.argv[2];
-if (!url) throw Error('Usage: node tests/WebChecks/proxy-browser.cjs <WebChecks --serve URL>');
+if (!url) throw Error('Usage: node scripts/tests/WebChecks/proxy-browser.cjs <WebChecks --serve URL>');
 checkProxyPanel(url).catch(error => { console.error(error); process.exitCode = 1; });

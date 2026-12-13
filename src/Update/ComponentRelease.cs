@@ -253,7 +253,7 @@ static class ComponentRelease
         var files = new List<(string Source, string Name)> { (binary, windows ? "pnt.exe" : "pnt") };
         var scripts = windows ? new[] { "pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1" } :
             new[] { "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh" };
-        files.AddRange(scripts.Select(name => (Path.Combine(source, name), name)));
+        files.AddRange(scripts.Select(name => (ReleaseKit.SourceFile(source, name), name)));
         using var web = WebBundle.Pack(Path.Combine(source, "web"));
         if (!windows && apt is not null && Directory.Exists(apt))
         {

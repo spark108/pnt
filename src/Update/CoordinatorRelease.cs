@@ -440,7 +440,7 @@ internal static class CoordinatorRelease
                 var shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
                 var dll = Path.Combine(work.FullName, "pnt-storage-properties.dll");
                 await Run(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                    Path.Combine(source, "deploy", "build-windows-properties.ps1"), "-Runtime", runtime, "-Output", dll], source, budget.Token);
+                    ReleaseKit.SourceFile(source, "deploy/build-windows-properties.ps1"), "-Runtime", runtime, "-Output", dll], source, budget.Token);
                 arguments.Add("-p:PntWithWinFsp=true");
                 arguments.Add("-p:PntWindowsProperties=" + dll);
             }

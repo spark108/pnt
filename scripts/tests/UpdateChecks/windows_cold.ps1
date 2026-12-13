@@ -1,5 +1,5 @@
 $ErrorActionPreference='Stop'
-$installer=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../deploy/pnt.ps1'))
+$installer=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../../pnt.ps1'))
 $installer=$installer.Replace('$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)','$true')
 $installer=$installer.Replace('pnt.exe','pnt-test.ps1')
 $installer=[regex]::Replace($installer,'(?m)^\s+Assert-PntColdExecutable \(Join-Path \$kit.*$','')

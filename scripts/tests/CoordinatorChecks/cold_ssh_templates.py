@@ -13,7 +13,7 @@ import textwrap
 import unittest
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "src" / "Cluster" / "CoordinatorColdSsh.cs"
+SOURCE = Path(__file__).resolve().parents[3] / "src" / "Cluster" / "CoordinatorColdSsh.cs"
 SHELL = os.environ.get("PNT_TEST_SHELL", "/bin/sh")
 
 

@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2] / "proxy-packets"
 TARGETS = {
     "linux-x64": ("linux", "amd64"),
     "linux-arm64": ("linux", "arm64"),

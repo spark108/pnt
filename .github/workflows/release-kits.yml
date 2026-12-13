@@ -60,7 +60,7 @@ jobs:
           test -c /dev/fuse
           mkdir -p "$RUNNER_TEMP/pnt-storage-check/install"
           docker run --rm --network none --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
-            -v "$PWD/tests/StorageChecks:/tests:ro" -v "$RUNNER_TEMP/pnt-kit/apt:/packages:ro" \
+            -v "$PWD/scripts/tests/StorageChecks:/tests:ro" -v "$RUNNER_TEMP/pnt-kit/apt:/packages:ro" \
             -v "$RUNNER_TEMP/pnt-bin:/build:ro" -v "$RUNNER_TEMP/pnt-storage-check:/fixture" \
             -v "$RUNNER_TEMP/pnt-storage-check/install:/opt/pnt" "debian:$DEBIAN_VERSION" \
             sh -ec '

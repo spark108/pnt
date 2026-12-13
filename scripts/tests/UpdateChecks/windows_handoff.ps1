@@ -1,9 +1,11 @@
 $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
-$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../deploy/pnt.ps1'),[ref]$tokens,[ref]$errors)
+$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../../pnt.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Installer syntax errors.'}
 $handoff=$ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text.StartsWith('if($Action -eq ''update'' -and -not $SourcesReady -and -not $kit)')},$true) | Select-Object -First 1
 if(-not $handoff){throw 'Update handoff not found.'}
+$sourceScript=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Source-Script'},$true)
+if(-not $sourceScript){throw 'Source-Script not found.'}
 foreach($mode in @('success','pull-failed','child-failed')){
     $workspace=Join-Path ([IO.Path]::GetTempPath()) ('pnt-handoff-'+[guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path (Join-Path $workspace 'source/deploy') -Force | Out-Null
@@ -53,7 +55,7 @@ finally{
 }
 '@
     $runner=Join-Path $workspace 'runner.ps1'
-    [IO.File]::WriteAllText($runner,$prelude+"`n"+$handoff.Extent.Text+"`n"+$ending)
+    [IO.File]::WriteAllText($runner,$sourceScript.Extent.Text+"`n"+$prelude+"`n"+$handoff.Extent.Text+"`n"+$ending)
     $env:PNT_HANDOFF_TEST_ROOT=$workspace;$env:PNT_HANDOFF_TEST_MODE=$mode
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner
     $expected=if($mode -eq 'success'){'0'}else{'1'}

@@ -4,7 +4,7 @@ from pathlib import Path
 import urllib.request
 
 VERSION = "v5.1.2"
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2] / "web"
 
 
 def read(name):

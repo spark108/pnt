@@ -1054,7 +1054,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         db.Set("update_attempt_time", App.Now.ToString());
         var sourceFile = Path.Combine(App.ConfigDir,"source-dir");
         if (!File.Exists(sourceFile)) { Console.Error.WriteLine("pnt: путь исходников для автообновления не настроен."); return; }
-        var script = Path.Combine(File.ReadAllText(sourceFile).Trim(), OperatingSystem.IsWindows()?"deploy/pnt.ps1":"pnt.sh");
+        var script = ReleaseKit.SourceFile(File.ReadAllText(sourceFile).Trim(), OperatingSystem.IsWindows() ? "deploy/pnt.ps1" : "pnt.sh");
         if (!File.Exists(script)) { Console.Error.WriteLine("pnt: скрипт автообновления не найден: " + script); return; }
         try
         {

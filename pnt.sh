@@ -2,6 +2,18 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+source_file() {
+    case "$1" in
+        deploy/pnt.service) source_name=pnt.service ;;
+        pnt.sh) source_name=pnt.sh ;;
+        *) source_name=scripts/$1 ;;
+    esac
+    if [ -f "$SCRIPT_DIR/$source_name" ]; then
+        printf '%s\n' "$SCRIPT_DIR/$source_name"
+    else
+        printf '%s\n' "$SCRIPT_DIR/$1"
+    fi
+}
 REPOSITORY=https://github.com/spark108/pnt.git
 INSTALL_DIR=/opt/pnt
 BIN=$INSTALL_DIR/pnt
@@ -390,7 +402,7 @@ prepare_cold_source() {
     SCRIPT_DIR=$TEMP_DIR/source
     as_invoker mkdir -m 700 "$SCRIPT_DIR"
     as_invoker tar --no-same-owner --no-same-permissions -xf "$snapshot" -C "$SCRIPT_DIR"
-    BUILD_UNIT=$SCRIPT_DIR/deploy/pnt.service
+    BUILD_UNIT=$(source_file deploy/pnt.service)
     step 'Бинарник согласованной ревизии собран' publish_source "$RELEASE_COMMIT"
 }
 
@@ -825,7 +837,7 @@ worker() {
     COLD_START_ATTEMPTED=0
     COLD_PRESERVE=0
     COLD_RECOVERY=''
-    BUILD_UNIT=$SCRIPT_DIR/deploy/pnt.service
+    BUILD_UNIT=$(source_file deploy/pnt.service)
     begin_stage 'Подготовка'
     trap finish_worker EXIT
     trap 'exit 1' HUP INT TERM
@@ -873,7 +885,7 @@ worker() {
         rmdir "$TEMP_DIR"
         TEMP_DIR=''
         export PNT_UPDATE_HANDOFF="$OP_ID"
-        exec /bin/sh "$SCRIPT_DIR/pnt.sh" _worker-current "$OP_ID" "$EVENT_ID"
+        exec /bin/sh "$(source_file pnt.sh)" _worker-current "$OP_ID" "$EVENT_ID"
     fi
     case "$ACTION" in
         install) install_local ;;
@@ -893,7 +905,7 @@ watch_operation() {
     result_file=$OPERATIONS/$op_id.result
     log_file=$OPERATIONS/$op_id.log
     stage_file=$OPERATIONS/$op_id.stage
-    . "$SCRIPT_DIR/deploy/operation-ui.sh"
+    . "$(source_file deploy/operation-ui.sh)"
     pnt_ui_start
     shown_bytes=0; last_stage=''; last_frame=''; stage='Подготовка'; percent=0
     while :; do
@@ -963,7 +975,7 @@ launch_operation() {
     if [ "${PNT_COORDINATED_UPDATE:-0}" = 1 ]; then coordinated_option=--setenv=PNT_COORDINATED_UPDATE=1; fi
     if ! systemd-run --unit="pnt-operation-$op_id" --collect --property=Type=exec --setenv="PNT_INVOKER=$(invoker)" \
         ${coordinated_option:+"$coordinated_option"} \
-        /bin/sh "$SCRIPT_DIR/pnt.sh" _worker "$action" "$op_id" "$@" >/dev/null; then
+        /bin/sh "$(source_file pnt.sh)" _worker "$action" "$op_id" "$@" >/dev/null; then
         if [ "$action" = remote ]; then ssh -S "$2" -O exit "$1" >/dev/null 2>&1 || true; fi
         die 'Could not launch background worker.'
     fi

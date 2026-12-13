@@ -13,6 +13,20 @@ static class ReleaseKit
     const string GitHub = "https://github.com/spark108/pnt/releases/download/";
     static readonly string[] Required = ["pnt", "pnt.sh", "deploy/pnt.service", "deploy/operation-ui.sh", "revision"];
 
+    // Source checkouts and installed kits use different paths for the same scripts.
+    internal static string SourceFile(string source, string kitPath)
+    {
+        var checkoutPath = kitPath switch
+        {
+            "deploy/pnt.ps1" => "pnt.ps1",
+            "deploy/pnt.service" => "pnt.service",
+            "pnt.sh" or "pnt.bat" => kitPath,
+            _ => Path.Combine("scripts", kitPath)
+        };
+        var candidate = Path.Combine(source, checkoutPath);
+        return File.Exists(candidate) ? candidate : Path.Combine(source, kitPath);
+    }
+
     // Older kits do not carry a target. Cache entries still bind them to a platform by name.
     internal static (string Revision, bool Complete) InspectLinux(string path, string? expectedTarget = null,
         string? expectedRevision = null, bool requireTarget = false)

@@ -18,7 +18,18 @@ $root=Join-Path $env:ProgramData 'PNT'
 $app=Join-Path $root 'app'
 $config=Join-Path $root 'config'
 $sourceFile=Join-Path $config 'source-dir'
-$source=Split-Path $PSScriptRoot -Parent
+function Source-Script([string]$Directory,[string]$Relative){
+    $name=if($Relative -eq 'deploy/pnt.ps1'){'pnt.ps1'}else{Join-Path 'scripts' $Relative}
+    $candidate=Join-Path $Directory $name
+    if(Test-Path -LiteralPath $candidate -PathType Leaf){return $candidate}
+    return (Join-Path $Directory $Relative)
+}
+$scriptRoot=if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pnt.csproj') -PathType Leaf){
+    $PSScriptRoot
+}else{
+    Split-Path $PSScriptRoot -Parent
+}
+$source=$scriptRoot
 if(-not $SourcesReady -and (Test-Path $sourceFile)){$source=[IO.File]::ReadAllText($sourceFile).Trim()}
 $exe=Join-Path $app 'pnt.exe'
 $repository='https://github.com/spark108/pnt.git'
@@ -140,7 +151,7 @@ try {
     if($cold -and ($Action -ne 'update' -or !$LocalOnly -or !$ComponentPackage -or $EventId -or $SourcesReady)){
         throw 'CoordinatorConfig requires a local-only update with a release package and its SHA-256.'
     }
-    . (Join-Path $PSScriptRoot 'access.ps1')
+    . (Source-Script $scriptRoot 'deploy/access.ps1')
     if($Action -eq 'repair'){
         Repair-PntAccess -DataPath (Join-Path $root 'data')
         Write-Output 'PNT data permissions repaired. Database and certificates preserved. Run pnt.bat update status to check the cluster.'
@@ -173,7 +184,7 @@ try {
         if($cold){$arguments+=" -CoordinatorConfig `"$CoordinatorConfig`""}
         $child=Start-Process powershell.exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $operations "$Operation.log") -RedirectStandardError (Join-Path $operations "$Operation.err")
         Write-Output "Background operation: $Action"
-        . (Join-Path $PSScriptRoot 'operation-ui.ps1')
+        . (Source-Script $scriptRoot 'deploy/operation-ui.ps1')
         $code=Watch-PntOperation -Directory $operations -Operation $Operation -Process $child -Action $Action
         Write-Output ("PNT operation result: $code")
         exit $code
@@ -268,7 +279,7 @@ try {
                 if((& git -C $source rev-parse HEAD) -ne $expected){throw 'Source revision differs from the update announcement.'}
             }else{Native git -Arguments @('-C',$source,'pull','--ff-only','origin',$branch)}
             Stage 'Sources updated from GitHub'
-            & (Join-Path $source 'deploy\pnt.ps1') -Action update -Worker -Operation $Operation -EventId $EventId -SourcesReady -UpdateLock $lock -LocalOnly:$LocalOnly
+            & (Source-Script $source 'deploy/pnt.ps1') -Action update -Worker -Operation $Operation -EventId $EventId -SourcesReady -UpdateLock $lock -LocalOnly:$LocalOnly
             if(-not (Test-Path $result)){throw 'Updated worker exited without a result.'}
             $code=[int]([IO.File]::ReadAllText($result));$success=($code -eq 0);exit $code
         }
@@ -300,7 +311,7 @@ try {
             if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
             Begin-Stage 'Building PNT' 55
             $shellExtension=Join-Path $temp 'pnt-storage-properties.dll'
-            & (Join-Path $source 'deploy/build-windows-properties.ps1') -Runtime $rid -Output $shellExtension
+            & (Source-Script $source 'deploy/build-windows-properties.ps1') -Runtime $rid -Output $shellExtension
             Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true',"-p:PntWindowsProperties=$shellExtension",'-o',$build);Stage 'Binary built'
             $releaseRevision=& git -C $source rev-parse HEAD
         }
