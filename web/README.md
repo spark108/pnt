@@ -7,10 +7,19 @@ Development sources include `index.html`, `acp.js`, `acp-globe.js`,
 The bundled Tabler CSS and JavaScript are served from the same node. The current
 ACP requires no npm build. The React proxy assets are kept for older bundles.
 
-The release kit carries the web archive. The installer publishes it to
-`system:/var/www/<commit>/<sha256>/web.zip` in PNT Storage. To publish an
-updated web directory for the current installed version, run
-`pnt cache web-publish-directory installed web` on a node with PNT Storage.
+The release kit carries the web archive as input to publication. In a cluster,
+the main coordinator unpacks it and publishes regular files under
+`system:/var/www/html`. PNT Storage keeps the file versions for each release,
+and HTTPS uses the versions that match the installed binary. Other nodes
+copy a file into their local PNT Storage when it is first requested and verify
+the coordinator's signature and the file checksum. To publish a web directory
+for the installed version, run `pnt cache web-publish-directory installed web`
+on the main coordinator.
+
+After an upgrade, each node migrates its catalogued web archives once the update
+audit is cleared. It retains historical file versions and removes the original
+archive only after checking each extracted file in PNT Storage. If verification
+fails, the legacy archive remains available for a retry.
 
 Node monitoring reads the JSON snapshot from
 `system:/dev/cluster/sensors/<node_id>` through the authenticated HTTP route

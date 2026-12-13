@@ -42,12 +42,12 @@ internal sealed partial class StorageControl : IDisposable
     readonly string? initializationError;
     StorageBlockStore? store;
     StorageFileSystem? files;
-    volatile Func<StorageWebFiles?>? webFiles;
+    volatile Func<string, CancellationToken, Task<byte[]?>>? webAssetReader;
     volatile StorageDevice[] devices = [];
     int active;
     bool stopped;
     internal long Created { get; } = App.Now;
-    internal Func<StorageWebFiles?>? WebFiles { get => webFiles; set => webFiles = value; }
+    internal Func<string, CancellationToken, Task<byte[]?>>? WebAssetReader { get => webAssetReader; set => webAssetReader = value; }
     internal StorageDevice[] Devices { private get => devices; set => devices = StorageDevice.Validate(value); }
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
@@ -192,8 +192,8 @@ internal sealed partial class StorageControl : IDisposable
             if (defaultVolume is not null) localBlocks.EnsureDefaultVolume(defaultVolume);
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
                 () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles,
-                () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites,
-                () => WebFiles?.Invoke(), () => Devices);
+                () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites, () => Devices,
+                (path, cancellation) => WebAssetReader?.Invoke(path, cancellation) ?? Task.FromResult<byte[]?>(null));
             active++;
             return (localBlocks, localFiles);
         }
@@ -594,7 +594,7 @@ internal sealed partial class StorageControl : IDisposable
             var hasPath = list.Length > 0 && list[0] != "--area";
             return files.List(Area(hasPath ? list[1..] : list), hasPath ? list[0] : "/");
         }
-        if (args is ["stat", var stat, .. var statOptions]) return files.Stat(Area(statOptions), stat);
+        if (args is ["stat", var stat, .. var statOptions]) return files.Stat(Area(statOptions), stat, token: token);
         if (args is ["mkdir", var directory, .. var directoryOptions]) return files.Mkdir(Area(directoryOptions), directory);
         if (args is ["move", var source, var dest, .. var moveOptions]) return files.Move(Area(moveOptions), source, dest);
         if (args is ["copy", var copySource, var copyDest, .. var copyOptions])

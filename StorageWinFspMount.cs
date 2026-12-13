@@ -146,7 +146,7 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override int GetSecurityByName(string fileName, out uint attributes, ref byte[] securityDescriptor)
         {
-            var info = core.UseFiles(files => files.Stat(area.Name, Portable(fileName)), token);
+            var info = core.UseFiles(files => files.Stat(area.Name, Portable(fileName), token: token), token);
             attributes = Info(info).FileAttributes;
             if (securityDescriptor is not null) securityDescriptor = Descriptor(info);
             return STATUS_SUCCESS;
@@ -169,7 +169,7 @@ internal sealed class StorageWinFspMount : IDisposable
             var path = Portable(fileName);
             var handle = core.UseFiles(files =>
             {
-                var value = files.Stat(area.Name, path);
+                var value = files.Stat(area.Name, path, token: token);
                 var file = value.Entry.Directory ? null : new StorageMountedFile(core, network, area.Name, files.Open(area.Name, path, token: token), token);
                 return new OpenFile(value, file, (createOptions & WriteThrough) != 0, grantedAccess);
             }, token);

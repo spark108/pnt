@@ -76,6 +76,7 @@ static class WebChecks
             try{await imagery.Get(3,1,2,cancel.Token);throw new Exception("Tile cancellation ignored");}catch(OperationCanceledException){}
         }
         db.Put(new Node(self,"Amsterdam","8.8.8.8",Certificate.Fingerprint(cert),App.Now));
+        await CheckLegacyWebArchiveMigration(folder, db, cert);
         db.PutVpn(new VpnServer("bbbbbbbbbbbbbbbb","VPN Frankfurt",App.Now));
         using var handler=new GeoHandler();using var http=new HttpClient(handler);var geo=new GeoLocations(db,http);
         Assert(!GeoLocations.Public("192.168.1.1")&&!GeoLocations.Public("100.64.0.1")&&!GeoLocations.Public("::1")&&GeoLocations.Public("8.8.8.8"),"Private IP classification failed");
@@ -146,6 +147,7 @@ static class WebChecks
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
         var revision=new string('a',40);
         using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
+        storage.CanPublishWebFiles = () => true;
         var storageNetwork = new StorageNetwork(db, cert);
         storage.Attach(storageNetwork);
         var sensors = new NodeMetrics();
@@ -167,8 +169,10 @@ static class WebChecks
         Assert(storage.UseFiles(files =>
         {
             var root = files.List("system", "/var/www").Single(file => file.Entry.Name == "html");
-            return root.Entry.Directory && files.List(root.Entry.Id).Length == 0;
-        }, default), "The active web root was missing before a bundle was available.");
+            var folders = files.List(root.Entry.Id);
+            return root.Entry.Directory && folders.All(file => file.Entry.Directory) &&
+                folders.Any(file => file.Entry.Name == "assets");
+        }, default), "The active web root should contain only its standard directories before a bundle is available.");
         var storageOperations = new CoordinatorNodeOperations(db, cert, null, new RouteTransport(db, cert),
             (operation, token) => operation.Kind == WebStorage.Operation
                 ? storage.ApplyWebStorage(operation.Payload, storageNetwork, token)
@@ -238,29 +242,20 @@ static class WebChecks
             Assert((await client.GetAsync(sensorApi+"0000000000000000")).StatusCode==HttpStatusCode.NotFound,"A nonexistent node received a sensor file.");
             using(var web=WebBundle.Pack(Path.Combine(AppContext.BaseDirectory,"web"))!)
             {
-                await components.Publish(WebBundle.Name(revision), web, default);
-                web.Position = 0;
-                using (var zip = new System.IO.Compression.ZipArchive(web, System.IO.Compression.ZipArchiveMode.Update, leaveOpen: true))
+                storage.CanPublishWebFiles = () => false;
+                try
                 {
-                    zip.GetEntry("index.html")!.Delete();
-                    using var page = new StreamWriter(zip.CreateEntry("index.html").Open());
-                    page.Write("Web panel for a different PNT revision");
+                    await components.Publish(WebBundle.Name(revision), web, default);
+                    throw new Exception("An ordinary node published a web release.");
                 }
+                catch (UnauthorizedAccessException) { }
+                storage.CanPublishWebFiles = () => true;
                 web.Position = 0;
-                await components.Publish(WebBundle.Name(new string('b', 40)), web, default);
+                await components.Publish(WebBundle.Name(revision), web, default);
             }
-            Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null)?.Path.StartsWith(WebBundle.StorageRoot,StringComparison.Ordinal),default)==true,
-                "Web bundle was not stored in the system web folder.");
-            Assert(storage.UseFiles(files =>
-            {
-                var bundle = files.Distribution(WebBundle.Name(revision), null)!;
-                var legacy = "/web/" + bundle.Path[WebBundle.StorageRoot.Length..];
-                return files.Open("system", legacy).Version.Id == files.Open("system", bundle.Path).Version.Id &&
-                    files.Versions("system", legacy, false).Any(version => version.Head);
-            }, default), "The legacy web path no longer resolves to the current bundle and history.");
-            var activeWeb = new WebAssets(storage, components, revision);
-            storage.WebFiles = () => activeWeb.Current(default);
-            panel.Assets = activeWeb;
+            Assert(storage.UseFiles(files=>files.Distribution(WebBundle.Name(revision),null),default) is null,
+                "A new web archive was stored in the distribution catalog.");
+            panel.Assets = new WebAssets(storage, components, revision);
             var expectedHtml = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "web", "index.html"));
             var visibleHtml = storage.UseFiles(files =>
             {
@@ -272,6 +267,8 @@ static class WebChecks
                 var page = files.Open("system", webRoot + "/index.html", includeLocal: false);
                 Assert(files.Stat("system", webRoot + "/index.html").Heads.Single().Size == expectedHtml.Length,
                     "The active index metadata did not describe the mounted file.");
+                Assert(page.Content is null && files.Open("system", "/web/html/index.html").Version.Id == page.Version.Id,
+                    "The web file is virtual or the legacy path cannot resolve the same stored version.");
                 return files.Read(page, 0, null, default).Single().ToArray();
             }, default);
             Assert(visibleHtml.SequenceEqual(expectedHtml) && (await client.GetByteArrayAsync("/")).SequenceEqual(visibleHtml),
@@ -282,7 +279,10 @@ static class WebChecks
                 await ftp.Transfer("system", webRoot + "/index.html", transfer, 0, upload: false, default);
                 Assert(transfer.ToArray().SequenceEqual(visibleHtml), "FTPS did not see the same active index file.");
             }
-            Console.WriteLine("PASS: active revision provides the same HTML through the Storage namespace, HTTPS and FTPS.");
+            await storage.PublishWebFiles(new string('b', 40), new Dictionary<string, byte[]>
+                { ["index.html"] = System.Text.Encoding.UTF8.GetBytes("Web panel for a different PNT revision") }, default);
+            Assert((await client.GetByteArrayAsync("/")).SequenceEqual(visibleHtml), "The old binary served files of a different revision.");
+            Console.WriteLine("PASS: real ACP files through Storage, HTTPS and FTPS, with HTTP pinned to the installed revision.");
             Assert(state.GetProperty("traffic")[0].GetProperty("sentBytesPerSecond").GetDouble()==250000,"Web state omitted link throughput");
             Assert(state.GetProperty("nodes").EnumerateArray().Single(n=>n.GetProperty("id").GetString()=="bbbbbbbbbbbbbbbb").GetProperty("vpn").GetBoolean(),"VPN marker missing from state");
             Assert(state.GetProperty("cesium").GetProperty("configured").GetBoolean()&&!state.GetRawText().Contains(MasterToken),"State leaked master token");
@@ -572,6 +572,83 @@ static class WebChecks
             try { operation(); }
             catch (InvalidDataException error) when (error.Message.Contains("Tabler ACP", StringComparison.Ordinal)) { return; }
             throw new Exception("An ACP index with missing assets was accepted.");
+        }
+    }
+
+    static async Task CheckLegacyWebArchiveMigration(string folder, Store db, System.Security.Cryptography.X509Certificates.X509Certificate2 cert)
+    {
+        var self = Certificate.Id(cert);
+        var audit = false;
+        var data = Directory.CreateDirectory(Path.Combine(folder, "web-migration")).FullName;
+        using var storage = new StorageControl(data, self, cert, installationDirectory: data, auditReadOnly: () => audit);
+        storage.CanPublishWebFiles = () => true;
+        using var legacyCache = new ComponentCache(db, cert, Path.Combine(folder, "legacy-web-input"));
+        using var components = new ComponentCache(db, cert);
+        components.BindStorage(storage);
+        var revision = new string('c', 40);
+        var modernRevision = new string('d', 40);
+        var brokenRevision = new string('e', 40);
+        using var modern = Bundle("current ACP");
+        await components.Publish(WebBundle.Name(modernRevision), modern, default);
+        using var older = Bundle("old ACP");
+        using var alternate = Bundle("alternate ACP");
+        using var broken = new MemoryStream("broken ZIP"u8.ToArray());
+        var first = await Seed(revision, older);
+        var second = await Seed(revision, alternate);
+        var invalid = await Seed(brokenRevision, broken);
+        audit = true;
+        await components.MigrateLegacyWebArchives(default);
+        Assert(storage.LegacyWebArchives(default).Length == 3, "Audit removed a legacy ACP archive.");
+        audit = false;
+        await components.MigrateLegacyWebArchives(default);
+        await components.MigrateLegacyWebArchives(default);
+        Assert(storage.LegacyWebArchives(default) is [{ Manifest.Name: var name }] && name == invalid.Name,
+            "Migration left a valid archive or removed the damaged one.");
+        Assert(storage.UseFiles(files => files.Distribution(first.Name, first.Sha256) is null &&
+            files.Distribution(second.Name, second.Sha256) is null &&
+            files.List("system", "/var/www").All(file => file.Entry.Name != revision), default),
+            "Migration left legacy catalog entries or directories.");
+        var index = StorageFileSystem.ActiveWebRoot + "/index.html";
+        var versions = storage.UseFiles(files =>
+        {
+            var current = files.Open("system", index);
+            Assert(current.Content is null && Encoding.UTF8.GetString(files.Read(current, 0, null, default).Single().Span) == "current ACP",
+                "Historical migration changed the currently visible ACP file.");
+            return files.Versions("system", index, false).Select(version => Encoding.UTF8.GetString(
+                files.Read(files.Open("system", index, version.Id), 0, null, default).Single().Span)).ToArray();
+        }, default);
+        Assert(versions.Contains("old ACP") && versions.Contains("alternate ACP"), "A distinct legacy asset was lost.");
+        Assert((await storage.ReadWebAsset(revision, "assets/cesium/Cesium.js", default)) is { Length: > 0 },
+            "The migrated release does not expose its extracted Cesium file.");
+        Console.WriteLine("PASS: legacy ACP migration expands archives, keeps versions and rejects damaged input during repeatable cleanup.");
+
+        async Task<CachedComponent> Seed(string sha, Stream input)
+        {
+            var manifest = await legacyCache.Publish(WebBundle.Name(sha), input, default);
+            input.Position = 0;
+            await storage.UseFilesAsync(async files => { await files.StoreDistribution(manifest, input, default); return true; }, default);
+            return manifest;
+        }
+
+        static MemoryStream Bundle(string title)
+        {
+            using var globe = new MemoryStream();
+            using (var zip = new ZipArchive(globe, ZipArchiveMode.Create, leaveOpen: true))
+            using (var script = new StreamWriter(zip.CreateEntry("Cesium.js").Open())) script.Write("fixture");
+            var archive = new MemoryStream();
+            using (var zip = new ZipArchive(archive, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var name in new[] { "index.html", "proxy/index.html", "proxy/proxy.css", "proxy/proxy.js", "geography.json" })
+                {
+                    using var text = new StreamWriter(zip.CreateEntry(name).Open());
+                    text.Write(name == "index.html" ? title : "fixture");
+                }
+                using var entry = zip.CreateEntry("cesium.zip").Open();
+                globe.Position = 0;
+                globe.CopyTo(entry);
+            }
+            archive.Position = 0;
+            return archive;
         }
     }
 

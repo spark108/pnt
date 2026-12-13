@@ -32,11 +32,12 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 ftp.Storage = new(value, storageNetwork);
                 components.BindStorage(value);
                 value.DistributionCommitted = components.EnqueuePublishedDistribution;
+                value.CanPublishWebFiles = () => Migration?.SystemWrites == true ||
+                    db.Get("cluster") is null && db.Get("left") != "1";
                 if (ComponentRelease.Installed is { } revision)
                 {
-                    var assets = new WebAssets(value, components, revision);
-                    value.WebFiles = () => assets.Current(stop.Token);
-                    web.Assets = assets;
+                    value.WebAssetReader = (path, token) => components.FetchWebAsset(revision, path, token);
+                    web.Assets = new WebAssets(value, components, revision);
                 }
             }
         }
@@ -130,7 +131,8 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             Task.WhenAll(storageNetwork.RunSync(storage, stop.Token), storageNetwork.RunVolumeDrains(storage, stop.Token)) : Task.CompletedTask;
         var mountWork = Storage?.RunMounts(storageNetwork, stop.Token) ?? Task.CompletedTask;
         var componentWork = Storage is null ? Task.CompletedTask :
-            Task.WhenAll(components.MaintainStorage(stop.Token), components.ReplicateSystemDistribution(stop.Token));
+            Task.WhenAll(components.MaintainStorage(stop.Token), components.ReplicateSystemDistribution(stop.Token),
+                components.MaintainWebPublication(stop.Token));
         var tapWork = tap.Run(stop.Token);
         proxy.Tap = tap;
         var proxyWork = proxy.Run(stop.Token);
@@ -660,6 +662,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                     await Peer.Send(stream,new Message("interfaces",id,Interfaces:Forwarding.Interfaces(),RequestId:request.RequestId));
                 break;
             case "tunnel": await Tunnel(stream, request); break;
+            case ComponentCache.WebAssetRequest when routed:
+                await components.ServeWebAsset(stream, request, stop.Token);
+                break;
             case ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or ComponentCache.DistributionHint when routed:
                 await components.Serve(stream, request, stop.Token);
                 break;
@@ -765,7 +770,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or NodeDeviceRequest or
                 CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
-                ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorUpdateControl.RemoteRequest or
+                ComponentCache.DistributionHint or ComponentCache.WebAssetRequest or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorUpdateControl.RemoteRequest or
                 CoordinatorRolloutRuntime.Request or CoordinatorTopology.PresenceRequest or CoordinatorTopology.PartitionReport or
                 CoordinatorSettingsRouting.Request or CoordinatorTopology.PartitionSettingsRequest or CoordinatorTopology.PartitionSettingsReport or
                 CoordinatorTickets.RemoteList or CoordinatorTickets.RemoteResolve or CoordinatorTopology.EditRequest or

@@ -62,6 +62,7 @@ static class WindowsMountChecks
             if (!File.ReadAllText(owner).Contains(Certificate.Id(cert), StringComparison.Ordinal))
                 throw new Exception("The owning node cannot read its physical passport through WinFsp.");
             CheckLocalProjectionAccess(system.Path + "\\");
+            CheckWebAssetRead(core, system.Path + "\\");
             try
             {
                 File.WriteAllText(Path.Combine(system.Path + "\\", "denied.txt"), "denied");
@@ -80,6 +81,27 @@ static class WindowsMountChecks
             Console.WriteLine("PASS: native WinFsp writes, file and directory metadata, pool size, system protection and version inspection through file handles.");
         }
         finally { sandbox.Delete(recursive: true); }
+    }
+
+    static void CheckWebAssetRead(StorageControl core, string system)
+    {
+        var revision = new string('a', 40);
+        var expected = "ACP direct file"u8.ToArray();
+        var path = Path.Combine(system, "var", "www", "html", "index.html");
+        var fetched = 0;
+        core.WebAssetReader = async (asset, token) =>
+        {
+            if (asset != "index.html") return null;
+            Interlocked.Increment(ref fetched);
+            await core.StoreWebReplica(revision, asset, expected, token);
+            return expected;
+        };
+        if (!File.ReadAllBytes(path).SequenceEqual(expected) || fetched == 0)
+            throw new Exception("WinFsp did not fetch the uncached ACP file on its first direct read.");
+        core.WebAssetReader = null;
+        if (!File.ReadAllBytes(path).SequenceEqual(expected))
+            throw new Exception("WinFsp did not reopen the persisted ACP file.");
+        Console.WriteLine("PASS: direct WinFsp reads fetch and persist an ordinary ACP file.");
     }
 
     static void CheckAuditMode(string folder, Action<bool> freeze)

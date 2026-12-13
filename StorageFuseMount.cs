@@ -137,7 +137,7 @@ internal sealed class StorageFuseMount : IDisposable
                 return 0;
             }
             var path = Decode(pointer);
-            var item = core.UseFiles(files => files.Stat(area, path), lifetime.Token);
+            var item = core.UseFiles(files => files.Stat(area, path, token: lifetime.Token), lifetime.Token);
             mode = Mode(item.Entry.Directory, StorageSystemLocalFiles.IsRestricted(item));
             var version = item.Heads.FirstOrDefault();
             size = version?.Size ?? 0;

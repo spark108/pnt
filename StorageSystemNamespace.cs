@@ -23,7 +23,6 @@ internal sealed partial class StorageFileSystem
     {
         var path = LogicalPath(parts);
         if (Within(path, StorageSystemView.Root)) return systemView.Resolve(path, includeLocal);
-        if (ActiveWebPath(path) is { } webPath) return ResolveWebView(webPath);
         if (Named(path, "/mnt/system")) return SystemMountDescriptor();
         if (Within(path, DeviceRoot)) return ResolveDeviceView(parts, path, includeLocal);
         if (Within(path, "/bin") || Within(path, "/mnt") || Within(path, "/etc/pnt/local") || Within(path, "/var/logs/local"))
@@ -66,7 +65,6 @@ internal sealed partial class StorageFileSystem
         Folder(folder.Info.Entry);
         return folder.Path switch
         {
-            var path when Within(path, ActiveWebRoot) => WebChildren(folder.Info.Entry.Id),
             var path when Within(path, DeviceRoot) => DeviceChildren(path, includeLocal),
             "/bin" => [SystemDirectory("/bin/pnt", includeLocal).Info],
             "/mnt" => [.. ReadMetadata(meta => meta.Areas().Where(area => area.Id != StorageMetadata.SystemArea)
@@ -117,14 +115,9 @@ internal sealed partial class StorageFileSystem
                 systemView.Directory(DeviceRoot, directory.Id).Info];
         }
         if (directory.Area == StorageMetadata.SystemArea && directory.Parent is { } parentId &&
-            (Named(directory.Name, "pnt") || Named(directory.Name, "logs") || Named(directory.Name, "www")))
+            (Named(directory.Name, "pnt") || Named(directory.Name, "logs")))
         {
             var parent = meta.Entry(parentId);
-            if (parent.Parent == StorageMetadata.SystemArea && Named(parent.Name, "var") && Named(directory.Name, "www"))
-            {
-                var entries = children.Where(child => !Named(child.Name, "html")).Select(child => Info(meta, child));
-                return [.. entries, systemView.Directory(ActiveWebRoot, directory.Id).Info];
-            }
             if (parent.Parent == StorageMetadata.SystemArea &&
                 (Named(directory.Name, "pnt") && Named(parent.Name, "etc") || Named(directory.Name, "logs") && Named(parent.Name, "var")))
             {

@@ -60,7 +60,7 @@ internal static class WebBundle
         catch { output.Dispose(); throw; }
     }
 
-    internal static (Dictionary<string, byte[]> Files, Dictionary<string, byte[]> Cesium) Read(Stream input)
+    internal static (Dictionary<string, byte[]> Files, Dictionary<string, byte[]> Cesium) Read(Stream input, bool includeLegacyAssets = false)
     {
         var files = ReadZip(input, AllowedNames.Contains, Maximum);
         var acpCount = Acp.Count(files.ContainsKey);
@@ -79,9 +79,36 @@ internal static class WebBundle
         var globe = ReadZip(cesium, PortableAssetPath, 96 * 1024 * 1024);
         if (!globe.ContainsKey("Cesium.js")) throw new InvalidDataException("Комплект Cesium неполный.");
         files.Remove("cesium.zip");
-        if (completeAcp)
+        if (completeAcp && !includeLegacyAssets)
             foreach (var name in LegacyProxy) files.Remove(name);
         return (files, globe);
+    }
+
+    internal static Dictionary<string, byte[]> PublicationFiles(Stream input, bool includeLegacyAssets = false)
+    {
+        var (files, cesium) = Read(input, includeLegacyAssets);
+        var paths = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var (name, data) in files)
+        {
+            var path = name switch
+            {
+                "index.html" or "proxy/index.html" => name,
+                "proxy/proxy.css" or "proxy/proxy.js" => "assets/" + name["proxy/".Length..],
+                _ => "assets/" + name
+            };
+            paths.Add(path, data);
+        }
+        foreach (var (name, data) in cesium) paths.Add("assets/cesium/" + name, data);
+        return paths;
+    }
+
+    internal static bool ValidPublishedPath(string path)
+    {
+        if (path is "index.html" or "proxy/index.html") return true;
+        if (path.StartsWith("assets/cesium/", StringComparison.Ordinal))
+            return path.Length > 14 && PortableAssetPath(path[14..]);
+        if (!path.StartsWith("assets/", StringComparison.Ordinal)) return false;
+        return path[7..] is "geography.json" or "proxy.css" or "proxy.js" || AcpAssets.Contains(path[7..]);
     }
 
     static bool UsesTargetAssets(string index) => AcpTarget.Any(name => index.Contains(name, StringComparison.Ordinal));
@@ -132,75 +159,32 @@ internal static class WebBundle
 
 internal sealed class WebAssets(StorageControl storage, ComponentCache components, string revision)
 {
-    readonly SemaphoreSlim gate = new(1, 1);
-    StorageWebFiles? snapshot;
-    long checkAfter;
-
-    internal StorageWebFiles? Current(CancellationToken token) => Load(token).GetAwaiter().GetResult();
-
-    async Task<StorageWebFiles?> Load(CancellationToken token)
-    {
-        if (App.Now < Interlocked.Read(ref checkAfter)) return Volatile.Read(ref snapshot);
-        await gate.WaitAsync(token);
-        try
-        {
-            if (App.Now < checkAfter) return snapshot;
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
-            limit.CancelAfter(TimeSpan.FromSeconds(20));
-            try
-            {
-                var loaded = await components.OpenWebBundle(WebBundle.Name(revision), snapshot?.Hash, limit.Token);
-                if (loaded is { } bundle)
-                {
-                    using var input = bundle.Data;
-                    var (files, cesium) = WebBundle.Read(input);
-                    var paths = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-                    foreach (var (name, data) in files)
-                    {
-                        var path = name switch
-                        {
-                            "index.html" or "proxy/index.html" => name,
-                            "proxy/proxy.css" or "proxy/proxy.js" => "assets/" + name["proxy/".Length..],
-                            _ => "assets/" + name
-                        };
-                        paths.Add(path, data);
-                    }
-                    foreach (var (name, data) in cesium) paths.Add("assets/cesium/" + name, data);
-                    Volatile.Write(ref snapshot, new(bundle.Hash, paths, App.Now));
-                }
-            }
-            catch (Exception error) when (!token.IsCancellationRequested && error is IOException or InvalidDataException or OperationCanceledException)
-            { Console.Error.WriteLine("pnt: web assets: " + error.Message); }
-            Interlocked.Exchange(ref checkAfter, App.Now + (snapshot is null ? 5_000 : 30_000));
-            return snapshot;
-        }
-        finally { gate.Release(); }
-    }
-
     internal async Task<IResult> Serve(string path, string contentType, HttpContext context, bool cache = false, string? fallbackPath = null)
     {
         var token = context.RequestAborted;
-        var current = await Load(token);
-        if (current is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-        if (!current.Files.ContainsKey(path))
-        {
-            if (fallbackPath is null || !current.Files.ContainsKey(fallbackPath)) return Results.NotFound();
-            path = fallbackPath;
-        }
         try
         {
-            var read = storage.UseFiles(files => files.Open("system", StorageFileSystem.ActiveWebRoot + '/' + path,
-                includeLocal: false), token);
-            if (read.Content is not { } data) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+            limit.CancelAfter(TimeSpan.FromSeconds(20));
+            byte[]? data;
+            try { data = await Read(path, limit.Token); }
+            catch (FileNotFoundException) when (fallbackPath is not null) { data = await Read(fallbackPath, limit.Token); }
+            if (data is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             if (cache) context.Response.Headers.CacheControl = "private, max-age=86400";
             return Results.Bytes(data, contentType);
         }
         catch (FileNotFoundException) { return Results.NotFound(); }
-        catch (Exception error) when (error is IOException or InvalidDataException)
+        catch (Exception error) when (!token.IsCancellationRequested && error is IOException or InvalidDataException or OperationCanceledException)
         {
             Console.Error.WriteLine("pnt: web assets: " + error.Message);
             return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
         }
+    }
+
+    async Task<byte[]?> Read(string path, CancellationToken token)
+    {
+        if (!WebBundle.ValidPublishedPath(path)) throw new FileNotFoundException();
+        return await storage.ReadWebAsset(revision, path, token) ?? await components.FetchWebAsset(revision, path, token);
     }
 
     internal static string CesiumType(string path) => Path.GetExtension(path).ToLowerInvariant() switch

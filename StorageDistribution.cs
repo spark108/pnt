@@ -100,9 +100,25 @@ internal sealed partial class StorageControl
 {
     internal const string DistributionRequest = "storage-distribution";
     internal Action<CachedComponent>? DistributionCommitted { get; set; }
+    internal Func<bool>? CanPublishWebFiles { get; set; }
 
     internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token)
     {
+        if (WebBundle.IsName(component.Name))
+        {
+            if (CanPublishWebFiles?.Invoke() != true || component.Publisher != node)
+                throw new UnauthorizedAccessException("Публиковать файлы ACP может только главный координатор PNT.");
+            if (component.Size is <= 0 or > WebBundle.Maximum)
+                throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
+            var data = new byte[checked((int)component.Size)];
+            await input.ReadExactlyAsync(data, token);
+            if (await input.ReadAsync(new byte[1], token) != 0 ||
+                Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data)) != component.Sha256)
+                throw new InvalidDataException("Комплект веб-панели не совпадает с подписанным манифестом.");
+            using var web = new MemoryStream(data, writable: false);
+            await PublishWebFiles(component.Name[8..], WebBundle.PublicationFiles(web), token);
+            return;
+        }
         var added = await UseFilesAsync(async files =>
         {
             var existing = files.Distribution(component.Name, component.Sha256) is not null;

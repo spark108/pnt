@@ -413,25 +413,45 @@ static class FtpChecks
                     "Receiver did not store the clone in its system area.");
             }
             Assert(!File.Exists(exported),"Distribution export survived the transfer scope.");
-            var webName = WebBundle.Name(revision);
-            using (var publisher = new ComponentCache(stores[0], certs[0]))
-            using (var receiver = new ComponentCache(stores[2], certs[2]))
-            using (var input = new MemoryStream(content, writable: false))
-            {
-                publisher.BindStorage(otherStorage);
-                receiver.BindStorage(cloneStorage);
-                var webComponent = await publisher.Publish(webName, input, stop.Token);
-                var remoteWeb = await receiver.OpenWebBundle(webName, null, stop.Token) ??
-                    throw new IOException("The signed web bundle was not fetched from the peer.");
-                await using var bundle = remoteWeb.Data;
-                using var received = new MemoryStream();
-                await bundle.CopyToAsync(received, stop.Token);
-                Assert(remoteWeb.Hash == webComponent.Sha256 && received.ToArray().SequenceEqual(content) &&
-                    cloneStorage.UseFiles(files => files.Distribution(webName, webComponent.Sha256), stop.Token) is not null,
-                    "The streamed web bundle changed or was not published to the receiving Storage.");
-            }
-            Console.WriteLine("PASS: verified web component streamed from a peer and retained in system.");
             Assert(otherStorage.UseFiles(files=>files.UniqueBytes(),stop.Token)==bytesBefore,"A second name duplicated the physical distribution blocks.");
+            using var webCoordinator = new Store(Path.Combine(directory, "web-coordinator.db"));
+            using var webReceiver = new Store(Path.Combine(directory, "web-receiver.db"));
+            webCoordinator.Set("self", ids[0]);
+            webReceiver.Set("self", ids[2]);
+            foreach (var webStore in new[] { webCoordinator, webReceiver })
+            {
+                webStore.Set("cluster", cluster);
+                foreach (var member in stores[0].Nodes()) webStore.Put(member);
+            }
+            webReceiver.ChangeRoutes(ids[0], _ => [new(ids[0], [ids[2], ids[1], ids[0]], 10, App.Now, 1, 0, 1, true)]);
+            var webAuthority = CoordinatorState.Bootstrap(webCoordinator, certs[0], revision);
+            CoordinatorState.Import(webReceiver, webAuthority, ids[0]);
+            otherStorage.CanPublishWebFiles = () => true;
+            var webIndex = Encoding.UTF8.GetBytes("<html>PNT Storage web file</html>");
+            await otherStorage.PublishWebFiles(revision, new Dictionary<string, byte[]>
+                { ["index.html"] = webIndex, ["assets/acp.css"] = Encoding.UTF8.GetBytes("body {}") }, stop.Token);
+            using (var receiver = new ComponentCache(webReceiver, certs[2]))
+            {
+                receiver.BindStorage(cloneStorage);
+                Assert(await cloneStorage.ReadWebAsset(revision, "index.html", stop.Token) is null,
+                    "The receiver had a web file before the first read.");
+                var bytes = await receiver.FetchWebAsset(revision, "index.html", stop.Token);
+                Assert(bytes is not null && bytes.SequenceEqual(webIndex), "The coordinator did not serve the authenticated web file.");
+                Assert((await cloneStorage.ReadWebAsset(revision, "index.html", stop.Token))?.SequenceEqual(webIndex) == true &&
+                    await cloneStorage.ReadWebAsset(revision, "assets/acp.css", stop.Token) is null,
+                    "The requested file was not persisted or an unrequested file was fetched.");
+                Assert(cloneStorage.UseFiles(files => files.Open("system", StorageFileSystem.ActiveWebRoot + "/index.html").Content is null,
+                    stop.Token), "The replicated file is not backed by regular Storage blocks.");
+                cloneStorage.WebAssetReader = (path, token) => receiver.FetchWebAsset(revision, path, token);
+                using var css = new MemoryStream();
+                var webFtp = new FtpStorage(cloneStorage, reverse);
+                await webFtp.Transfer("system", StorageFileSystem.ActiveWebRoot + "/assets/acp.css", css, 0, upload: false, stop.Token);
+                Assert(css.ToArray().AsSpan().SequenceEqual("body {}"u8) &&
+                    await cloneStorage.ReadWebAsset(revision, "assets/acp.css", stop.Token) is not null,
+                    "First FTPS read did not retain the requested web file.");
+                cloneStorage.WebAssetReader = null;
+            }
+            Console.WriteLine("PASS: first routed web request copies a signed file into regular local Storage blocks.");
             Console.WriteLine("PASS: system distribution publication, authenticated routed clone, block deduplication and temporary export cleanup.");
 
             var evacuated=RandomNumberGenerator.GetBytes(40_001);
@@ -537,7 +557,7 @@ static class FtpChecks
             try{var closing=await Line(secured).WaitAsync(TimeSpan.FromSeconds(3));Assert(closing.Length==0||closing.StartsWith("421"),"Unexpected disable response");if(closing.StartsWith("421"))Assert((await Line(secured).WaitAsync(TimeSpan.FromSeconds(3))).Length==0,"Disabled authenticated session remains open");}catch(IOException){}
             db.PutFtp(disabled);await Denied(async()=>{await FileService.Execute(db,new("stat",path,Settings:config.Id),null,stop.Token);},"Disabled backend retained access");
             Environment.SetEnvironmentVariable("PNT_DISABLE_QUIC", "1");
-            await Link(0, 1); await Link(1, 2); await Link(0, 2); await Link(1, 3);
+            await Link(0, 1); await Link(1, 2); await Link(1, 3);
             Routes();
             var router = new RouteTransport(stores[0], certs[0]);
             using (var initial = await router.Connect(ids[2], cancellation: stop.Token))

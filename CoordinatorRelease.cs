@@ -95,6 +95,7 @@ internal static class CoordinatorRelease
             }
             progress?.Invoke("publishing", null);
             await cache.Publish(name, path, token, expectedHash: digest);
+            await PublishWebFromKit(cache, path, revision, target, token);
             return (path, digest);
         }
 
@@ -141,9 +142,43 @@ internal static class CoordinatorRelease
                 throw new InvalidDataException("Контрольная сумма собранного комплекта PNT не совпала.");
             progress?.Invoke("publishing", null);
             await cache.Publish(name, prepared.Path, token, expectedHash: digest);
+            await PublishWebFromKit(cache, prepared.Path, revision, target, token);
             var stored = await cache.GetPinned(digest, ComponentCache.MaxSize,
                 _ => throw new IOException("Не удалось подтвердить сохранение комплекта в PNT Storage."), token);
             return (stored, digest);
+        }
+    }
+
+    internal static async Task PublishWebFromKit(ComponentCache cache, string package, string revision, string target,
+        CancellationToken token)
+    {
+        await using var source = File.OpenRead(package);
+        if (IsLinux(target))
+        {
+            using var gzip = new GZipStream(source, CompressionMode.Decompress);
+            using var tar = new System.Formats.Tar.TarReader(gzip);
+            while (await tar.GetNextEntryAsync(cancellationToken: token) is { } file)
+                if (file.Name == WebBundle.Archive)
+                {
+                    await Publish(file.DataStream!, file.Length);
+                    return;
+                }
+            return;
+        }
+        using var zip = new ZipArchive(source, ZipArchiveMode.Read);
+        if (zip.GetEntry(WebBundle.Archive) is { } entry)
+        {
+            using var web = entry.Open();
+            await Publish(web, entry.Length);
+        }
+
+        async Task Publish(Stream input, long size)
+        {
+            if (size is <= 0 or > WebBundle.Maximum) throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
+            var data = new byte[checked((int)size)];
+            await input.ReadExactlyAsync(data, token);
+            using var content = new MemoryStream(data, writable: false);
+            await ComponentRelease.PublishWeb(cache, revision, content, token);
         }
     }
 

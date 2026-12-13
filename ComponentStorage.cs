@@ -113,43 +113,21 @@ sealed partial class ComponentCache
         return new MemoryStream(await File.ReadAllBytesAsync(file, token), writable: false);
     }
 
-    internal async Task<(string Hash, Stream Data)?> OpenWebBundle(string name, string? current, CancellationToken token)
+    async Task<Stream?> OpenLegacyWebBundle(string name, CancellationToken token)
     {
         if (!WebBundle.IsName(name) || storage is not { } core) return null;
         if (ServedDistribution(name, null) is { } entry)
-        {
-            if (entry.Manifest.Sha256 == current) return null;
-            if (entry.Manifest.Size > WebBundle.Maximum) throw new InvalidDataException("Комплект веб-панели слишком большой.");
-            var data = new MemoryStream((int)entry.Manifest.Size);
-            try
-            {
-                await core.UseFilesAsync(async files =>
-                {
-                    await files.CopyDistribution(entry, (bytes, ct) => data.WriteAsync(bytes, ct).AsTask(), token);
-                    return true;
-                }, token);
-                data.Position = 0;
-                return (entry.Manifest.Sha256, data);
-            }
-            catch { data.Dispose(); throw; }
-        }
-        (CachedComponent Manifest, byte[] Bytes)? downloaded = null;
+            return await ReadLegacyWebArchive(core, entry, token);
+        byte[]? downloaded = null;
         var hash = await Find(name, null, WebBundle.Maximum, token, async (stream, offer, ct) =>
         {
             var contents = new byte[checked((int)offer.Size)];
             await stream.ReadExactlyAsync(contents, ct);
             if (Convert.ToHexStringLower(SHA256.HashData(contents)) != offer.Sha256)
                 throw new IOException("Контрольная сумма веб-панели PNT не совпала.");
-            downloaded = (offer.Component!, contents);
+            downloaded = contents;
         });
-        if (hash is null || downloaded is not { } web) return null;
-        using (var input = new MemoryStream(web.Bytes, writable: false))
-        {
-            try { await CommitToStorage(web.Manifest, input, token); }
-            catch (IOException error) when (!token.IsCancellationRequested)
-            { Console.Error.WriteLine("pnt: distribution: " + error.Message); }
-        }
-        return hash == current ? null : (hash, new MemoryStream(web.Bytes, writable: false));
+        return hash is null || downloaded is null ? null : new MemoryStream(downloaded, writable: false);
     }
 
     async Task<bool> ImportLegacy(CachedComponent component, CancellationToken token)
@@ -209,7 +187,7 @@ sealed partial class ComponentCache
         if (catalog is not { Length: > 0 and <= 24 }) return false;
         foreach (var component in catalog.OrderByDescending(component => StorageFileSystem.SystemPriorityComponent(component.Name)))
         {
-            if (!Valid(component) || ServedDistribution(component.Name, component.Sha256) is not null) continue;
+            if (WebBundle.IsName(component.Name) || !Valid(component) || ServedDistribution(component.Name, component.Sha256) is not null) continue;
             var replicas = members.OrderByDescending(member => ReplicaScore(component.Sha256, member), StringComparer.Ordinal).Take(2);
             if (!replicas.Contains(self)) continue;
             using var transfer = new ComponentCache(db, certificate);
@@ -247,6 +225,7 @@ sealed partial class ComponentCache
             var hash = Path.GetFileNameWithoutExtension(file);
             if (!HashIsValid(hash) || new FileInfo(file) is not { Exists: true, LinkTarget: null } original || !SizeIsValid(original.Length)) continue;
             var aliases = named.GetValueOrDefault(hash) ?? [];
+            if (aliases.Any(alias => WebBundle.IsName(alias.Component.Name))) continue;
             CachedComponent[] manifests = aliases.Count > 0 ? aliases.Select(alias => alias.Component).ToArray()
                 : [Sign("sha256-" + hash, hash, original.Length)];
             foreach (var manifest in manifests)

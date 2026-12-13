@@ -298,21 +298,25 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
 
     internal void Abandon(Guid draft) => Execute("DELETE FROM vfs_drafts WHERE id=$id", ("$id", Id(draft)));
 
-    internal StorageVersion Publish(Guid file, Guid area, Guid draft, long size, string node, Guid[] parents)
+    internal StorageVersion Publish(Guid file, Guid area, Guid draft, long size, string node, Guid[] parents, bool current = true)
     {
         var version = Guid.NewGuid();
         var digest = Digest(area, file, version, size, node, parents, draft);
-        var value = new StorageVersion(version, file, size, digest, node, App.Now, StorageChunker.Profile, parents, true);
+        var value = new StorageVersion(version, file, size, digest, node, App.Now, StorageChunker.Profile, parents, current);
         Execute("""
             INSERT INTO vfs_versions(id,entry,size,digest,author,created,profile,parents,head)
-            VALUES($id,$file,$size,$hash,$author,$time,$profile,$parents,1);
+            VALUES($id,$file,$size,$hash,$author,$time,$profile,$parents,$head);
             INSERT INTO vfs_parts(version,offset,length,hash)
             SELECT $id,offset,length,hash FROM vfs_draft_parts WHERE draft=$draft;
             """, ("$id", Id(version)), ("$file", Id(file)), ("$size", size), ("$hash", digest), ("$author", node),
-            ("$time", value.Created), ("$profile", value.Profile), ("$parents", JsonSerializer.Serialize(parents)), ("$draft", Id(draft)));
-        foreach (var parent in parents)
-            Execute("UPDATE vfs_versions SET head=0 WHERE id=$id AND entry=$file", ("$id", Id(parent)), ("$file", Id(file)));
-        UpdateBasicInfoForNewVersion(file, version);
+            ("$time", value.Created), ("$profile", value.Profile), ("$parents", JsonSerializer.Serialize(parents)), ("$draft", Id(draft)),
+            ("$head", current));
+        if (current)
+        {
+            foreach (var parent in parents)
+                Execute("UPDATE vfs_versions SET head=0 WHERE id=$id AND entry=$file", ("$id", Id(parent)), ("$file", Id(file)));
+            UpdateBasicInfoForNewVersion(file, version);
+        }
         Abandon(draft);
         return value;
     }

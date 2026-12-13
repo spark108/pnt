@@ -35,12 +35,14 @@ static class ComponentRelease
         using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(args is ["release-seed", _] ? 30 : 8));
         if (args is ["web-publish", var webRevision, var webArchive])
         {
+            if (db.Get("cluster") is not null && CoordinatorState.Load(db)?.Configuration.Coordinator != Certificate.Id(certificate)) return 0;
             await using var input = File.OpenRead(webArchive);
             await PublishWeb(cache, ResolveRevision(webRevision), input, limit.Token);
             return 0;
         }
         if (args is ["web-publish-directory", var directoryRevision, var assets])
         {
+            if (db.Get("cluster") is not null && CoordinatorState.Load(db)?.Configuration.Coordinator != Certificate.Id(certificate)) return 0;
             using var bundle = WebBundle.Pack(assets) ?? throw new DirectoryNotFoundException("Не найдены исходные файлы веб-панели.");
             await PublishWeb(cache, ResolveRevision(directoryRevision), bundle, limit.Token);
             return 0;
@@ -135,7 +137,7 @@ static class ComponentRelease
         return revision!.ToLowerInvariant();
     }
 
-    static async Task PublishWeb(ComponentCache cache, string revision, Stream input, CancellationToken token)
+    internal static async Task PublishWeb(ComponentCache cache, string revision, Stream input, CancellationToken token)
     {
         if (input.Length is <= 0 or > WebBundle.Maximum) throw new InvalidDataException("Недопустимый размер комплекта веб-панели.");
         WebBundle.Read(input);

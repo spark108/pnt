@@ -26,7 +26,8 @@ internal sealed partial class StorageFileSystem
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
         Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null,
         Func<NodePlacement[]>? placements = null, ReaderWriterLockSlim? auditGate = null, Func<bool>? auditReadOnly = null,
-        Func<bool>? auditSystemWrites = null, Func<StorageWebFiles?>? webFiles = null, Func<StorageDevice[]>? devices = null)
+        Func<bool>? auditSystemWrites = null, Func<StorageDevice[]>? devices = null,
+        Func<string, CancellationToken, Task<byte[]?>>? webAssetReader = null)
     {
         this.blocks = blocks;
         this.node = node;
@@ -34,7 +35,7 @@ internal sealed partial class StorageFileSystem
         this.auditGate = auditGate;
         this.auditReadOnly = auditReadOnly;
         this.auditSystemWrites = auditSystemWrites;
-        this.webFiles = webFiles;
+        this.webAssetReader = webAssetReader;
         this.devices = devices ?? (() => []);
         deviceMembers = members ?? (() => []);
         nodePlacements = placements ?? (() => []);
@@ -44,6 +45,7 @@ internal sealed partial class StorageFileSystem
         {
             meta.Initialize();
             meta.InitializeSystemDirectories();
+            meta.InitializeWebAssets();
             meta.MarkPublishedDistributionPriorities();
             meta.BootstrapJournal(identity);
             return true;
@@ -275,23 +277,27 @@ internal sealed partial class StorageFileSystem
         return ReadMetadata(meta => DirectoryChildren(meta, ResolveStored(meta, meta.Area(area), parts), includeLocal));
     }
 
-    internal StorageFileInfo Stat(string area, string path, bool includeLocal = true)
+    internal StorageFileInfo Stat(string area, string path, bool includeLocal = true, CancellationToken token = default)
     {
         var parts = StoragePath.Parse(path);
         if (IsSystem(area))
         {
             if (SystemMountTarget(parts) is { } target)
                 return target.Path == "/" ? ReadMetadata(meta => MountRootInfo(meta, meta.Area(target.Area))) :
-                    Stat(target.Area, target.Path, includeLocal: false);
+                    Stat(target.Area, target.Path, includeLocal: false, token: token);
             if (ResolveSystemView(parts, includeLocal) is { } resource) return resource.Info;
         }
-        return ReadMetadata(meta => Info(meta, ResolveStored(meta, meta.Area(area), parts)));
+        StorageFileInfo Stored() => ReadMetadata(meta => Info(meta, ResolveStored(meta, meta.Area(area), parts)));
+        try { return Stored(); }
+        catch (FileNotFoundException)
+        {
+            if (!FetchMissingWebAsset(area, parts, token).GetAwaiter().GetResult()) throw;
+            return Stored();
+        }
     }
 
     internal StorageFileInfo[] List(Guid id)
     {
-        if (id == webRootId || Volatile.Read(ref webView)?.Children.ContainsKey(id) == true)
-            return WebChildren(id);
         try { return ReadMetadata(meta => DirectoryChildren(meta, meta.Entry(id), includeLocal: true)); }
         catch (FileNotFoundException)
         {
@@ -363,7 +369,7 @@ internal sealed partial class StorageFileSystem
         {
             if (SystemMountTarget(parts) is { } target) return Versions(target.Area, target.Path, deleted);
             var pathName = LogicalPath(parts);
-            if (Within(pathName, DeviceRoot) || ActiveWebPath(pathName) is not null)
+            if (Within(pathName, DeviceRoot))
             {
                 var resource = ResolveSystemView(parts, includeLocal: false)!;
                 FileEntry(resource.Info.Entry);
@@ -416,18 +422,25 @@ internal sealed partial class StorageFileSystem
                 return new(StorageMetadata.SystemArea, view, resource.Content, resource.LocalFile);
             }
         }
-        return ReadMetadata(meta =>
+        try { return OpenStoredFile(name, parts, version); }
+        catch (FileNotFoundException) when (version is null)
         {
-            var area = meta.Area(name);
-            var entry = FileEntry(ResolveStored(meta, area, parts));
-            var value = version is { } selected ? meta.Version(selected) : Select(meta, entry.Id, null);
-            if (value.File != entry.Id)
-                value = meta.VersionHistory(area.Id, entry.Id).FirstOrDefault(previous => previous.Id == value.Id) ??
-                    throw new FileNotFoundException("Версия относится к другому файлу.");
-            meta.Verify(area.Id, value);
-            return new StorageRead(area.Id, value);
-        });
+            if (!await FetchMissingWebAsset(name, parts, token).ConfigureAwait(false)) throw;
+            return OpenStoredFile(name, parts, version);
+        }
     }
+
+    StorageRead OpenStoredFile(string name, string[] parts, Guid? version) => ReadMetadata(meta =>
+    {
+        var area = meta.Area(name);
+        var entry = FileEntry(ResolveStored(meta, area, parts));
+        var value = version is { } selected ? meta.Version(selected) : Select(meta, entry.Id, null);
+        if (value.File != entry.Id)
+            value = meta.VersionHistory(area.Id, entry.Id).FirstOrDefault(previous => previous.Id == value.Id) ??
+                throw new FileNotFoundException("Версия относится к другому файлу.");
+        meta.Verify(area.Id, value);
+        return new StorageRead(area.Id, value);
+    });
 
     IEnumerable<(StorageExtent Extent, int Start, int Count)> Range(StorageRead read, long offset, long? length, CancellationToken token)
     {
@@ -530,9 +543,10 @@ internal sealed partial class StorageFileSystem
 
     async Task<StorageVersion> WriteCore(string name, string path, Stream data, Guid? basis, CancellationToken token,
         StorageNetwork? network, CachedComponent? component, bool createOnly, Guid? file = null, bool requireLive = false,
-        bool systemOwned = false)
+        bool systemOwned = false, bool systemPriority = false, Action? checkAuthority = null, bool preserveCurrent = false)
     {
         var privileged = component is not null || systemOwned;
+        var prioritized = systemPriority || component is not null && SystemPriorityComponent(component.Name);
         // Remotely received components can still be read and staged locally, but only this
         // coordinator's signed publications may be saved to system during audit.
         var access = systemOwned || component?.Publisher == node ? WriteAccess.System : WriteAccess.User;
@@ -557,8 +571,7 @@ internal sealed partial class StorageFileSystem
             if (createOnly && current is not null) throw new StoragePathOccupiedException();
             if (file is not null && Select(meta, FileEntry(current!).Id, null).Id != basis) throw new StorageWriteConflictException();
             minimum = privileged ? 1 : meta.Policy(area, current?.Id ?? target.Parent.Id).Minimum;
-            priority = component is not null && SystemPriorityComponent(component.Name) ? StoragePriority.System :
-                meta.Priority(area.Id, current?.Id ?? target.Parent.Id);
+            priority = prioritized ? StoragePriority.System : meta.Priority(area.Id, current?.Id ?? target.Parent.Id);
             if (peers.Length + 1 < minimum) throw new IOException($"Политика требует устойчивого размещения на {minimum} узлах.");
             if (current is not null) basis = Select(meta, FileEntry(current).Id, basis).Id;
             else if (basis is not null) throw new FileNotFoundException("Файл для базовой версии не найден.");
@@ -590,6 +603,7 @@ internal sealed partial class StorageFileSystem
             token.ThrowIfCancellationRequested();
             return Change(meta =>
             {
+                checkAuthority?.Invoke();
                 meta.Stage(draft.Id, batch);
                 if (createOnly && meta.Child(draft.Parent, draft.Name) is not null)
                     throw new IOException("Путь назначения заняли во время импорта.");
@@ -601,14 +615,13 @@ internal sealed partial class StorageFileSystem
                 if (file is not null && Select(meta, entry.Id, null).Id != draft.Base) throw new StorageWriteConflictException();
                 if (!privileged && meta.Policy(meta.Area(name), entry.Id).Minimum > minimum)
                     throw new IOException("Политика изменилась во время записи. Повторите публикацию.");
+                var current = !preserveCurrent || !meta.Versions(entry.Id).Any(version => version.Head);
                 var version = meta.Publish(FileEntry(entry).Id, draft.Area, draft.Id, size, node,
-                    draft.Base is { } parent ? [parent] : []);
+                    current && draft.Base is { } parent ? [parent] : [], current);
                 if (component is not null && (path.StartsWith(DistributionRoot, StringComparison.Ordinal) ||
                     WebBundle.IsName(component.Name) && path.StartsWith(WebBundle.StorageRoot, StringComparison.Ordinal)))
-                {
                     meta.RecordDistribution(path, component);
-                    if (SystemPriorityComponent(component.Name)) meta.MarkSystemPriority(entry);
-                }
+                if (prioritized) meta.MarkSystemPriority(entry);
                 meta.RecordVersion(draft.Area, version, identity);
                 return version;
             }, access);

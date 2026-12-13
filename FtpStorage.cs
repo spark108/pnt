@@ -8,7 +8,7 @@ internal sealed class FtpStorage(StorageControl core, StorageNetwork network)
         files.List(area, path, includeLocal: false).Select(Entry).ToArray(), token);
 
     internal FileEntry Stat(string? area, string path, CancellationToken token) => area is null
-        ? Directory(Folder, "storage", core.Created) : core.UseFiles(files => Entry(files.Stat(area, path, includeLocal: false)), token);
+        ? Directory(Folder, "storage", core.Created) : core.UseFiles(files => Entry(files.Stat(area, path, includeLocal: false, token: token)), token);
 
     internal Task<bool> Transfer(string area, string path, Stream stream, long offset, bool upload, CancellationToken token) =>
         core.UseFilesAsync(async files =>

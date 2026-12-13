@@ -15,6 +15,10 @@ internal sealed partial class StorageMetadata
         SystemDirectory(variable.Id, "logs", "/var/logs");
         var distribution = SystemDirectory(variable.Id, "dist", "/var/dist");
         var web = SystemDirectory(variable.Id, "www", "/var/www");
+        var html = SystemDirectory(web.Id, "html", StorageFileSystem.ActiveWebRoot);
+        var assets = SystemDirectory(html.Id, "assets", StorageFileSystem.ActiveWebRoot + "/assets");
+        SystemDirectory(assets.Id, "cesium", StorageFileSystem.ActiveWebRoot + "/assets/cesium");
+        SystemDirectory(html.Id, "proxy", StorageFileSystem.ActiveWebRoot + "/proxy");
         SystemDirectory(SystemArea, "tmp", "/tmp");
 
         if (Child(SystemArea, "pnt") is { Directory: true } pnt && Child(pnt.Id, "distribution") is { Directory: true } legacy)
