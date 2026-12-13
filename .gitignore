@@ -6,3 +6,4 @@ obj/
 aqtinstall.log
 __pycache__/
 /web/proxy/node_modules/
+.vs/
