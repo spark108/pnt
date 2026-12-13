@@ -5,7 +5,8 @@ namespace Pnt;
 
 internal sealed record CoordinatorRolloutMember(string Node, string Target, string Sha256, bool AuditReady = false,
     bool Staged = false, int FailedAttempts = 0, Guid? Grant = null, string Status = CoordinatorRolloutState.Pending,
-    string? Error = null);
+    string? Error = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long PackageBytes = 0);
 
 internal sealed record CoordinatorRolloutPlan(Guid Id, Guid Revision, string Release, long Version, string Phase,
     CoordinatorRolloutMember[] Members,
@@ -247,7 +248,8 @@ internal static class CoordinatorRolloutState
 
     static bool SameRoster(CoordinatorRolloutMember[] left, CoordinatorRolloutMember[] right) =>
         left.Length == right.Length && left.Zip(right).All(pair => pair.First.Node == pair.Second.Node &&
-            pair.First.Target == pair.Second.Target && pair.First.Sha256 == pair.Second.Sha256);
+            pair.First.Target == pair.Second.Target && pair.First.Sha256 == pair.Second.Sha256 &&
+            pair.First.PackageBytes == pair.Second.PackageBytes);
 
     static SignedCoordinatorConfiguration Authority(Store db, string local, Guid revision)
     {
@@ -289,16 +291,18 @@ internal static class CoordinatorRolloutState
         if (members.Length != configuration.Members.Length)
             throw new ArgumentException("План обновления должен включать всех участников PNT.");
         var targets = new Dictionary<string, CoordinatorRolloutMember>(StringComparer.Ordinal);
-        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var packages = new Dictionary<string, (string Sha256, long Bytes)>(StringComparer.Ordinal);
         foreach (var member in members)
         {
             if (member is null || member.Node is not { Length: 16 } || !member.Node.All(char.IsAsciiHexDigitLower) ||
-                member.Target is null || member.Sha256 is not { Length: 64 } || !member.Sha256.All(char.IsAsciiHexDigit))
+                member.Target is null || member.Sha256 is not { Length: 64 } || !member.Sha256.All(char.IsAsciiHexDigit) ||
+                member.PackageBytes is < 0 or > ComponentCache.MaxSize)
                 throw new ArgumentException("Некорректные сведения о комплекте обновления PNT.");
             var sha256 = member.Sha256.ToLowerInvariant();
-            if (!targets.TryAdd(member.Node, new(member.Node, member.Target, sha256)) ||
-                !hashes.TryAdd(member.Target, sha256) && hashes[member.Target] != sha256)
-                throw new ArgumentException("В плане PNT повторяется узел или не совпадают контрольные суммы одной платформы.");
+            var artifact = (sha256, member.PackageBytes);
+            if (!targets.TryAdd(member.Node, new(member.Node, member.Target, sha256, PackageBytes: member.PackageBytes)) ||
+                !packages.TryAdd(member.Target, artifact) && packages[member.Target] != artifact)
+                throw new ArgumentException("В плане PNT повторяется узел или не совпадают комплекты одной платформы.");
         }
         var revoked = revocations.Select(value => (value.Decision.Node, value.Decision.Fingerprint)).ToHashSet();
         var active = nodes.Where(node => !node.Removed && !revoked.Contains((node.Id, node.Cert))).ToDictionary(node => node.Id, StringComparer.Ordinal);

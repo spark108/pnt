@@ -9,7 +9,7 @@ static partial class CoordinatorChecks
         using var leader = Certificate.Load(Path.Combine(directory, "update-control-leader.pfx"));
         var leaderId = Certificate.Id(leader);
         var path = Path.Combine(directory, "update-control.db");
-        var package = new CoordinatorRolloutMember(leaderId, "linux-x64-debian13", new('a', 64));
+        var package = new CoordinatorRolloutMember(leaderId, "linux-x64-debian13", new('a', 64), PackageBytes: 132_799_020);
         var first = new string('c', 40);
         var second = new string('d', 40);
         CoordinatorUpdateMilestone lastPreparation;
@@ -46,6 +46,25 @@ static partial class CoordinatorChecks
 
             var beforeGrant = Submit(expected: beforePlan.Id);
             var plan = Freeze(beforeGrant, second);
+            Require(plan.Members.Single().PackageBytes == package.PackageBytes, "The plan lost the verified package length");
+            var lowSpace = new CoordinatorRolloutObservation(CoordinatorRolloutRuntime.SpaceRequired, Release, Audit: true);
+            var readyToInstall = new CoordinatorRolloutObservation("prepared", Release, Audit: true, Prepared: true);
+            Require(CoordinatorRolloutRuntime.ReclaimCandidate([readyToInstall, lowSpace, lowSpace]) == 1 &&
+                CoordinatorRolloutRuntime.ReclaimCandidate([lowSpace, lowSpace with { Phase = CoordinatorRolloutRuntime.Reclaiming }]) == -1 &&
+                CoordinatorRolloutRuntime.ReclaimCandidate([lowSpace, readyToInstall with { Audit = false }]) == -1,
+                "The coordinator issued overlapping space grants or did so before audit");
+
+            var relocate = new CoordinatorRolloutCommand(Guid.NewGuid(), audit.Configuration.Cluster, revision, leaderId,
+                "0123456789abcdef", beforeGrant.Id, beforeGrant.Created, "prepare-space", second,
+                "win-x64", new string('b', 64), SpaceUntil: App.Now + 120_000);
+            db.WriteCoordinatorRolloutNode("coordinator:local-rollout", JsonSerializer.Serialize(
+                new LocalCoordinatorRollout(beforeGrant.Id, beforeGrant.Created, revision, second, package.Target,
+                    package.Sha256, Release, CoordinatorRolloutRuntime.AuditUpdate, true, false), App.Json));
+            Require(CoordinatorRolloutRuntime.AcceptsUpdatePlacement(db, relocate) &&
+                !CoordinatorRolloutRuntime.AcceptsUpdatePlacement(db, relocate with { SpaceUntil = App.Now - 1 }) &&
+                !CoordinatorRolloutRuntime.AcceptsUpdatePlacement(db, relocate with { Generation = relocate.Generation + 1 }) &&
+                !CoordinatorRolloutRuntime.AcceptsUpdatePlacement(db, relocate with { Verb = "prepare" }),
+                "Space grants were not fenced by deadline, operation generation, and explicit coordinator command");
             Reject<InvalidOperationException>(() => CoordinatorUpdateState.Abort(db, leaderId, revision, beforePlan.Id),
                 "Abort for a previous operation canceled a replacement");
             var staged = CoordinatorRolloutState.MarkPrepared(plan, leaderId, true, true);

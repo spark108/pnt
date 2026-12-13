@@ -12,6 +12,7 @@ static class UpdateChecks
     {
         var directory = Path.Combine(Path.GetTempPath(), "pnt-update-check-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
+        UpdateTempFilesChecks.Run(directory);
         using var source = new Store(Path.Combine(directory, "source.db"));
         using var receiver = new Store(Path.Combine(directory, "receiver.db"));
         var commit = new string('a', 40);

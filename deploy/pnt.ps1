@@ -413,10 +413,20 @@ try {
                 $null=Clear-UpdateMaintenance
             }
         }
-        if($lock){$lock.Dispose()}
-        Remove-Managed $temp
-        if($success){Remove-Managed $backup}
-        elseif(!$backup -or !(Test-Path -LiteralPath $backup)){Remove-Managed $failed}
+        try{
+            Remove-Managed $temp
+            if($success -or $installedApp){
+                $cleaner=if($failed){Join-Path $failed 'pnt.exe'}else{$exe}
+                if(Test-Path -LiteralPath $cleaner -PathType Leaf){
+                    $previousExitCode=$LASTEXITCODE
+                    try{Native $cleaner -Arguments @('_cleanup-update-temp')}
+                    catch{Write-Verbose ('PNT could not remove stale temporary archives: '+$_.Exception.Message)}
+                    finally{$global:LASTEXITCODE=$previousExitCode}
+                }
+            }
+            if($success){Remove-Managed $backup}
+            elseif(!$backup -or !(Test-Path -LiteralPath $backup)){Remove-Managed $failed}
+        }finally{if($lock){$lock.Dispose()}}
         [IO.File]::WriteAllText($result,$(if($success){'0'}else{'1'}))
     }
 }catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}

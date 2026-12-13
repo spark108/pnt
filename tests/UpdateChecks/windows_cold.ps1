@@ -85,7 +85,8 @@ foreach($failure in @('none','running','digest','import','verify','runtime')){
         if($failure -eq 'none'){
             $import=@($events -like '_coordinator-bootstrap import *')
             if($result -ne 0 -or $import.Count -ne 1 -or [Array]::IndexOf($events,$import[0]) -ge [Array]::IndexOf($events,'start') -or
-                [Array]::IndexOf($events,'start') -ge [Array]::IndexOf($events,('_coordinator-bootstrap verify '+('b'*40))) -or $backups){
+                [Array]::IndexOf($events,'start') -ge [Array]::IndexOf($events,('_coordinator-bootstrap verify '+('b'*40))) -or
+                [Array]::IndexOf($events,'_cleanup-update-temp') -le [Array]::IndexOf($events,('_coordinator-bootstrap verify '+('b'*40))) -or $backups){
                 throw 'Windows coordinator update did not import before launch and verify afterward.'
             }
         }elseif($failure -eq 'runtime'){

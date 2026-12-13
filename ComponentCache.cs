@@ -12,7 +12,7 @@ namespace Pnt;
 record CachedComponent(string Name, string Sha256, long Size, string Publisher, byte[] Certificate, byte[] Signature);
 record ComponentOffer(string Sha256, long Size, CachedComponent? Component);
 
-sealed partial class ComponentCache(Store db, X509Certificate2 certificate, string? directory = null) : IDisposable
+sealed partial class ComponentCache(Store db, X509Certificate2 certificate, string? directory = null, string? workspaceParent = null) : IDisposable
 {
     internal const string Info = "component-info";
     internal const string Download = "component-download";
@@ -21,7 +21,7 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
     readonly RouteTransport routes = new(db, certificate);
     readonly string self = Certificate.Id(certificate);
     readonly SemaphoreSlim downloads = new(4);
-    readonly Lazy<DirectoryInfo> workspace = new(() => Directory.CreateTempSubdirectory("pnt-distribution-"));
+    readonly Lazy<UpdateTempFiles.Workspace> workspace = new(() => new(workspaceParent));
     bool UsesStorage => directory is null;
     static string LegacyDirectory => Path.Combine(App.ConfigDir, "components");
     string DirectoryPath => directory ?? workspace.Value.FullName;
@@ -342,9 +342,6 @@ sealed partial class ComponentCache(Store db, X509Certificate2 certificate, stri
 
     public void Dispose()
     {
-        if (!UsesStorage || !workspace.IsValueCreated) return;
-        try { workspace.Value.Delete(recursive: true); }
-        catch (IOException error) { Console.Error.WriteLine("pnt: distribution cleanup: " + error.Message); }
-        catch (UnauthorizedAccessException error) { Console.Error.WriteLine("pnt: distribution cleanup: " + error.Message); }
+        if (UsesStorage && workspace.IsValueCreated) workspace.Value.Dispose();
     }
 }

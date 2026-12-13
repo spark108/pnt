@@ -245,7 +245,9 @@ internal sealed class StorageIndex : IDisposable
         return result.ToArray();
     }
 
-    internal StorageBlockLocation[] ReclaimLocations(Guid[] volumes)
+    internal const int ReclaimPage = 1024;
+
+    internal StorageBlockLocation[] ReclaimLocations(Guid[] volumes, bool includeSystem = true, int offset = 0)
     {
         if (volumes.Length == 0) return [];
         var bindings = volumes.Select((id, number) => ("$volume" + number, (object)id.ToString("N"))).ToArray();
@@ -254,9 +256,11 @@ internal sealed class StorageIndex : IDisposable
             SELECT b.domain,b.hash,b.volume,b.length,b.allocated FROM local_blocks b
             LEFT JOIN local_replica_cache c USING(volume,domain,hash)
             WHERE b.volume IN ({names})
+              AND ($system='' OR b.domain<>$system)
               AND NOT EXISTS(SELECT 1 FROM local_block_pins p WHERE p.domain=b.domain AND p.hash=b.hash)
-            ORDER BY c.source IS NULL,b.allocated DESC,b.hash LIMIT 1024
-            """, bindings);
+            ORDER BY c.source IS NULL,b.allocated DESC,b.domain,b.hash,b.volume LIMIT $limit OFFSET $offset
+            """, [.. bindings, ("$system", includeSystem ? "" : StorageMetadata.SystemArea.ToString("N")),
+                ("$limit", ReclaimPage), ("$offset", offset)]);
         using var rows = command.ExecuteReader();
         var result = new List<StorageBlockLocation>();
         while (rows.Read())

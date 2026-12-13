@@ -14,6 +14,9 @@ namespace Pnt;
 
 internal sealed record CoordinatorUpdatePackageSpec(Guid Operation, Guid Revision, string Release, string Target, string Sha256);
 internal sealed record CoordinatorUpdateWorkerStatus(Guid Attempt, string Phase, string? Error = null);
+internal sealed record CoordinatorUpdateReclamation(StorageControl Storage, SignedCoordinatorRolloutCommand Proof);
+internal sealed class CoordinatorUpdateSpaceException(string directory, long required, long available) : IOException(
+    $"Недостаточно места для автономной установки PNT на томе {directory}. Требуется {required} байт, доступно {available} байт.");
 
 // Receives already authenticated coordinator commands. No command arguments specify an arbitrary executable or path.
 internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCache cache)
@@ -31,14 +34,18 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
     sealed record AttemptRecord(Guid Attempt, int Number, string InstalledBefore);
     sealed record CommandResult(int ExitCode, string Output, string Error);
 
-    internal async Task Prepare(CoordinatorUpdatePackageSpec spec, CancellationToken token)
+    internal async Task Prepare(CoordinatorUpdatePackageSpec spec, long packageBytes, CoordinatorUpdateReclamation? reclaim,
+        CancellationToken token)
     {
         LocalAccess.DemandAdministrator();
         Validate(spec);
+        if (packageBytes is < 0 or > ComponentCache.MaxSize) throw new InvalidDataException("Недопустимый размер комплекта PNT.");
         await Gate.WaitAsync(token);
         try
         {
             var directory = PlanDirectory(spec);
+            UpdateTempFiles.Clean(token, directory);
+            await CleanPreviousPackages(spec.Operation, token);
             var checkpoint = Path.Combine(directory, PreparedReceipt);
             var prepared = Read<Preparation>(checkpoint);
             if (prepared is not null && prepared.Package != spec) throw WrongPlan();
@@ -49,16 +56,24 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
             var installed = InstalledForRollback();
             if (prepared is not null && prepared.InstalledBefore != installed)
                 throw new IOException("Установленная версия PNT изменилась после подготовки.");
-            var source = await cache.GetPinned(spec.Sha256, ComponentCache.MaxSize,
-                _ => throw new FileNotFoundException("Комплект с контрольной суммой из плана отсутствует в PNT Storage."), token);
-
             var temporary = Path.Combine(directory, "package-" + Guid.NewGuid().ToString("N") + ".part");
             try
             {
-                await CopyPackage(source, temporary, token);
+                // The package and its transient download can coexist on the staging volume.
+                if (packageBytes > 0) await EnsureSpace(directory, 2 * packageBytes, reclaim, token);
+                using (var transfer = cache.CreateTransfer(directory))
+                {
+                    var source = await transfer.GetPinned(spec.Sha256, ComponentCache.MaxSize,
+                        _ => throw new FileNotFoundException("Комплект с контрольной суммой из плана отсутствует в PNT Storage."), token);
+                    var length = new FileInfo(source).Length;
+                    if (packageBytes > 0 && packageBytes != length)
+                        throw new InvalidDataException("Размер комплекта PNT отличается от плана обновления.");
+                    await EnsureSpace(directory, length, reclaim, token);
+                    await CopyPackage(source, temporary, token);
+                }
                 if (await CoordinatorRelease.Verify(temporary, spec.Release, spec.Target, token) != spec.Sha256)
                     throw new InvalidDataException("Контрольная сумма комплекта PNT не совпадает с планом.");
-                ReadStagedScripts(temporary, directory, verifyOnly: false, token);
+                await CheckInstallSpace(directory, ReadStagedScripts(temporary, directory, verifyOnly: false, token), reclaim, token);
                 File.Move(temporary, archive, overwrite: true);
                 StorageDisk.SyncDirectory(directory);
                 if (prepared is null) WriteNew(checkpoint, new Preparation(spec, installed));
@@ -68,7 +83,8 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         finally { Gate.Release(); }
     }
 
-    internal async Task<CoordinatorUpdateWorkerStatus> Start(CoordinatorUpdatePackageSpec spec, Guid attempt, int attemptNumber, CancellationToken token)
+    internal async Task<CoordinatorUpdateWorkerStatus> Start(CoordinatorUpdatePackageSpec spec, Guid attempt, int attemptNumber,
+        CoordinatorUpdateReclamation? reclaim, CancellationToken token)
     {
         LocalAccess.DemandAdministrator();
         Validate(spec, attempt, attemptNumber);
@@ -88,7 +104,7 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
                 var state = await InspectCore(directory, spec, previous.Attempt, previous.Number, token);
                 if (state.Phase != Failed) throw new IOException("Предыдущая попытка обновления PNT ещё не завершена подтверждённым откатом.");
             }
-            await VerifyStagedFiles(directory, spec, token);
+            await VerifyStagedFiles(directory, spec, token, reclaim);
             var installed = InstalledForRollback();
             if (installed != preparation.InstalledBefore) throw new IOException("Запущенная версия PNT изменилась после подготовки.");
             var record = new AttemptRecord(attempt, attemptNumber, installed);
@@ -217,7 +233,10 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         if (record.Attempt != attempt || record.Number != attemptNumber || !UpdateRollout.Revision(record.InstalledBefore))
             throw new InvalidDataException("Повреждена квитанция локального обновления PNT.");
         if (Read<string>(FailedBeforeLaunch(directory, attempt)) is { } failure)
+        {
+            if (cleanup && attemptNumber >= CoordinatorRolloutState.MaxAttempts) CleanupPackage(directory);
             return new(attempt, Failed, failure);
+        }
 
         var workerName = TaskName(spec.Operation, attempt);
         var activity = OperatingSystem.IsWindows() ? await WindowsActivity(workerName, token) : await LinuxActivity(workerName, token);
@@ -231,13 +250,13 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         if (!int.TryParse(output.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var code))
             return new(attempt, Unknown, "Повреждена квитанция установки.");
         var status = ConfirmResult(attempt, spec.Release, record.InstalledBefore, ComponentRelease.Installed, code);
-        if (cleanup && status.Phase == Succeeded)
+        if (cleanup && status.Phase is Succeeded or Failed)
         {
-            // Keep the durable plan and attempt records so a repeated command remains harmless.
-            CleanupPackage(directory);
+            UpdateTempFiles.Clean(token, directory);
+            // Confirmed rollbacks that can still be retried keep their verified staged package.
+            if (status.Phase == Succeeded || attemptNumber >= CoordinatorRolloutState.MaxAttempts) CleanupPackage(directory);
+            if (OperatingSystem.IsWindows()) await ForgetWindowsTask(workerName, token);
         }
-        if (cleanup && OperatingSystem.IsWindows() && status.Phase is Succeeded or Failed)
-            await ForgetWindowsTask(workerName, token);
         return status;
     }
 
@@ -247,6 +266,34 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         new(attempt, Unknown, "Запущенная версия PNT не подтверждает установку или откат.");
 
     internal static bool NextAttemptNumber(int previous, int next) => previous >= 0 && (long)previous + 1 == next;
+
+    async Task CleanPreviousPackages(Guid operation, CancellationToken token)
+    {
+        foreach (var directory in Directory.EnumerateDirectories(root))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(Path.GetFileName(directory), "N", out var prior) || prior == operation) continue;
+            try
+            {
+                VerifyPrivateDirectory(directory);
+                UpdateTempFiles.CleanWorkspaceParent(directory, token);
+                if (!File.Exists(ArchivePath(directory)) ||
+                    Read<Preparation>(Path.Combine(directory, PreparedReceipt)) is not { } saved || saved.Package.Operation != prior ||
+                    saved.Package.Target != CoordinatorRelease.Target() || LastAttempt(directory) is not { } attempt) continue;
+                var receipt = new FileInfo(ResultPath(directory, attempt.Attempt));
+                if (receipt is not { Exists: true, Length: > 0 and <= 16, LinkTarget: null } ||
+                    (receipt.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var worker = TaskName(prior, attempt.Attempt);
+                var activity = OperatingSystem.IsWindows() ? await WindowsActivity(worker, token) : await LinuxActivity(worker, token);
+                if (activity != "stopped" ||
+                    !int.TryParse((await File.ReadAllTextAsync(receipt.FullName, token)).Trim(), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out _)) continue;
+                CleanupPackage(directory);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception or JsonException)
+            { Console.Error.WriteLine("pnt: update cleanup: " + error.Message); }
+        }
+    }
 
     string PlanDirectory(CoordinatorUpdatePackageSpec spec)
     {
@@ -349,7 +396,6 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         var file = new FileInfo(source);
         if (!file.Exists || file.LinkTarget is not null || file.Length is <= 0 or > ComponentCache.MaxSize)
             throw new InvalidDataException("Недопустимый файл из кэша обновления PNT.");
-        RequireSpace(Path.GetDirectoryName(destination)!, file.Length);
         await using (var input = file.OpenRead())
         await using (var output = File.Open(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
@@ -358,24 +404,51 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
         }
     }
 
-    static void RequireSpace(string directory, long size)
+    static async Task EnsureSpace(string directory, long required, CoordinatorUpdateReclamation? reclaim, CancellationToken token)
     {
         using var disk = StorageDisk.Open(directory);
-        if (disk.Space().Free < size) throw new IOException("Недостаточно места для автономной установки PNT.");
+        var available = disk.Space().Free;
+        if (available >= required) return;
+        if (reclaim is not null && CoordinatorRolloutRuntime.HasSpaceAuthorization(reclaim.Proof.Command))
+        {
+            await reclaim.Storage.ReclaimUpdateSpace(directory, required, token, reclaim.Proof);
+            available = disk.Space().Free;
+        }
+        if (available < required) throw new CoordinatorUpdateSpaceException(directory, required, available);
     }
 
-    static async Task VerifyStagedFiles(string directory, CoordinatorUpdatePackageSpec spec, CancellationToken token)
+    static async Task CheckInstallSpace(string directory, (long Workspace, long Installation) sizes,
+        CoordinatorUpdateReclamation? reclaim, CancellationToken token)
+    {
+        if (sizes.Workspace == 0)
+        {
+            await EnsureSpace(App.InstallationDirectory, sizes.Installation, reclaim, token);
+            return;
+        }
+        using var workspace = StorageDisk.Open(directory);
+        using var install = StorageDisk.Open(App.InstallationDirectory);
+        if (workspace.Identity == install.Identity)
+            await EnsureSpace(directory, checked(sizes.Workspace + sizes.Installation), reclaim, token);
+        else
+        {
+            await EnsureSpace(directory, sizes.Workspace, reclaim, token);
+            await EnsureSpace(App.InstallationDirectory, sizes.Installation, reclaim, token);
+        }
+    }
+
+    static async Task VerifyStagedFiles(string directory, CoordinatorUpdatePackageSpec spec, CancellationToken token,
+        CoordinatorUpdateReclamation? reclaim = null)
     {
         VerifyPrivateDirectory(directory);
         var package = ArchivePath(directory);
         if (!await MatchesDigest(package, spec.Sha256, token))
             throw new InvalidDataException("Локальный комплект обновления отсутствует или повреждён.");
         if (OperatingSystem.IsWindows()) VerifyWindowsAccess(new FileInfo(package).GetAccessControl());
-        ReadStagedScripts(package, directory, verifyOnly: true, token);
+        await CheckInstallSpace(directory, ReadStagedScripts(package, directory, verifyOnly: true, token), reclaim, token);
         await VerifyPrerequisites(directory, token);
     }
 
-    static void ReadStagedScripts(string package, string directory, bool verifyOnly, CancellationToken token)
+    static (long Workspace, long Installation) ReadStagedScripts(string package, string directory, bool verifyOnly, CancellationToken token)
     {
         var deploy = Path.Combine(directory, "deploy");
         if (verifyOnly) VerifyPrivateDirectory(deploy);
@@ -384,11 +457,11 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
             Directory.CreateDirectory(deploy);
             StorageDisk.ProtectDirectory(deploy);
         }
-        if (OperatingSystem.IsWindows()) ReadWindowsScripts(package, directory, verifyOnly, token);
-        else ReadLinuxScripts(package, directory, verifyOnly, token);
+        return OperatingSystem.IsWindows() ? (0, ReadWindowsScripts(package, directory, verifyOnly, token)) :
+            ReadLinuxScripts(package, directory, verifyOnly, token);
     }
 
-    static void ReadLinuxScripts(string package, string directory, bool verifyOnly, CancellationToken token)
+    static (long Workspace, long Installation) ReadLinuxScripts(string package, string directory, bool verifyOnly, CancellationToken token)
     {
         using var archive = File.OpenRead(package);
         using var gzip = new GZipStream(archive, CompressionMode.Decompress);
@@ -404,14 +477,12 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
                 ReadScript(entry.DataStream!, Path.Combine(directory, entry.Name), entry.Length, verifyOnly);
         }
         if (requiredScripts.Count != 0) throw new InvalidDataException("В комплекте отсутствуют скрипты установки PNT.");
-        RequireSpace(Path.GetTempPath(), expanded + binary);
-        RequireSpace(App.InstallationDirectory, 2 * binary);
+        return (checked(expanded + binary), checked(2 * binary));
     }
 
-    static void ReadWindowsScripts(string package, string directory, bool verifyOnly, CancellationToken token)
+    static long ReadWindowsScripts(string package, string directory, bool verifyOnly, CancellationToken token)
     {
         using var zip = ZipFile.OpenRead(package);
-        RequireSpace(App.InstallationDirectory, zip.Entries.Sum(entry => entry.Length) + zip.GetEntry("pnt.exe")!.Length);
         foreach (var script in WindowsScripts)
         {
             token.ThrowIfCancellationRequested();
@@ -419,6 +490,7 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
             using var stream = entry.Open();
             ReadScript(stream, Path.Combine(directory, script), entry.Length, verifyOnly);
         }
+        return checked(zip.Entries.Sum(entry => entry.Length) + zip.GetEntry("pnt.exe")!.Length);
     }
 
     static void ReadScript(Stream source, string path, long size, bool verifyOnly)
@@ -496,7 +568,7 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
             exit "$status"
             """;
         return Run("/usr/bin/systemd-run", ["--unit=" + TaskName(operation, attempt), "--collect", "--property=Type=exec",
-            "--setenv=" + Mode + "=1", "--", "/bin/sh", "-c", worker, "pnt-update",
+            "--setenv=" + Mode + "=1", "--setenv=TMPDIR=" + directory, "--", "/bin/sh", "-c", worker, "pnt-update",
             Path.Combine(directory, LinuxScripts[0]), attempt.ToString("N"), ArchivePath(directory), ResultPath(directory, attempt)], token);
     }
 
@@ -611,6 +683,8 @@ internal sealed class CoordinatorUpdateWorker(string dataDirectory, ComponentCac
     {
         try
         {
+            var deploy = Path.Combine(directory, "deploy");
+            if (Directory.Exists(deploy)) StorageDisk.CheckPath(deploy);
             File.Delete(ArchivePath(directory));
             foreach (var name in OperatingSystem.IsWindows() ? WindowsScripts : LinuxScripts)
                 File.Delete(Path.Combine(directory, name));

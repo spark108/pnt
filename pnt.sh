@@ -732,6 +732,12 @@ finish_worker() {
             rmdir "$COLD_RECOVERY"
         fi
     fi
+    if [ "$code" -eq 0 ] && { [ "$SWAPPED" -eq 1 ] || [ "$INSTALLED" -eq 1 ]; }; then
+        "$BIN" _cleanup-update-temp >/dev/null 2>&1 || true
+    elif [ "$SWAPPED" -eq 1 ] && [ -x "$TEMP_DIR/build/pnt" ]; then
+        # The rollback may have restored a version without the cleanup command.
+        "$TEMP_DIR/build/pnt" _cleanup-update-temp >/dev/null 2>&1 || true
+    fi
     [ -z "$TEMP_DIR" ] || rm -rf "$TEMP_DIR"
     if [ "$code" -eq 0 ]; then printf '100\nГотово\n' > "$STATE.tmp";mv -f "$STATE.tmp" "$STATE";fi
     printf '%s\n' "$code" > "$RESULT"
@@ -826,7 +832,7 @@ worker() {
         exec 9>/run/pnt-maintenance.lock
     fi
     flock -n 9 || die 'Another PNT installation or update is already running.'
-    TEMP_DIR=$(mktemp -d)
+    TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pnt-install.XXXXXXXX")
     if [ "$COLD" -eq 1 ]; then
         if [ -n "$PACKAGE_FILE" ]; then prepare_cold_package; fi
         update_local

@@ -98,8 +98,7 @@ internal static class CoordinatorRelease
             return (path, digest);
         }
 
-        var work = Directory.CreateTempSubdirectory("pnt-release-");
-        try
+        using (var work = UpdateTempFiles.ReleaseWorkspace())
         {
             var destination = Path.Combine(work.FullName, IsLinux(target) ? "release.tar.gz" : "release.zip");
             (string Path, string Digest)? package = null;
@@ -146,7 +145,6 @@ internal static class CoordinatorRelease
                 _ => throw new IOException("Не удалось подтвердить сохранение комплекта в PNT Storage."), token);
             return (stored, digest);
         }
-        finally { RemoveTemporary(work); }
     }
 
     internal static async Task<string> Verify(string path, string revision, string target, CancellationToken token)

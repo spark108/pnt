@@ -4,11 +4,14 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
 internal record StoragePeerCall(int Protocol, string Sender, string Target, string Kind, Guid Nonce, long Expires,
-    Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null, int Length = 0);
+    Guid Area, Guid Version, string[] Hashes, StorageJournalCursor? Cursor = null, int Length = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] SignedCoordinatorRolloutCommand? UpdateGrant = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FreshUpdateCopy = false);
 internal record StoragePeerEnvelope(StoragePeerCall Call, byte[] Certificate, byte[] Signature);
 internal record StoragePeerInfo(int Protocol, StorageArea[] Areas, StoragePoolSpace? Space = null, Guid[]? WritableAreas = null,
     bool PriorityMetadata = false);
@@ -83,7 +86,7 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         {
             var call = Authenticate(message);
             var limit = call.Kind is "block" or "placed-block" or "store-block" or "store-block-retained" or
-                "store-block-high" or "store-block-low" ? transfers : queries;
+                "store-block-high" or "store-block-low" or "store-block-update" ? transfers : queries;
             if (!await limit.WaitAsync(0, token)) throw new IOException("Узел Storage занят.");
             slot = limit;
             switch (call.Kind)
@@ -123,6 +126,22 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                         retained: call.Kind == "store-block-retained", priority: priority), token);
                     await Send("storage-block-saved", SignPlacement(call, receipt));
                     break;
+                case "store-block-update" when call.Hashes is [var moved] && call.Version != Guid.Empty &&
+                    call.Area != StorageMetadata.SystemArea && call.Length is > 0 and <= StorageChunker.Maximum &&
+                    StorageBlockFile.Valid(new(call.Area, moved)):
+                    bool AuthorizedTransfer() => CanUseUpdateGrant(call.UpdateGrant, call.Sender) &&
+                        DifferentFailureDomain(call.Sender, self);
+                    if (!core.AuditReadOnly || !AuthorizedTransfer())
+                        throw new UnauthorizedAccessException("Перенос блока не подтверждён действующим координатором обновления.");
+                    await Send("storage-block-ready", call.Length);
+                    var transferred = new byte[call.Length];
+                    await stream.ReadExactlyAsync(transferred, token);
+                    if (StorageBlockFile.Identify(call.Area, transferred).Hash != moved)
+                        throw new InvalidDataException("Полученный для обновления блок Storage повреждён.");
+                    var durable = core.UseFiles(files => files.AcceptUpdatePlacement(call.Sender, call.Area, call.Version,
+                        transferred, AuthorizedTransfer, token, fresh: call.FreshUpdateCopy), token);
+                    await Send("storage-block-saved", SignPlacement(call, durable));
+                    break;
                 case "hello" when call.Hashes.Length == 0:
                     var areas = core.UseFiles(files => files.AreasFor(call.Sender).Take(256).ToArray(), token);
                     if (areas.Length == 0) throw new UnauthorizedAccessException("Узел не допущен к областям Storage.");
@@ -131,11 +150,15 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
                     var space = writable.Length == 0 ? null : core.LocalPoolSpace(token);
                     await Send("storage-hello", new StoragePeerInfo(Protocol, areas, space, writable, PriorityMetadata: true));
                     break;
-                case "locate" or "locate-stable" when call.Hashes.Length > 0:
+                case "locate" or "locate-stable" or "locate-update-stable" when call.Hashes.Length > 0:
                     var hashes = core.UseFiles(files =>
                     {
+                        if (call.Kind == "locate-update-stable" && !core.AuditReadOnly)
+                            throw new IOException("Узел не подтвердил аудит PNT Storage.");
                         if (!files.AreasFor(call.Sender).Any(area => area.Id == call.Area))
                             throw new UnauthorizedAccessException("Для узла нет права чтения области.");
+                        if (call.Kind == "locate-update-stable") return call.Hashes.Distinct()
+                            .Where(hash => files.HasStableBlock(call.Sender, call.Area, call.Version, hash, token)).ToArray();
                         return call.Hashes.Distinct().Where(hash =>
                         {
                             token.ThrowIfCancellationRequested();
@@ -185,14 +208,16 @@ internal sealed partial class StorageNetwork(Store members, X509Certificate2 ide
         return info;
     }
 
-    internal async Task<string[]> Locate(string target, Guid area, Guid version, string[] hashes, CancellationToken token, bool stable = false)
+    internal async Task<string[]> Locate(string target, Guid area, Guid version, string[] hashes, CancellationToken token,
+        bool stable = false, bool duringUpdate = false)
     {
         if (hashes is not { Length: > 0 and <= InventoryLimit } ||
             hashes.Any(hash => !StorageBlockFile.Valid(new StorageBlockId(area, hash))))
             throw new ArgumentException("Укажите до 32 идентификаторов блоков Storage.");
         using var budget = Budget(token);
         using var peer = await routes.Connect(target, cancellation: budget.Token);
-        var reply = await Call(peer, NewCall(target, stable ? "locate-stable" : "locate", area, version, hashes), "storage-locations", budget.Token);
+        var kind = duringUpdate ? "locate-update-stable" : stable ? "locate-stable" : "locate";
+        var reply = await Call(peer, NewCall(target, kind, area, version, hashes), "storage-locations", budget.Token);
         var found = reply.Deserialize<string[]>(App.Json);
         return found is { Length: <= InventoryLimit } && found.All(hashes.Contains) ? found :
             throw new IOException("Недопустимый ответ о расположении блоков.");

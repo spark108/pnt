@@ -104,11 +104,14 @@ class WorkerChecks(unittest.TestCase):
                 self.assertEqual((app / "pnt").read_text(), binary)
                 self.assertEqual((root / "pnt.service").read_text(), "old-unit")
                 self.assertEqual(events.count("systemctl start pnt.service"), 2)
+                self.assertLess(max(index for index, event in enumerate(events) if event == "systemctl start pnt.service"),
+                                events.index("pnt _cleanup-update-temp"))
             else:
                 self.assertEqual(result.returncode, 0, log)
                 self.assertLess(events.index("pull"), events.index("systemctl stop pnt.service"))
                 self.assertLess(events.index("new-dependencies"), events.index("build"))
                 self.assertFalse(any(re.search(r"\bupdate (applied|announce)\b", event) for event in events))
+                self.assertLess(events.index("systemctl start pnt.service"), events.index("pnt _cleanup-update-temp"))
                 self.assertIn("# rebuilt", (app / "pnt").read_text())
                 self.assertEqual((root / "pnt.service").read_text(), "updated-unit")
 

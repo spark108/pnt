@@ -10,11 +10,12 @@ internal record StoragePlacementProof(StoragePlacement Placement, byte[] Certifi
 
 internal sealed partial class StorageNetwork
 {
-    internal async Task<bool> HasBlock(string target, Guid area, Guid version, string hash, CancellationToken token, bool stable = false)
+    internal async Task<bool> HasBlock(string target, Guid area, Guid version, string hash, CancellationToken token,
+        bool stable = false, bool duringUpdate = false)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(3));
-        try { return (await Locate(target, area, version, [hash], budget.Token, stable)).Length == 1; }
+        try { return (await Locate(target, area, version, [hash], budget.Token, stable, duringUpdate)).Length == 1; }
         catch (Exception error) when (Unavailable(error, token)) { return false; }
     }
 
@@ -28,17 +29,20 @@ internal sealed partial class StorageNetwork
     }
 
     internal async Task<StoragePlacementProof> PlaceBlock(string target, Guid area, Guid draft, StorageBlockId block, byte[] bytes,
-        CancellationToken token, bool retained = false, StoragePriority priority = StoragePriority.Medium)
+        CancellationToken token, bool retained = false, StoragePriority priority = StoragePriority.Medium,
+        SignedCoordinatorRolloutCommand? updateGrant = null, bool freshUpdateCopy = false)
     {
         using var budget = Budget(token);
         using var connection = await routes.Connect(target, cancellation: budget.Token);
-        var kind = retained ? "store-block-retained" : prioritySupport.TryGetValue(target, out var info) && info.Supported ? priority switch
+        var kind = updateGrant is not null ? "store-block-update" : retained ? "store-block-retained" :
+            prioritySupport.TryGetValue(target, out var info) && info.Supported ? priority switch
         {
             StoragePriority.High => "store-block-high",
             StoragePriority.Low => "store-block-low",
             _ => "store-block"
         } : "store-block";
-        var call = NewCall(target, kind, area, draft, [block.Hash]) with { Length = bytes.Length };
+        var call = NewCall(target, kind, area, draft, [block.Hash]) with
+        { Length = bytes.Length, UpdateGrant = updateGrant, FreshUpdateCopy = freshUpdateCopy };
         var task = await SendCall(connection, call, budget.Token);
         var ready = await ReadReply(connection, task, target, "storage-block-ready", budget.Token);
         if (!ready.TryGetInt32(out var size) || size != bytes.Length) throw new IOException("Узел не подтвердил размер блока Storage.");
@@ -56,5 +60,45 @@ internal sealed partial class StorageNetwork
             verifier?.VerifyData(PlacementBytes(proof.Placement), proof.Signature, HashAlgorithmName.SHA256) != true)
             throw new IOException("Подпись подтверждения Storage не совпадает с сертификатом узла.");
         return proof;
+    }
+
+    internal bool CanUseUpdateGrant(SignedCoordinatorRolloutCommand? authority, string source)
+    {
+        if (authority?.Command is not { } command || command.Node != source ||
+            !CoordinatorRolloutRuntime.HasSpaceAuthorization(command) || !CoordinatorRolloutRuntime.AcceptsUpdatePlacement(members, command) ||
+            CoordinatorState.Load(members)?.Configuration is not { } state ||
+            state.Members.FirstOrDefault(member => member.Node == command.Coordinator) is not { } signer ||
+            members.Resolve(signer.Node) is not { Removed: false } coordinator || coordinator.Cert != signer.Fingerprint ||
+            CoordinatorRevocations.Contains(members, coordinator) ||
+            state.Members.FirstOrDefault(member => member.Node == source) is not { } origin ||
+            members.Resolve(source) is not { Removed: false } sourceNode || sourceNode.Cert != origin.Fingerprint ||
+            CoordinatorRevocations.Contains(members, sourceNode)) return false;
+        return CoordinatorMigration.Verify(CoordinatorRolloutRuntime.CommandData(command), signer.Node, signer.Fingerprint,
+            authority.Certificate, authority.Signature);
+    }
+
+    internal async Task<bool> CanRelocateOnlyHighCopy(StorageSyncTarget[] peers, StorageBlockId block, Guid version,
+        CancellationToken token)
+    {
+        if (peers.Length == 0) return false;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(6));
+        using var parallel = new SemaphoreSlim(4);
+        try { return (await Task.WhenAll(peers.Select(HasNoCopy))).All(result => result); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
+
+        async Task<bool> HasNoCopy(StorageSyncTarget peer)
+        {
+            await parallel.WaitAsync(budget.Token);
+            try { return (await Locate(peer.Node, block.Domain, version, [block.Hash], budget.Token, duringUpdate: true)).Length == 0; }
+            catch (Exception error) when (Unavailable(error, budget.Token)) { return false; }
+            finally { parallel.Release(); }
+        }
+    }
+
+    bool DifferentFailureDomain(string source, string target)
+    {
+        var domains = NodePlacement.FailureDomains(StoragePlacements());
+        return domains.GetValueOrDefault(source, source) != domains.GetValueOrDefault(target, target);
     }
 }

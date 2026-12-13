@@ -14,6 +14,36 @@ internal sealed partial class StorageNetwork
         return peers.All(peer => prioritySynchronized.TryGetValue(peer, out var checkedAt) && now - checkedAt < PriorityFreshness.TotalMilliseconds);
     }
 
+    // Normal synchronization pauses during audit. Compare frontiers live without importing or advancing them.
+    internal async Task<bool> CanReclaimUpdate(StorageSyncTarget[] peers, StorageJournalCursor[] journal,
+        StorageJournalCursor[] priorities, CancellationToken token)
+    {
+        if (peers.Length == 0) return false;
+        var knownJournal = journal.ToDictionary(cursor => (cursor.Author, cursor.Epoch), cursor => cursor.Sequence);
+        var knownPriorities = priorities.ToDictionary(cursor => (cursor.Author, cursor.Epoch), cursor => cursor.Sequence);
+        using var parallel = new SemaphoreSlim(4);
+        return (await Task.WhenAll(peers.Select(Check))).All(current => current);
+
+        async Task<bool> Check(StorageSyncTarget peer)
+        {
+            await parallel.WaitAsync(token);
+            try
+            {
+                var remoteJournal = await JournalRequest<StorageJournalCursor[]>(peer, "journal-streams", null, token);
+                if (!Covered(remoteJournal, knownJournal)) return false;
+                var remotePriorities = await JournalRequest<StorageJournalCursor[]>(peer, "priority-streams", null, token);
+                return Covered(remotePriorities, knownPriorities);
+            }
+            catch (Exception error) when (Unavailable(error, token) || error is InvalidDataException or UnauthorizedAccessException)
+            { return false; }
+            finally { parallel.Release(); }
+        }
+
+        static bool Covered(StorageJournalCursor[] remote, Dictionary<(string Author, Guid Epoch), long> known) =>
+            remote.Length <= 4096 && remote.All(cursor => ValidCursor(cursor) &&
+                known.GetValueOrDefault((cursor.Author, cursor.Epoch)) >= cursor.Sequence);
+    }
+
     void ObservePriorityCapability(string peer, StoragePeerInfo info) =>
         prioritySupport[peer] = (info.PriorityMetadata, Environment.TickCount64);
 

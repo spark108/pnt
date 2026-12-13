@@ -91,12 +91,14 @@ internal sealed partial class StorageBlockStore
         finally { layout.ExitReadLock(); }
     }
 
-    internal StorageBlockLocation[] ReclaimLocations() => Metadata(state =>
+    internal StorageBlockLocation[] ReclaimLocations(string? updateDisk = null, int offset = 0) => Metadata(state =>
         state.ReclaimLocations(volumes.Values
-            .Where(item => item.Error is null && item.Config.Mode is StorageVolumeMode.ReadWrite or StorageVolumeMode.Draining)
-            .Select(item => item.Config.Id).ToArray()));
+            .Where(item => item.Error is null && item.Config.Mode is (StorageVolumeMode.ReadWrite or StorageVolumeMode.Draining) &&
+                (updateDisk is null || item.Config.Disk == updateDisk))
+            .Select(item => item.Config.Id).ToArray(), includeSystem: updateDisk is null, offset: offset));
 
-    internal bool TryEvict(StorageBlockLocation location, Func<StorageIndex, bool> permitted, CancellationToken token)
+    internal bool TryEvict(StorageBlockLocation location, Func<StorageIndex, bool> permitted, CancellationToken token,
+        string? requiredDisk = null)
     {
         layout.EnterReadLock();
         try
@@ -105,6 +107,7 @@ internal sealed partial class StorageBlockStore
             lock (accounting)
             {
                 token.ThrowIfCancellationRequested();
+                if (requiredDisk is not null && volumes.GetValueOrDefault(location.Volume)?.Config.Disk != requiredDisk) return false;
                 return TryEvictLocked(location, permitted);
             }
         }

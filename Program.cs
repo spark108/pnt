@@ -72,6 +72,12 @@ static class App
         try
         {
             if (a is ["_release-kit", .. var kitArgs]) return ComponentRelease.KitTool(kitArgs);
+            if (a is ["_cleanup-update-temp"])
+            {
+                LocalAccess.DemandAdministrator();
+                UpdateTempFiles.Clean();
+                return 0;
+            }
             if (a is ["_coordinator-bootstrap", .. var bootstrap])
             {
                 LocalAccess.DemandAdministrator();

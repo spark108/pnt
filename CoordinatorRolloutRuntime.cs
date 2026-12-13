@@ -8,7 +8,9 @@ namespace Pnt;
 internal sealed record CoordinatorRolloutCommand(Guid Nonce, string Cluster, Guid Revision, string Coordinator, string Node,
     Guid Operation, long Generation, string Verb, string? Release = null, string? Target = null, string? Digest = null,
     Guid? Attempt = null, bool Administrator = false, bool Restricted = false, int AttemptNumber = 0,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AuthorityRevision = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AuthorityRevision = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long PackageBytes = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] long SpaceUntil = 0)
 {
     [JsonIgnore]
     internal Guid EffectiveAuthorityRevision => AuthorityRevision ?? Revision;
@@ -28,6 +30,8 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     const string Result = "coordinator-rollout-result";
     internal const string AuditUpdate = "audit-update";
     internal const string AuditAdministrator = "audit-administrator";
+    internal const string SpaceRequired = "space-required";
+    internal const string Reclaiming = "reclaiming";
     internal const string UpdatingVpn = "PNT-сеть в режиме обновления. Дождитесь завершения и повторите попытку позже.";
     const string LocalKey = "coordinator:local-rollout";
     readonly string self = Certificate.Id(identity);
@@ -43,13 +47,16 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
         readonly CancellationTokenSource lifetime;
         readonly Lazy<Task> work;
 
-        internal PendingPreparation(CoordinatorUpdateWorker worker, CoordinatorUpdatePackageSpec spec, CancellationToken token)
+        internal PendingPreparation(CoordinatorUpdateWorker worker, CoordinatorUpdatePackageSpec spec, long packageBytes,
+            CoordinatorUpdateReclamation? reclaim, CancellationToken token)
         {
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             var preparationToken = lifetime.Token;
-            work = new(() => worker.Prepare(spec, preparationToken));
+            ReclaimsStorage = reclaim is not null;
+            work = new(() => worker.Prepare(spec, packageBytes, reclaim, preparationToken));
         }
 
+        internal bool ReclaimsStorage { get; }
         internal Task Work => work.Value;
         internal void Cancel()
         {
@@ -111,7 +118,7 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     static LocalCoordinatorRollout? ReadLocal(Store db) =>
         db.Get(LocalKey) is { } json ? JsonSerializer.Deserialize<LocalCoordinatorRollout>(json, App.Json) : null;
 
-    static byte[] CommandData(CoordinatorRolloutCommand command) =>
+    internal static byte[] CommandData(CoordinatorRolloutCommand command) =>
         JsonSerializer.SerializeToUtf8Bytes(new { Purpose = "pnt-coordinator-rollout-command-v1", Command = command }, App.Json);
 
     static byte[] ObservationData(CoordinatorRolloutCommand command, CoordinatorRolloutObservation observation) =>
@@ -123,6 +130,19 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
         command.Revision != Guid.Empty && command.Operation != Guid.Empty && command.Nonce != Guid.Empty && command.Generation > 0 &&
         (command.EffectiveAuthorityRevision == command.Revision ||
             proof.Authority?.Rollout is { } marker && marker.Operation == command.Operation && marker.OperationRevision == command.Revision);
+
+    internal static bool RequestsSpace(CoordinatorRolloutCommand command) => command.Verb is "prepare-space" or "install-space";
+
+    internal static bool HasSpaceAuthorization(CoordinatorRolloutCommand command)
+    {
+        var now = App.Now;
+        return RequestsSpace(command) && command.SpaceUntil > now && command.SpaceUntil <= now + 125_000;
+    }
+
+    internal static bool AcceptsUpdatePlacement(Store db, CoordinatorRolloutCommand command) =>
+        HasSpaceAuthorization(command) && CoordinatorState.Load(db) is { } proof && MatchesAuthority(proof, command) &&
+        ReadLocal(db) is { Mode: AuditUpdate, Restricted: true } lease && lease.Operation == command.Operation &&
+        lease.Generation == command.Generation && lease.Revision == command.Revision && lease.Release == command.Release;
 
     internal async Task<Message> Receive(Message request, SignedCoordinatorConfiguration? authority,
         StorageControl? storage, ComponentCache components, CancellationToken token)
@@ -136,7 +156,7 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
             !CoordinatorMigration.Verify(CommandData(command), signer.Node, signer.Fingerprint, proof.Certificate, proof.Signature))
             return new Message(Result, Id: self, Error: "Команда обновления не подписана действующим координатором.", RequestId: request.RequestId);
 
-        var observation = await Execute(command, storage, components, token);
+        var observation = await Execute(command, storage, components, token, proof);
         var response = new SignedCoordinatorRolloutObservation(command, observation, identity.RawData,
             CoordinatorMigration.Sign(ObservationData(command, observation), identity));
         return new Message(Result, Id: self, RequestId: request.RequestId, StoreData: JsonSerializer.SerializeToElement(response, App.Json));
@@ -149,11 +169,12 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
             !MatchesAuthority(authority, command) || !authority.Configuration.Members.Any(current =>
                 current.Node == self && current.Fingerprint == Certificate.Fingerprint(identity)))
             throw new UnauthorizedAccessException("Действующие полномочия координатора не позволяют выдать эту команду обновления.");
-        if (member.Node == self) return await Execute(command, storage, components, token);
+        if (member.Node == self)
+            return await Execute(command, storage, components, token, RequestsSpace(command) ? SignCommand(command) : null);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(25));
         using var peer = await routing.Connect(member.Node, cancellation: budget.Token);
-        var proof = new SignedCoordinatorRolloutCommand(command, identity.RawData, CoordinatorMigration.Sign(CommandData(command), identity));
+        var proof = SignCommand(command);
         var task = await RouteTransport.SendTask(peer, new Message(Request, Id: self, Target: member.Node,
             StoreData: JsonSerializer.SerializeToElement(proof, App.Json)));
         var reply = await RouteTransport.ReadResult(peer, task.RequestId, TimeSpan.FromSeconds(10), budget.Token);
@@ -165,8 +186,11 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
         return observation;
     }
 
+    SignedCoordinatorRolloutCommand SignCommand(CoordinatorRolloutCommand command) =>
+        new(command, identity.RawData, CoordinatorMigration.Sign(CommandData(command), identity));
+
     async Task<CoordinatorRolloutObservation> Execute(CoordinatorRolloutCommand command, StorageControl? storage,
-        ComponentCache components, CancellationToken token)
+        ComponentCache components, CancellationToken token, SignedCoordinatorRolloutCommand? proof)
     {
         try
         {
@@ -192,9 +216,18 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
                 throw new IOException("Комплект не соответствует платформе узла или PNT Storage недоступен.");
 
             var spec = new CoordinatorUpdatePackageSpec(command.Operation, command.Revision, command.Release!, target, hash);
-            var worker = new CoordinatorUpdateWorker(App.Dir, components);
-            if (command.Verb == "prepare")
+            CoordinatorUpdateReclamation? reclaim = null;
+            if (RequestsSpace(command))
             {
+                if (!HasSpaceAuthorization(command) || proof is null)
+                    throw new UnauthorizedAccessException("Разрешение координатора на освобождение места истекло.");
+                reclaim = new(storage, proof);
+            }
+            var worker = new CoordinatorUpdateWorker(App.Dir, components);
+            if (command.Verb is "prepare" or "prepare-space")
+            {
+                if (reclaim is not null && (Volatile.Read(ref local) is not { Mode: AuditUpdate, Restricted: true } previous || !Matches(previous, command)))
+                    throw new UnauthorizedAccessException("Освобождение места доступно только для подтверждённой подготовки узла.");
                 var state = EnterAudit(storage, command, installed);
                 await VpnControl.WaitForRuntimeChanges(db, token);
                 if (!storage.AuditReady(token)) return new("preparing", installed, target, Previous: state.Previous);
@@ -205,11 +238,14 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
                     {
                         if (cancelingPreparation == command.Operation || local is not { Mode: AuditUpdate } active || !Matches(active, command))
                             throw new IOException("Подготовка обновления PNT уже отменена.");
-                        preparation = preparations.GetOrAdd(command.Operation, _ => new(worker, spec, token));
+                        preparation = preparations.GetOrAdd(command.Operation, _ => new(worker, spec, command.PackageBytes, reclaim, token));
                     }
                     var work = preparation.Work;
-                    if (!work.IsCompleted) return new("preparing", installed, target, Audit: true, Previous: state.Previous);
+                    if (!work.IsCompleted) return new(preparation.ReclaimsStorage ? Reclaiming : "preparing", installed, target,
+                        Audit: true, Previous: state.Previous);
                     try { await work; MarkPrepared(command); }
+                    catch (CoordinatorUpdateSpaceException error)
+                    { return new(SpaceRequired, installed, target, Audit: true, Previous: state.Previous, Error: error.Message); }
                     finally { ForgetPreparation(command.Operation, preparation); }
                 }
                 return new("prepared", installed, target, Audit: true, Prepared: true, Previous: state.Previous);
@@ -236,13 +272,15 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
                 throw new IOException("Команда установки не содержит разрешения координатора.");
             var status = command.Verb switch
             {
-                "install" => await worker.Start(spec, attempt, command.AttemptNumber, token),
+                "install" or "install-space" => await worker.Start(spec, attempt, command.AttemptNumber, reclaim, token),
                 "inspect" => await worker.Inspect(spec, attempt, command.AttemptNumber, token),
                 _ => throw new ArgumentException("Неизвестная команда обновления.")
             };
             return new(status.Phase, ComponentRelease.Installed, target, Audit: true, Prepared: true,
                 Previous: lease.Previous, Error: status.Error);
         }
+        catch (CoordinatorUpdateSpaceException error)
+        { return new(SpaceRequired, ComponentRelease.Installed, Audit: true, Error: error.Message); }
         catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
         {
             return new("waiting", ComponentRelease.Installed, Error: error.GetBaseException().Message);
@@ -253,16 +291,13 @@ internal sealed partial class CoordinatorRolloutRuntime(Store db, X509Certificat
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromMinutes(45));
-        var directory = Directory.CreateTempSubdirectory("pnt-rollout-build-");
-        try
-        {
-            var package = Path.Combine(directory.FullName, target.StartsWith("win-", StringComparison.Ordinal) ? "kit.zip" : "kit.tar.gz");
-            var artifact = await CoordinatorRelease.BuildLocal(release, target, package, budget.Token) ??
-                throw new IOException("На узле нет среды сборки комплектов PNT для этой платформы.");
-            var published = await cache.Publish(PackageKey(release, target), artifact.Path, budget.Token, artifact.Digest);
-            return published.Sha256;
-        }
-        finally { directory.Delete(true); }
+        UpdateTempFiles.Clean(budget.Token);
+        using var directory = UpdateTempFiles.RolloutBuildWorkspace();
+        var package = Path.Combine(directory.FullName, target.StartsWith("win-", StringComparison.Ordinal) ? "kit.zip" : "kit.tar.gz");
+        var artifact = await CoordinatorRelease.BuildLocal(release, target, package, budget.Token) ??
+            throw new IOException("На узле нет среды сборки комплектов PNT для этой платформы.");
+        var published = await cache.Publish(PackageKey(release, target), artifact.Path, budget.Token, artifact.Digest);
+        return published.Sha256;
     }
 
     internal static string PackageKey(string revision, string target) => "pnt-release-" + revision + "-" + target +

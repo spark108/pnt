@@ -14,6 +14,13 @@ sealed partial class ComponentCache
 
     internal void BindStorage(StorageControl core) => storage = core;
 
+    internal ComponentCache CreateTransfer(string? workspaceParent = null)
+    {
+        var transfer = new ComponentCache(db, certificate, workspaceParent: workspaceParent);
+        if (storage is { } core) transfer.BindStorage(core);
+        return transfer;
+    }
+
     static string LegacyBlob(string sha) => Path.Combine(LegacyDirectory, sha + ".blob");
     static long LegacySize(string sha) => new FileInfo(LegacyBlob(sha)) is { Exists: true, LinkTarget: null } file ? file.Length : 0;
 
@@ -100,8 +107,7 @@ sealed partial class ComponentCache
     internal async Task<Stream> OpenPinned(string sha, long limit, Func<CancellationToken, Task<Stream>> origin, CancellationToken token)
     {
         if (!UsesStorage) return Open(await GetPinned(sha, limit, origin, token));
-        using var transfer = new ComponentCache(db, certificate);
-        if (storage is { } core) transfer.BindStorage(core);
+        using var transfer = CreateTransfer();
         var file = await transfer.GetPinned(sha, limit, origin, token);
         // Windows driver bundles are bounded by limit and must stay seekable for ZipArchive.
         return new MemoryStream(await File.ReadAllBytesAsync(file, token), writable: false);
