@@ -350,13 +350,36 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
-    object State()=>new
+    object State()
     {
-        self=db.Get("self"),csrfToken,
-        nodes=db.Nodes().Where(x=>!x.Removed).Select(x=>new{x.Id,x.Name,x.Ip,x.Updating,x.UpdatingSince,x.BehindNat,x.Platform,vpn=db.VpnServers().Any(s=>s.Id==x.Id&&!s.Removed),location=geolocations.Get(x)}),
-        pings=db.Pings(),links=db.Links().Where(p=>p.Updated>App.Now-30_000),traffic=db.Traffic(),
-        routes=db.Nodes().Where(x=>!x.Removed).SelectMany(x=>db.Routes(x.Id)),rules=db.Rules().Where(x=>!x.Removed),time=App.Now,cesium=CesiumControl.Public(db.Cesium())
-    };
+        var now = App.Now;
+        var self = db.Get("self");
+        var members = db.Nodes().Where(node => !node.Removed).ToArray();
+        var authority = CoordinatorState.LoadConfiguration(db, requireActivated: true);
+        var roster = CoordinatorPartitionRankState.Project(db) ?? authority?.Members ?? [];
+        var priorities = roster.ToDictionary(member => member.Node, member => (int?)member.Priority, StringComparer.Ordinal);
+        var parents = NodePlacement.Parents(members, db.NodePlacements());
+        var vpnServers = db.VpnServers().Where(server => !server.Removed).Select(server => server.Id).ToHashSet(StringComparer.Ordinal);
+        var tap = TapControl.MapInfo(db).Addresses.ToDictionary(address => address.Node, StringComparer.Ordinal);
+        return new
+        {
+            self, csrfToken, coordinator = authority?.Coordinator,
+            nodes = members.Select(node => new
+            {
+                node.Id, node.Name, node.Ip, node.Updating, node.UpdatingSince, node.BehindNat, node.Platform, node.RelayEnabled,
+                parent = parents.GetValueOrDefault(node.Id), priority = priorities.GetValueOrDefault(node.Id),
+                version = NodeVersionLookup.Known(node.SoftwareVersion) ? node.SoftwareVersion :
+                    node.Id == self ? ComponentRelease.InstalledVersion : null,
+                commit = node.SoftwareRevision ?? (node.Id == self ? ComponentRelease.Installed : null),
+                tapIp = tap.GetValueOrDefault(node.Id)?.Address, tapApplied = tap.GetValueOrDefault(node.Id)?.Applied == true,
+                seen = long.TryParse(db.Get("peer_sync_seen:" + node.Id), out var seen) ? (long?)seen : null,
+                vpn = vpnServers.Contains(node.Id), location = geolocations.Get(node)
+            }).ToArray(),
+            pings = db.Pings(), links = db.Links().Where(link => link.Updated > now - 30_000), traffic = db.Traffic(),
+            routes = members.SelectMany(node => db.Routes(node.Id)), rules = db.Rules().Where(rule => !rule.Removed),
+            time = now, cesium = CesiumControl.Public(db.Cesium())
+        };
+    }
 
     X509Certificate2 LoadWebCertificate()
     {

@@ -87,8 +87,10 @@ static class WebChecks
         handler.Before=()=>{var latest=db.Self()!;db.Put(latest with{Location=new(52.37,4.89,true),Version=latest.Version+1});return Task.CompletedTask;};
         await geo.Refresh(default);Assert(db.Self()!.Location?.Manual==true,"In-flight lookup overwrote manual location");
         db.Put(new Node("bbbbbbbbbbbbbbbb","Frankfurt","1.1.1.1","test",App.Now,Location:new(50.11,8.68,true)));
-        db.Put(new Node("cccccccccccccccc","London","9.9.9.9","test",App.Now,Location:new(51.51,-.13,true)));
+        db.Put(new Node("cccccccccccccccc","London","9.9.9.9","test",App.Now,Location:new(51.51,-.13,true),
+            SoftwareVersion:"1.1.1", SoftwareRevision:new string('c', 40)));
         db.Put(new Node("dddddddddddddddd","NAT node","192.168.31.72","test",App.Now,BehindNat:true));
+        db.ChangeNodePlacement("cccccccccccccccc", "bbbbbbbbbbbbbbbb");
         using(var replica=new Store(Path.Combine(folder,"replica.db")))
         {
             var merge=typeof(Service).GetMethod("Merge",BindingFlags.NonPublic|BindingFlags.Instance)!;
@@ -183,6 +185,9 @@ static class WebChecks
                     "Sensor device bypassed web authentication");
             }
             var state=await client.GetFromJsonAsync<JsonElement>("/api/state");var csrf=state.GetProperty("csrfToken").GetString()!;
+            var london = state.GetProperty("nodes").EnumerateArray().Single(node => node.GetProperty("id").GetString() == "cccccccccccccccc");
+            Assert(london.GetProperty("parent").GetString() == "bbbbbbbbbbbbbbbb" && london.GetProperty("version").GetString() == "1.1.1" &&
+                london.GetProperty("commit").GetString() == new string('c', 40) && london.TryGetProperty("tapIp", out _), "ACP node metadata was omitted.");
             sensors.Sample();
             var listedSensors = storage.UseFiles(files => files.List("system", sensorDirectory).Select(item => item.Entry.Name).ToArray(), default);
             Assert(listedSensors.Contains(self) && listedSensors.Contains("bbbbbbbbbbbbbbbb"), "The cluster sensor directory does not list enrolled nodes.");
