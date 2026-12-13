@@ -1,4 +1,5 @@
 #if PNT_WINFSP
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -11,7 +12,7 @@ using Pnt.Cli;
 namespace Pnt.Storage;
 
 [SupportedOSPlatform("windows")]
-internal sealed class StorageWinFspMount : IDisposable
+internal sealed partial class StorageWinFspMount : IDisposable
 {
     readonly CancellationTokenSource stop = new();
     readonly FileSystemHost host;
@@ -19,9 +20,12 @@ internal sealed class StorageWinFspMount : IDisposable
 
     internal StorageWinFspMount(StorageControl core, StorageNetwork network, StorageArea area)
     {
-        host = new FileSystemHost(new FileSystem(core, network, area, stop.Token))
+        var fileSystem = new FileSystem(core, network, area, stop.Token);
+        host = new FileSystemHost(fileSystem)
         {
             FileSystemName = "PNT Storage",
+            VolumeSerialNumber = BinaryPrimitives.ReadUInt32LittleEndian(area.Id.ToByteArray()),
+            VolumeCreationTime = (ulong)DateTimeOffset.FromUnixTimeMilliseconds(core.Created).ToFileTime(),
             SectorSize = 512,
             SectorsPerAllocationUnit = 8,
             MaxComponentLength = 255,
@@ -33,11 +37,28 @@ internal sealed class StorageWinFspMount : IDisposable
         };
         try
         {
-            var result = host.Mount(null);
+            // The shell only includes volumes registered with the Windows Mount Manager in its Recycle Bin.
+            var result = area.Id == StorageMetadata.SystemArea ? -1 : MountWithManager(host);
+            if (result < 0) result = host.Mount(null);
             if (result < 0) throw new IOException($"WinFsp вернул 0x{result:X8}.");
             Path = host.MountPoint() ?? throw new IOException("WinFsp не назначил букву диска.");
+            if (Path.StartsWith(@"\\.\", StringComparison.Ordinal)) Path = Path[4..];
+            fileSystem.RecycleVolume = Path.TrimEnd('\\') + "\\";
         }
         catch { Dispose(); throw; }
+    }
+
+    static int MountWithManager(FileSystemHost host)
+    {
+        var taken = DriveInfo.GetDrives().Select(drive => char.ToUpperInvariant(drive.Name[0])).ToHashSet();
+        for (var letter = 'Z'; letter >= 'D'; letter--)
+        {
+            if (taken.Contains(letter)) continue;
+            var result = host.Mount(@"\\.\" + letter + ":");
+            // A concurrent mount may claim the chosen letter. Only retry with a lower letter in that case.
+            if (result != unchecked((int)0xC0000035)) return result; // STATUS_OBJECT_NAME_COLLISION
+        }
+        return -1;
     }
 
     public void Dispose()
@@ -46,15 +67,16 @@ internal sealed class StorageWinFspMount : IDisposable
         finally { stop.Cancel(); stop.Dispose(); }
     }
 
-    sealed class FileSystem(StorageControl core, StorageNetwork network, StorageArea area, CancellationToken token) : FileSystemBase
+    sealed partial class FileSystem(StorageControl core, StorageNetwork network, StorageArea area, CancellationToken token) : FileSystemBase
     {
         const uint WriteThrough = 0x2;
-        sealed class OpenFile(StorageFileInfo entry, StorageMountedFile? file, bool synchronous, uint access)
+        sealed class OpenFile(StorageFileInfo entry, StorageMountedFile? file, bool synchronous, uint access, string? owner)
         {
             internal volatile StorageFileInfo Entry = entry;
             internal StorageMountedFile? File { get; } = file;
             internal bool Synchronous { get; } = synchronous;
             internal uint Access { get; } = access;
+            internal string? Owner { get; } = owner;
         }
         static readonly byte[] readOnly = Security(FileSystemRights.ReadAndExecute);
         static readonly byte[] readWrite = Security(FileSystemRights.Modify);
@@ -147,6 +169,8 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override int GetSecurityByName(string fileName, out uint attributes, ref byte[] securityDescriptor)
         {
+            if (TryVirtualRecyclePath(fileName, out var path))
+                return GetRecycleSecurityByName(path, out attributes, ref securityDescriptor);
             var info = core.UseFiles(files => files.Stat(area.Name, Portable(fileName), token: token), token);
             attributes = Info(info).FileAttributes;
             if (securityDescriptor is not null) securityDescriptor = Descriptor(info);
@@ -155,8 +179,14 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override int GetSecurity(object fileNode, object fileDesc, ref byte[] securityDescriptor)
         {
-            securityDescriptor = Descriptor(((OpenFile)fileNode).Entry);
+            securityDescriptor = fileNode is RecycleHandle recycled ? RecycleSecurity(recycled.Path) : Descriptor(((OpenFile)fileNode).Entry);
             return STATUS_SUCCESS;
+        }
+
+        public override int SetSecurity(object fileNode, object fileDesc, AccessControlSections sections, byte[] descriptor)
+        {
+            if (fileNode is not RecycleHandle) return STATUS_NOT_SUPPORTED;
+            return ReadOnly ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_SUCCESS;
         }
 
         public override int Open(string fileName, uint createOptions, uint grantedAccess, out object fileNode, out object fileDesc,
@@ -167,12 +197,15 @@ internal sealed class StorageWinFspMount : IDisposable
             normalizedName = null!;
             const FileSystemRights changes = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles;
             if (ReadOnly && (grantedAccess & (uint)changes) != 0) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (TryVirtualRecyclePath(fileName, out var recyclePath))
+                return OpenRecycle(recyclePath, create: false, createOptions, grantedAccess, out fileNode, out fileInfo);
             var path = Portable(fileName);
+            var owner = area.Id == StorageMetadata.SystemArea ? null : OperationOwner();
             var handle = core.UseFiles(files =>
             {
                 var value = files.Stat(area.Name, path, token: token);
                 var file = value.Entry.Directory ? null : new StorageMountedFile(core, network, area.Name, files.Open(area.Name, path, token: token), token);
-                return new OpenFile(value, file, (createOptions & WriteThrough) != 0, grantedAccess);
+                return new OpenFile(value, file, (createOptions & WriteThrough) != 0, grantedAccess, owner);
             }, token);
             if (handle.File is not null && (grantedAccess & (uint)(FileSystemRights.WriteData | FileSystemRights.AppendData)) != 0)
                 writableFiles.TryAdd(handle, 0);
@@ -188,6 +221,8 @@ internal sealed class StorageWinFspMount : IDisposable
             fileInfo = default;
             normalizedName = null!;
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (TryVirtualRecyclePath(fileName, out var recyclePath))
+                return OpenRecycle(recyclePath, create: true, createOptions, grantedAccess, out fileNode, out fileInfo);
             var path = Portable(fileName);
             var id = (createOptions & FILE_DIRECTORY_FILE) != 0
                 ? core.UseFiles(files => files.Mkdir(area.Name, path), token).Id
@@ -201,6 +236,11 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override int GetFileInfo(object fileNode, object fileDesc, out FileInfo fileInfo)
         {
+            if (fileNode is RecycleHandle recycled)
+            {
+                fileInfo = RecycleInfo(recycled);
+                return STATUS_SUCCESS;
+            }
             var item = (OpenFile)fileNode;
             fileInfo = Info(item, refresh: true);
             return STATUS_SUCCESS;
@@ -211,6 +251,11 @@ internal sealed class StorageWinFspMount : IDisposable
         {
             fileInfo = default;
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (fileNode is RecycleHandle recycled)
+            {
+                fileInfo = RecycleInfo(recycled);
+                return STATUS_SUCCESS;
+            }
             var item = (OpenFile)fileNode;
             if (attributes != uint.MaxValue && (attributes & ~StorageBasicInfo.AcceptedAttributes) != 0) return STATUS_NOT_SUPPORTED;
             var change = new StorageBasicInfo(attributes == uint.MaxValue ? null : attributes,
@@ -256,6 +301,7 @@ internal sealed class StorageWinFspMount : IDisposable
         public override int Read(object fileNode, object fileDesc, IntPtr buffer, ulong offset, uint length, out uint transferred)
         {
             transferred = 0;
+            if (fileNode is RecycleHandle recycled) return ReadRecycle(recycled, buffer, offset, length, out transferred);
             if (((OpenFile)fileNode).File is not { } file) return STATUS_INVALID_PARAMETER;
             if (offset >= (ulong)file.Info.Size) return STATUS_END_OF_FILE;
             transferred = (uint)file.Read(buffer, checked((long)offset), (int)Math.Min(length, 1024U * 1024));
@@ -268,6 +314,8 @@ internal sealed class StorageWinFspMount : IDisposable
             transferred = 0;
             fileInfo = default;
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (fileNode is RecycleHandle recycled)
+                return WriteRecycle(recycled, offset, length, append, constrainedIo, out transferred, out fileInfo);
             var item = (OpenFile)fileNode;
             if (item.File is not { } file) return STATUS_INVALID_PARAMETER;
             var position = append ? file.Info.Size : checked((long)offset);
@@ -291,6 +339,7 @@ internal sealed class StorageWinFspMount : IDisposable
                 item.File?.Flush();
                 fileInfo = Info(item, refresh: true);
             }
+            else if (fileNode is RecycleHandle recycled) fileInfo = RecycleInfo(recycled);
             else foreach (var file in writableFiles.Keys) file.File!.Flush();
             return STATUS_SUCCESS;
         }
@@ -302,6 +351,8 @@ internal sealed class StorageWinFspMount : IDisposable
         {
             fileInfo = default;
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (fileNode is RecycleHandle recycled)
+                return ResizeRecycle(recycled, size, allocationSize, out fileInfo);
             var item = (OpenFile)fileNode;
             if (item.File is not { } file) return STATUS_INVALID_PARAMETER;
             if (!allocationSize || size < (ulong)file.Info.Size) file.Resize(checked((long)size));
@@ -312,6 +363,8 @@ internal sealed class StorageWinFspMount : IDisposable
         public override int CanDelete(object fileNode, object fileDesc, string fileName)
         {
             if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (fileNode is RecycleHandle recycled)
+                return recycled.Path.Name is null ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
             var item = (OpenFile)fileNode;
             if (item.Entry.Entry.Parent is null) return STATUS_ACCESS_DENIED;
             if (item.Entry.Entry.Directory && core.UseFiles(files => files.List(item.Entry.Entry.Id).Length, token) != 0)
@@ -321,7 +374,10 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override int Rename(object fileNode, object fileDesc, string fileName, string newFileName, bool replaceIfExists)
         {
+            if (ReadOnly) return STATUS_MEDIA_WRITE_PROTECTED;
+            if (fileNode is RecycleHandle recycled) return RestoreRecycle(recycled, newFileName);
             var item = (OpenFile)fileNode;
+            if (TryVirtualRecyclePath(newFileName, out var destination)) return MoveToRecycle(item, fileName, destination);
             item.File?.Flush();
             core.UseFiles(files => files.Move(area.Name, Portable(fileName), Portable(newFileName), replaceIfExists, item.Entry.Entry.Id), token);
             return STATUS_SUCCESS;
@@ -329,14 +385,24 @@ internal sealed class StorageWinFspMount : IDisposable
 
         public override void Cleanup(object fileNode, object fileDesc, string fileName, uint flags)
         {
+            if (fileNode is RecycleHandle recycled)
+            {
+                if ((flags & CleanupDelete) != 0) DeleteRecycle(recycled);
+                return;
+            }
             var item = (OpenFile)fileNode;
             if ((flags & CleanupDelete) != 0)
-                core.UseFiles(files => { files.Remove(area.Name, Portable(fileName), false, file: item.Entry.Entry.Id); return true; }, token);
+                core.UseFiles(files => { files.Remove(area.Name, Portable(fileName), false, file: item.Entry.Entry.Id, permanent: true); return true; }, token);
             else item.File?.Flush();
         }
 
         public override void Close(object fileNode, object fileDesc)
         {
+            if (fileNode is RecycleHandle recycled)
+            {
+                recycled.File?.Dispose();
+                return;
+            }
             var item = (OpenFile)fileNode;
             writableFiles.TryRemove(item, out _);
             using var file = item.File;
@@ -347,19 +413,17 @@ internal sealed class StorageWinFspMount : IDisposable
         public override bool ReadDirectoryEntry(object fileNode, object fileDesc, string pattern, string marker, ref object context,
             out string fileName, out FileInfo fileInfo)
         {
-            var folder = (OpenFile)fileNode;
-            if (context is not IEnumerator<StorageFileInfo> entries)
+            if (context is not IEnumerator<(string Name, FileInfo Info)> entries)
             {
-                var children = core.UseFiles(files => files.List(folder.Entry.Entry.Id), token)
-                    .OrderBy(value => value.Entry.Name, StringComparer.OrdinalIgnoreCase);
+                var children = fileNode is RecycleHandle recycled ? ListRecycle(recycled) : ListDirectory((OpenFile)fileNode);
+                children = children.OrderBy(value => value.Name, StringComparer.OrdinalIgnoreCase);
                 entries = (marker is null ? children : children.Where(value =>
-                    StringComparer.OrdinalIgnoreCase.Compare(value.Entry.Name, marker) > 0)).GetEnumerator();
+                    StringComparer.OrdinalIgnoreCase.Compare(value.Name, marker) > 0)).GetEnumerator();
                 context = entries;
             }
             if (entries.MoveNext())
             {
-                fileName = entries.Current.Entry.Name;
-                fileInfo = Info(entries.Current);
+                (fileName, fileInfo) = entries.Current;
                 return true;
             }
             entries.Dispose();
