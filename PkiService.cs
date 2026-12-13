@@ -2,11 +2,13 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pnt;
 
@@ -26,17 +28,20 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
     readonly string self = Certificate.Id(identity);
     readonly SemaphoreSlim publication = new(1);
     readonly ConcurrentDictionary<string, SslStreamCertificateContext> endpoints = new(StringComparer.Ordinal);
+    readonly ConditionalWeakTable<SslStreamCertificateContext, EndpointRoot> endpointRoots = new();
     volatile string? lastError;
     volatile string? trustedRoot;
 
+    sealed record EndpointRoot(string Fingerprint);
     sealed record CertificateRecord(string Node, string Request, string[] Names, byte[] Csr, PntPkiLeaf Certificate,
-        long Issued, bool Applied = false, string Profile = Acp, string? RootFingerprint = null, string? IssuerFingerprint = null);
+        long Issued, bool Applied = false, string Profile = Acp, string? RootFingerprint = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? IssuerFingerprint = null);
     sealed record Event(long At, string Node, string Action, string Result, string? Previous = null, string? Serial = null,
         string? Profile = null);
     sealed record PublicState(string Cluster, string Coordinator, Guid Authority, long Version, string Root,
-        string Issuer, string RootFingerprint, string IssuerFingerprint, string BackupPath,
+        string RootFingerprint, string BackupPath,
         CertificateRecord[] Certificates, Event[] Journal, string? Generation = null, RootChange[]? Roots = null,
-        RevokedLeaf[]? Revoked = null, RevocationList[]? Lists = null, string[]? RevokedIssuers = null,
+        RevokedLeaf[]? Revoked = null, RevocationList[]? Lists = null,
         PkiNameRule[]? NameRules = null);
     sealed record Proof(byte[] Data, byte[] Certificate, byte[] Signature);
     sealed record Call(string Sender, string Target, Guid Authority, string Id, long Created, string Operation,
@@ -99,25 +104,13 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
             void RequireAuthority() => DemandCoordinator(configuration);
             RequireAuthority();
             var state = local?.State;
-            if (state is not null && state.RevokedIssuers?.Contains(state.IssuerFingerprint, StringComparer.OrdinalIgnoreCase) == true)
-            {
-                await Apply(state, token);
-                var generation = state.IssuerFingerprint[..32].ToLowerInvariant();
-                using var replacement = PntPkiAuthority.ReissueIntermediate(AuthorityDirectory(state.Generation),
-                    AuthorityDirectory(generation), state.RootFingerprint);
-                state = Append(state with { Generation = generation, Issuer = replacement.IssuerPem,
-                    IssuerFingerprint = replacement.IssuerFingerprint, BackupPath = replacement.RootKeyPath },
-                    new(App.Now, self, "issuer-replaced", replacement.IssuerFingerprint));
-                await Publish(state, RequireAuthority, token);
-            }
             var savedRoot = storage.ReadPkiFile(Folder + "/root.crt", token);
-            var savedIssuer = storage.ReadPkiFile(Folder + "/issuer.crt", token);
-            using var ca = PntPkiAuthority.Open(AuthorityDirectory(state?.Generation), state?.RootFingerprint ?? Fingerprint(savedRoot) ?? db.Get("pki:root"),
-                state?.IssuerFingerprint ?? Fingerprint(savedIssuer));
+            using var ca = PntPkiAuthority.Open(AuthorityDirectory(state?.Generation),
+                state?.RootFingerprint ?? Fingerprint(savedRoot) ?? db.Get("pki:root"));
             if (state is null)
             {
-                state = new(configuration.Cluster, self, configuration.Revision, App.Now, ca.RootPem, ca.IssuerPem,
-                    ca.RootFingerprint, ca.IssuerFingerprint, ca.RootKeyPath, [], [new(App.Now, self, "root-issued", "ready")]);
+                state = new(configuration.Cluster, self, configuration.Revision, App.Now, ca.RootPem,
+                    ca.RootFingerprint, ca.RootKeyPath, [], [new(App.Now, self, "root-issued", "ready")]);
                 await Publish(state, RequireAuthority, token);
             }
             else if (state.Authority != configuration.Revision || state.Coordinator != self)
@@ -126,7 +119,7 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
                 state = Touch(state);
                 await Publish(state, RequireAuthority, token);
             }
-            var checkedCrl = EnsureIssuerCrl(state, ca, DateTimeOffset.UtcNow);
+            var checkedCrl = EnsureRootCrl(state, ca, DateTimeOffset.UtcNow);
             if (checkedCrl != state)
             {
                 state = checkedCrl;
@@ -169,7 +162,7 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
                         { state = await RecordError(state, node.Id, profile, error, RequireAuthority, token); }
                     }
                     if (status?.TrustedRoot == state.RootFingerprint && profiles.All(profile => state.Certificates.Any(file =>
-                            file.Node == node.Id && file.Profile == profile && CurrentIssuer(state, file) &&
+                            file.Node == node.Id && file.Profile == profile && SignedByCurrentRoot(state, file) &&
                             status.Applied?.GetValueOrDefault(profile) == file.Certificate.Serial))) ready.Add(node.Id);
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && Recoverable(error))
@@ -212,7 +205,7 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
         var names = PntPkiCrypto.NormalizeNames(Names(node).Concat(extra));
         if (names.Length > 12) throw new InvalidDataException("Слишком много адресов для сертификата ЦС PNT.");
         var revoked = previous is not null && IsRevoked(state, previous);
-        if (previous is not null && !revoked && CurrentIssuer(state, previous) &&
+        if (previous is not null && !revoked && SignedByCurrentRoot(state, previous) &&
             previous.Names.SequenceEqual(names) && previous.Certificate.NotAfter > now.AddDays(15))
         {
             if (!previous.Applied && status?.Applied?.GetValueOrDefault(profile) == previous.Certificate.Serial)
@@ -223,10 +216,9 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
             }
             return state;
         }
-        if (state.RevokedIssuers?.Contains(state.IssuerFingerprint, StringComparer.OrdinalIgnoreCase) == true) return state;
         var rotateKey = revoked || previous is not null && state.Roots?.LastOrDefault()?.Compromised == true &&
             !string.Equals(previous.RootFingerprint, state.RootFingerprint, StringComparison.OrdinalIgnoreCase);
-        var requestId = RequestId(configuration, node.Id, profile, state.IssuerFingerprint, previous?.Certificate.Serial, names);
+        var requestId = RequestId(configuration, node.Id, profile, state.RootFingerprint, previous?.Certificate.Serial, names);
         var csr = await ObtainCsr(configuration, node.Id, profile, requestId, names, rotateKey, token);
         if (csr is null) return state;
         var requestPath = CsrPath(node.Id, requestId);
@@ -235,8 +227,8 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
         var issued = ca.Issue(node.Id, profile, request, names, now);
         requireAuthority();
         var item = new CertificateRecord(node.Id, requestId, names, request, issued, App.Now, Profile: profile,
-            RootFingerprint: state.RootFingerprint, IssuerFingerprint: state.IssuerFingerprint);
-        var action = previous is null ? "issued" : !revoked && CurrentIssuer(state, previous) && names.SequenceEqual(previous.Names)
+            RootFingerprint: state.RootFingerprint);
+        var action = previous is null ? "issued" : !revoked && SignedByCurrentRoot(state, previous) && names.SequenceEqual(previous.Names)
             ? "renewed" : "reissued";
         state = Replace(state, item, new(App.Now, node.Id, action, "ready", previous?.Certificate.Serial, issued.Serial, profile));
         await Publish(state, requireAuthority, token);
@@ -265,8 +257,8 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
         return PntPkiCrypto.NormalizeNames(names).ToArray();
     }
 
-    static string RequestId(CoordinatorConfiguration authority, string node, string profile, string issuer, string? previous, string[] names) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{authority.Revision:N}/{node}/{profile}/{issuer}/{previous}/{string.Join(',', names)}")))[..32];
+    static string RequestId(CoordinatorConfiguration authority, string node, string profile, string root, string? previous, string[] names) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{authority.Revision:N}/{node}/{profile}/{root}/{previous}/{string.Join(',', names)}")))[..32];
 
     static bool IsId(string? value, int length) => value?.Length == length && value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
     static string CsrPath(string node, string request) => IsId(node, 16) && IsId(request, 32)
@@ -321,16 +313,18 @@ internal sealed partial class PkiService(Store db, X509Certificate2 identity, St
         foreach (var profile in Profiles)
         {
             var item = state.Certificates.SingleOrDefault(certificate => certificate.Node == self && certificate.Profile == profile);
-            var authorityForLeaf = item is null ? null : ChainFor(state, item);
-            if (!ProfileEnabled(profile) || item is null || IsRevoked(state, item) || authorityForLeaf is null)
+            var rootForLeaf = item is null ? null : RootFor(state, item);
+            if (!ProfileEnabled(profile) || item is null || IsRevoked(state, item) || rootForLeaf is null)
             {
                 endpoints.TryRemove(profile, out _);
                 continue;
             }
             if (EndpointFor(profile)?.TargetCertificate.SerialNumber == item.Certificate.Serial || db.Self() is not { Removed: false }) continue;
-            var chain = authorityForLeaf.Value;
-            endpoints[profile] = PntPkiCrypto.OpenEndpoint(dataDirectory, self, profile, item.Certificate, chain.Root, chain.Issuer,
-                chain.Fingerprint, item.Names, DateTimeOffset.UtcNow);
+            var root = rootForLeaf.Value;
+            var endpoint = PntPkiCrypto.OpenEndpoint(dataDirectory, self, profile, item.Certificate, root.Pem,
+                root.Fingerprint, item.Names, DateTimeOffset.UtcNow);
+            endpointRoots.Add(endpoint, new(root.Fingerprint));
+            endpoints[profile] = endpoint;
         }
         await RetireTrust(state, token);
     }

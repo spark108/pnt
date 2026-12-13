@@ -99,9 +99,21 @@ static class PkiChecks
         var expected = coordinatorStorage.ReadPkiFile("/etc/pnt/pki/root.crt", default)!;
         Require(memberStorage.ReadPkiFile("/etc/pnt/pki/root.crt", default) is { } replica && replica.SequenceEqual(expected),
             "Root did not reach the member's Storage.");
-        Require(File.Exists(Path.Combine(coordinatorPath, "pki-private", "root-ca.key")) &&
+        var privateDirectory = PntPkiPrivate.DirectoryPath(coordinatorPath);
+        Require(File.Exists(Path.Combine(privateDirectory, "root-ca.key")) &&
             coordinatorStorage.ReadPkiFile("/etc/pnt/pki/root-ca.key", default) is null,
             "Root key publication policy was not preserved.");
+        Require(!Directory.EnumerateFiles(privateDirectory, "issuing-ca.*").Any() &&
+            coordinatorStorage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default) is null &&
+            memberStorage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default) is null,
+            "PKI bootstrap created or published an intermediate authority.");
+        using var root = X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(expected));
+        Require(root.Extensions.OfType<X509BasicConstraintsExtension>().Single() is
+            { CertificateAuthority: true, HasPathLengthConstraint: true, PathLengthConstraint: 0 },
+            "The root certificate permits subordinate authorities.");
+        RequireDirectRoot(coordinator.Endpoint.TargetCertificate, root);
+        RequireDirectRoot(member.Endpoint.TargetCertificate, root);
+        RequireDirectRoot(member.EndpointFor("ftps")!.TargetCertificate, root);
         var serial = member.Endpoint!.TargetCertificate.SerialNumber;
         await coordinator.Reconcile(default);
         var list = (await coordinator.View(default)).GetProperty("certificates");
@@ -133,37 +145,20 @@ static class PkiChecks
         Require(member.Endpoint is null && !member.IsUsable(revoked) && member.EndpointFor("ftps") is not null,
             "An instance could still negotiate the revoked certificate or lost the independent profile.");
         var originalFingerprint = RootFingerprint(await coordinator.View(default));
-        using (var issuing = X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(coordinatorStorage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default)!)))
-        {
-            var crlPath = $"/etc/pnt/pki/crl/{PntPkiCrypto.Fingerprint(issuing)}.crl";
-            var publishedCrl = memberStorage.ReadPkiFile(crlPath, default)!;
-            Require(PntPkiCrl.Verify(publishedCrl, issuing, DateTimeOffset.UtcNow)
-                .Contains(revoked.TargetCertificate.SerialNumber, DateTimeOffset.UtcNow), "The signed leaf CRL was not replicated.");
-        }
+        var crlPath = $"/etc/pnt/pki/crl/{originalFingerprint}.crl";
+        var publishedCrl = memberStorage.ReadPkiFile(crlPath, default)!;
+        var now = DateTimeOffset.UtcNow;
+        Require(PntPkiCrl.Verify(publishedCrl, root, now).Contains(revoked.TargetCertificate.SerialNumber, now),
+            "The root-signed leaf CRL was not replicated.");
         await coordinator.Reconcile(default);
         await member.Reconcile(default);
         Require(member.Endpoint is { } replacement && !replacement.TargetCertificate.GetPublicKey().SequenceEqual(revoked.TargetCertificate.GetPublicKey()),
             "Revoked ACP was reissued without replacing its key.");
 
-        var offlineCrl = OfflineIssuerCrl(coordinatorStorage, (await coordinator.View(default)).GetProperty("backupPath").GetString()!);
-        var previousIssuer = coordinatorStorage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default)!;
-        var corrupted = offlineCrl.ToArray();
-        corrupted[^1] ^= 1;
-        try
-        {
-            await coordinator.Administer(new(PkiCommand.Request, Name: "import-crl", StoreData: JsonSerializer.SerializeToElement(corrupted)), default);
-            throw new InvalidOperationException("A tampered root CRL was accepted.");
-        }
-        catch (CryptographicException) { }
-        await coordinator.Administer(new(PkiCommand.Request, Name: "import-crl", StoreData: JsonSerializer.SerializeToElement(offlineCrl)), default);
-        await member.Reconcile(default);
-        Require(member.Endpoint is null && member.EndpointFor("ftps") is null, "The revoked issuer remained active on the member.");
-        await coordinator.Reconcile(default);
-        await member.Reconcile(default);
-        Require(RootFingerprint(await coordinator.View(default)) == originalFingerprint && member.Endpoint is not null &&
-            !coordinatorStorage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default)!.SequenceEqual(previousIssuer),
-            "An offline issuer revocation did not reissue under the original root.");
-        Console.WriteLine("PASS: signed leaf CRL, endpoint key replacement, offline issuer CRL import and replacement under the same root.");
+        Require(RootFingerprint(await coordinator.View(default)) == originalFingerprint,
+            "A leaf revocation changed the cluster root.");
+        RequireDirectRoot(member.Endpoint!.TargetCertificate, root);
+        Console.WriteLine("PASS: the root signs leaf certificates and the CRL; revoked endpoints receive a new key.");
 
         var priorEndpoint = member.Endpoint;
         var staged = await coordinator.Administer(new(PkiCommand.Request, Name: "rotate-root", Command: "planned"), default);
@@ -174,8 +169,9 @@ static class PkiChecks
             "Planned root rotation interrupted the current endpoint before replacement.");
         await coordinator.Reconcile(default);
         await member.Reconcile(default);
-        Require(member.Endpoint is { } newEndpoint && newEndpoint != priorEndpoint && retired.Count == 0,
-            "Planned rotation did not apply the replacement before the old root was retired.");
+        Require(member.Endpoint is { } newEndpoint && newEndpoint != priorEndpoint && retired.Count == 0 &&
+            priorEndpoint is not null && member.IsUsable(priorEndpoint),
+            "Planned rotation did not replace the active certificate or interrupted a live connection before the old root was retired.");
         await coordinator.Reconcile(default);
         await member.Reconcile(default);
         Require(retired.Count == 0 && member.Endpoint is not null, "Planned rotation retired the root before an offline member acknowledged it.");
@@ -185,8 +181,9 @@ static class PkiChecks
         await coordinator.Reconcile(default);
         await member.Reconcile(default);
         await replicaNode.Reconcile(default);
-        Require(retired.Count(value => value == originalFingerprint) == 3 && member.Endpoint is not null,
-            "The old root survived acknowledgements or retirement interrupted HTTPS.");
+        Require(retired.Count(value => value == originalFingerprint) == 3 && member.Endpoint is not null &&
+            priorEndpoint is not null && !member.IsUsable(priorEndpoint),
+            "Retirement did not reject old certificates or interrupted the replacement endpoint.");
 
         var emergencyOld = member.Endpoint;
         await coordinator.Administer(new(PkiCommand.Request, Name: "rotate-root", Command: "compromised"), default);
@@ -201,18 +198,18 @@ static class PkiChecks
 
         static string RootFingerprint(JsonElement state) => state.GetProperty("rootFingerprint").GetString()!;
 
-        static byte[] OfflineIssuerCrl(StorageControl storage, string keyPath)
-        {
-            var now = DateTimeOffset.UtcNow;
-            var root = Encoding.UTF8.GetString(storage.ReadPkiFile("/etc/pnt/pki/root.crt", default)!);
-            using var signingRoot = X509Certificate2.CreateFromPem(root, File.ReadAllText(keyPath));
-            using var issuer = X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(storage.ReadPkiFile("/etc/pnt/pki/issuer.crt", default)!));
-            using var key = signingRoot.GetECDsaPrivateKey()!;
-            var builder = new CertificateRevocationListBuilder();
-            builder.AddEntry(issuer, now.AddMinutes(-1), X509RevocationReason.CACompromise);
-            return builder.Build(signingRoot.SubjectName, X509SignatureGenerator.CreateForECDsa(key), 1, now.AddDays(3),
-                HashAlgorithmName.SHA256, X509AuthorityKeyIdentifierExtension.CreateFromCertificate(signingRoot, true, false), now);
-        }
+    }
+
+    static void RequireDirectRoot(X509Certificate2 leaf, X509Certificate2 root)
+    {
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(root);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        Require(chain.Build(leaf) && chain.ChainElements.Count == 2 &&
+            chain.ChainElements[1].Certificate.RawData.AsSpan().SequenceEqual(root.RawData),
+            "The service certificate was not signed directly by the root.");
     }
 
     static void Require(bool condition, string message)

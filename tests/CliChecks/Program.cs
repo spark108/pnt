@@ -72,8 +72,8 @@ Require((await Invoke("pki", "revoke", "0123456789abcdef", "ftps")).Code == 17 &
     executed is ["pki", "revoke", "0123456789abcdef", "ftps"], "PKI revocation lost the node or profile.");
 Require((await Invoke("pki", "revoke", "0123456789abcdef")).Code != 0 && executed is null,
     "PKI revocation dispatched without a profile.");
-Require((await Invoke("pki", "import-crl", @"C:\Списки отзыва\ПНТ.crl")).Code == 17 &&
-    executed is ["pki", "import-crl", @"C:\Списки отзыва\ПНТ.crl"], "PKI CRL import lost the local path.");
+Require((await Invoke("pki", "import-crl", "obsolete.crl")).Code != 17,
+    "The retired intermediate-CA CRL import was accepted.");
 Require((await Invoke("pki", "rotate-root", "compromised")).Code == 17 &&
     executed is ["pki", "rotate-root", "compromised"], "PKI root rotation lost its mode.");
 Require((await Invoke("pki", "rotate-root")).Code != 0 && executed is null, "PKI root rotation dispatched without a mode.");

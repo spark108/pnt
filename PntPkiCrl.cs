@@ -19,48 +19,11 @@ internal sealed record PntPkiCrlInfo(string Pem, DateTimeOffset ThisUpdate, Date
 
 internal sealed partial class PntPkiAuthority
 {
-    internal static PntPkiAuthority ReissueIntermediate(string existingAuthorityDirectory, string newAuthorityDirectory,
-        string expectedRootFingerprint)
-    {
-        var source = PntPkiPrivate.DirectoryPath(existingAuthorityDirectory);
-        var destination = PntPkiPrivate.DirectoryPath(newAuthorityDirectory);
-        if (string.Equals(source, destination, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            throw new ArgumentException("Для замены выпускающего ЦС требуется отдельный локальный каталог.");
-        using (PntPkiPrivate.Lock(source, "authority.lock"))
-        using (PntPkiPrivate.Lock(destination, "authority.lock"))
-        using (var verified = Load(source, "root-ca", expectedRootFingerprint, _ =>
-                   throw new IOException("Для замены издателя требуется восстановить прежний корневой ключ ЦС.")))
-        {
-            PntPkiCrypto.ValidateRoot(verified, expectedRootFingerprint, DateTimeOffset.UtcNow);
-            var rootKey = Path.Combine(destination, "root-ca.key");
-            var rootCertificate = Path.Combine(destination, "root-ca.crt");
-            var savedKey = PntPkiPrivate.ReadIfExists(rootKey);
-            var savedCertificate = PntPkiPrivate.ReadIfExists(rootCertificate);
-            if (savedKey is null)
-            {
-                if (savedCertificate is not null)
-                    throw new IOException("В подготовленном поколении ЦС отсутствует закрытый корневой ключ.");
-                using var root = verified.GetECDsaPrivateKey() ?? throw new CryptographicException("Корневой ключ ЦС недоступен.");
-                PntPkiPrivate.Write(rootKey, root.ExportPkcs8PrivateKeyPem());
-            }
-            else
-            {
-                using var saved = PntPkiPrivate.LoadKey(rootKey, allowCreate: false);
-                using var key = verified.GetECDsaPublicKey() ?? throw new CryptographicException("Корневой ключ ЦС недоступен.");
-                if (!saved.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(key.ExportSubjectPublicKeyInfo()))
-                    throw new CryptographicException("Подготовленное поколение содержит другой корневой ключ.");
-            }
-            if (savedCertificate is null) PntPkiPrivate.Write(rootCertificate, verified.ExportCertificatePem());
-            else using (PntPkiCrypto.ReadRoot(savedCertificate, expectedRootFingerprint)) { }
-        }
-        return Open(newAuthorityDirectory, expectedRootFingerprint);
-    }
-
-    internal string BuildIssuerCrl(IEnumerable<PntPkiRevocation> revoked, long number, DateTimeOffset now,
+    internal string BuildRootCrl(IEnumerable<PntPkiRevocation> revoked, long number, DateTimeOffset now,
         DateTimeOffset? nextUpdate = null)
     {
-        PntPkiCrypto.ValidateIssuer(issuer, root, now);
-        var expiry = Earlier(nextUpdate ?? now.AddDays(7), issuer.NotAfter.ToUniversalTime());
+        PntPkiCrypto.ValidateRoot(root, RootFingerprint, now);
+        var expiry = Earlier(nextUpdate ?? now.AddDays(7), RootNotAfter);
         if (number < 0 || expiry <= now) throw new ArgumentException("Недопустимый номер или срок действия списка отзыва.");
         var builder = new CertificateRevocationListBuilder();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -73,9 +36,9 @@ internal sealed partial class PntPkiAuthority
             if ((bytes[0] & 0x80) != 0) bytes = [0, .. bytes];
             builder.AddEntry(bytes, entry.RevokedAt, entry.Reason);
         }
-        using var key = issuer.GetECDsaPrivateKey() ?? throw new CryptographicException("Ключ выпускающего ЦС недоступен.");
-        var identifier = X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, true, false);
-        var data = builder.Build(issuer.SubjectName, X509SignatureGenerator.CreateForECDsa(key), number, expiry,
+        using var key = root.GetECDsaPrivateKey() ?? throw new CryptographicException("Корневой ключ ЦС недоступен.");
+        var identifier = X509AuthorityKeyIdentifierExtension.CreateFromCertificate(root, true, false);
+        var data = builder.Build(root.SubjectName, X509SignatureGenerator.CreateForECDsa(key), number, expiry,
             HashAlgorithmName.SHA256, identifier, now);
         return PemEncoding.WriteString(PntPkiCrl.Label, data);
     }
@@ -89,19 +52,6 @@ internal static class PntPkiCrl
     const string ReasonCode = "2.5.29.21";
     const string AuthorityKeyIdentifier = "2.5.29.35";
     static readonly Asn1Tag Extensions = new(TagClass.ContextSpecific, 0, isConstructed: true);
-
-    internal static PntPkiCrlInfo VerifyIssuerRevocation(byte[] crl, string rootPem, string expectedRootFingerprint,
-        string issuerPem, DateTimeOffset now)
-    {
-        using var root = X509Certificate2.CreateFromPem(rootPem);
-        PntPkiCrypto.ValidateRoot(root, expectedRootFingerprint, now);
-        using var issuer = X509Certificate2.CreateFromPem(issuerPem);
-        PntPkiCrypto.ValidateIssuer(issuer, root, now);
-        var parsed = Verify(crl, root, now);
-        if (!parsed.Contains(issuer.SerialNumber, now))
-            throw new CryptographicException("Список отзыва не содержит действующий выпускающий сертификат PNT.");
-        return parsed;
-    }
 
     internal static PntPkiCrlInfo Verify(byte[] input, X509Certificate2 signer, DateTimeOffset now)
     {

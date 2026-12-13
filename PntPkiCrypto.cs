@@ -17,44 +17,29 @@ internal sealed record PntPkiLeaf(string Pem, string Fingerprint, string Serial,
 internal sealed partial class PntPkiAuthority : IDisposable
 {
     readonly X509Certificate2 root;
-    readonly X509Certificate2 issuer;
 
-    PntPkiAuthority(string directory, X509Certificate2 root, X509Certificate2 issuer)
+    PntPkiAuthority(string directory, X509Certificate2 root)
     {
         this.root = root;
-        this.issuer = issuer;
         RootKeyPath = Path.Combine(directory, "root-ca.key");
     }
 
     internal string RootKeyPath { get; }
     internal string RootPem => root.ExportCertificatePem();
-    internal string IssuerPem => issuer.ExportCertificatePem();
     internal string RootFingerprint => PntPkiCrypto.Fingerprint(root);
-    internal string IssuerFingerprint => PntPkiCrypto.Fingerprint(issuer);
+    internal DateTimeOffset RootNotAfter => root.NotAfter.ToUniversalTime();
 
-    internal static PntPkiAuthority Open(string dataDirectory, string? expectedRootFingerprint = null,
-        string? expectedIssuerFingerprint = null)
+    internal static PntPkiAuthority Open(string dataDirectory, string? expectedRootFingerprint = null)
     {
-        if (expectedRootFingerprint is null && expectedIssuerFingerprint is not null)
-            throw new ArgumentException("Для проверки выпускающего ЦС требуется отпечаток корня.");
         var directory = PntPkiPrivate.DirectoryPath(dataDirectory);
         using var lease = PntPkiPrivate.Lock(directory, "authority.lock");
         var now = DateTimeOffset.UtcNow;
         var root = Load(directory, "root-ca", expectedRootFingerprint, key =>
-            CaRequest("PNT Cluster Root CA", 1, key).CreateSelfSigned(now.AddMinutes(-5), now.AddYears(10)));
+            RootRequest(key).CreateSelfSigned(now.AddMinutes(-5), now.AddYears(10)));
         try
         {
             PntPkiCrypto.ValidateRoot(root, expectedRootFingerprint ?? PntPkiCrypto.Fingerprint(root), now);
-            var issuer = Load(directory, "issuing-ca", expectedIssuerFingerprint, key =>
-                CaRequest("PNT Cluster Issuing CA", 0, key, root).Create(root,
-                    Later(now.AddMinutes(-5), root.NotBefore.ToUniversalTime()),
-                    Earlier(now.AddYears(5), root.NotAfter.ToUniversalTime()), NewSerial()));
-            try
-            {
-                PntPkiCrypto.ValidateIssuer(issuer, root, now);
-                return new(directory, root, issuer);
-            }
-            catch { issuer.Dispose(); throw; }
+            return new(directory, root);
         }
         catch { root.Dispose(); throw; }
     }
@@ -83,14 +68,12 @@ internal sealed partial class PntPkiAuthority : IDisposable
         catch { certificate.Dispose(); throw; }
     }
 
-    static CertificateRequest CaRequest(string commonName, int pathLength, ECDsa key, X509Certificate2? parent = null)
+    static CertificateRequest RootRequest(ECDsa key)
     {
-        var request = new CertificateRequest($"CN={commonName}", key, HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, pathLength, true));
+        var request = new CertificateRequest("CN=PNT Cluster Root CA", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, true, 0, true));
         request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
-        if (parent is not null)
-            request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(parent, true, false));
         return request;
     }
 
@@ -100,12 +83,12 @@ internal sealed partial class PntPkiAuthority : IDisposable
     internal PntPkiLeaf Issue(string nodeId, string profile, byte[] csr, IReadOnlyCollection<string> allowedNames, DateTimeOffset now)
     {
         var request = PntPkiCrypto.LoadRequest(nodeId, profile, csr, allowedNames);
-        PntPkiCrypto.ValidateIssuer(issuer, root, now);
-        var start = Later(now.AddMinutes(-5), issuer.NotBefore.ToUniversalTime());
-        var end = Earlier(now.AddDays(90), issuer.NotAfter.ToUniversalTime());
-        if (end <= now) throw new CryptographicException("Срок выпускающего ЦС истёк.");
-        request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, true, false));
-        using var leaf = request.Create(issuer, start, end, NewSerial());
+        PntPkiCrypto.ValidateRoot(root, RootFingerprint, now);
+        var start = Later(now.AddMinutes(-5), root.NotBefore.ToUniversalTime());
+        var end = Earlier(now.AddDays(90), RootNotAfter);
+        if (end <= now) throw new CryptographicException("Срок действия корневого ЦС истёк.");
+        request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(root, true, false));
+        using var leaf = request.Create(root, start, end, NewSerial());
         return PntPkiCrypto.Describe(leaf);
     }
 
@@ -120,11 +103,7 @@ internal sealed partial class PntPkiAuthority : IDisposable
         return value;
     }
 
-    public void Dispose()
-    {
-        issuer.Dispose();
-        root.Dispose();
-    }
+    public void Dispose() => root.Dispose();
 }
 
 internal static class PntPkiCrypto
@@ -225,17 +204,15 @@ internal static class PntPkiCrypto
     }
 
     internal static SslStreamCertificateContext OpenAcpEndpoint(string dataDirectory, string nodeId, PntPkiLeaf leaf,
-        string rootPem, string issuerPem, string expectedRootFingerprint, IReadOnlyCollection<string> names, DateTimeOffset now) =>
-        OpenEndpoint(dataDirectory, nodeId, AcpProfile, leaf, rootPem, issuerPem, expectedRootFingerprint, names, now);
+        string rootPem, string expectedRootFingerprint, IReadOnlyCollection<string> names, DateTimeOffset now) =>
+        OpenEndpoint(dataDirectory, nodeId, AcpProfile, leaf, rootPem, expectedRootFingerprint, names, now);
 
     internal static SslStreamCertificateContext OpenEndpoint(string dataDirectory, string nodeId, string profile, PntPkiLeaf leaf,
-        string rootPem, string issuerPem, string expectedRootFingerprint, IReadOnlyCollection<string> names, DateTimeOffset now)
+        string rootPem, string expectedRootFingerprint, IReadOnlyCollection<string> names, DateTimeOffset now)
     {
         var subject = ProfileSubject(nodeId, profile);
         using var root = X509Certificate2.CreateFromPem(rootPem);
         ValidateRoot(root, expectedRootFingerprint, now);
-        using var issuer = X509Certificate2.CreateFromPem(issuerPem);
-        ValidateIssuer(issuer, root, now);
         using var publicLeaf = X509Certificate2.CreateFromPem(leaf.Pem);
         var actual = Describe(publicLeaf);
         if (!SameFingerprint(leaf.Fingerprint, actual.Fingerprint) || leaf.Serial != actual.Serial ||
@@ -250,22 +227,20 @@ internal static class PntPkiCrypto
             constraint.CertificateAuthority || use.KeyUsages != X509KeyUsageFlags.DigitalSignature ||
             purpose.EnhancedKeyUsages.Count != 1 || purpose.EnhancedKeyUsages[0].Value != ServerAuthentication)
             throw new CryptographicException("Сертификат не соответствует профилю TLS службы PNT.");
-        ValidateChain(publicLeaf, root, now, issuer, ServerAuthentication);
+        ValidateChain(publicLeaf, root, now, expectedLength: 2, purpose: ServerAuthentication);
 
         using var publicKey = publicLeaf.GetECDsaPublicKey();
         RequireP256(publicKey);
         using var key = PntPkiPrivate.LoadKey(EndpointKeyPath(PntPkiPrivate.DirectoryPath(dataDirectory), profile, publicKey!), allowCreate: false);
         var endpoint = TlsCertificate(publicLeaf, key);
-        var chainIssuer = new X509Certificate2(issuer);
         var chainRoot = new X509Certificate2(root);
         try
         {
-            return SslStreamCertificateContext.Create(endpoint, new X509Certificate2Collection { chainIssuer, chainRoot }, offline: true);
+            return SslStreamCertificateContext.Create(endpoint, new X509Certificate2Collection { chainRoot }, offline: true);
         }
         catch
         {
             chainRoot.Dispose();
-            chainIssuer.Dispose();
             endpoint.Dispose();
             throw;
         }
@@ -304,29 +279,20 @@ internal static class PntPkiCrypto
         if (!SameFingerprint(Fingerprint(root), expectedFingerprint) ||
             !root.SubjectName.RawData.AsSpan().SequenceEqual(root.IssuerName.RawData))
             throw new CryptographicException("Корневой сертификат PNT не совпадает с подтверждённым.");
-        ValidateCa(root, pathLength: 1);
-        ValidateChain(root, root, now);
-    }
-
-    internal static void ValidateIssuer(X509Certificate2 issuer, X509Certificate2 root, DateTimeOffset now)
-    {
-        ValidateCa(issuer, pathLength: 0);
-        ValidateChain(issuer, root, now, expectedLength: 2);
-    }
-
-    static void ValidateCa(X509Certificate2 certificate, int pathLength)
-    {
-        using var key = certificate.GetECDsaPublicKey();
+        using var key = root.GetECDsaPublicKey();
         RequireP256(key);
-        var constraint = new X509BasicConstraintsExtension(OnlyExtension(certificate, "2.5.29.19"), critical: true);
-        var use = new X509KeyUsageExtension(OnlyExtension(certificate, "2.5.29.15"), critical: true);
+        var constraint = new X509BasicConstraintsExtension(OnlyExtension(root, "2.5.29.19"), critical: true);
+        var use = new X509KeyUsageExtension(OnlyExtension(root, "2.5.29.15"), critical: true);
+        // A root initialized by the previous PKI implementation has path length one.
         if (!constraint.CertificateAuthority || !constraint.HasPathLengthConstraint ||
-            constraint.PathLengthConstraint != pathLength || !use.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign))
-            throw new CryptographicException("Сертификат не соответствует профилю ЦС PNT.");
+            constraint.PathLengthConstraint is not (0 or 1) ||
+            !use.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign))
+            throw new CryptographicException("Сертификат не соответствует профилю корневого ЦС PNT.");
+        ValidateChain(root, root, now, expectedLength: 1);
     }
 
     static void ValidateChain(X509Certificate2 certificate, X509Certificate2 root, DateTimeOffset now,
-        X509Certificate2? issuer = null, string? purpose = null, int expectedLength = 1)
+        int expectedLength, string? purpose = null)
     {
         using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
@@ -335,14 +301,8 @@ internal static class PntPkiCrypto
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.DisableCertificateDownloads = true;
         if (purpose is not null) chain.ChainPolicy.ApplicationPolicy.Add(new Oid(purpose));
-        if (issuer is not null)
-        {
-            chain.ChainPolicy.ExtraStore.Add(issuer);
-            expectedLength = 3;
-        }
         if (!chain.Build(certificate) || chain.ChainElements.Count != expectedLength ||
-            !chain.ChainElements[^1].Certificate.RawData.AsSpan().SequenceEqual(root.RawData) ||
-            issuer is not null && !chain.ChainElements[1].Certificate.RawData.AsSpan().SequenceEqual(issuer.RawData))
+            !chain.ChainElements[^1].Certificate.RawData.AsSpan().SequenceEqual(root.RawData))
             throw new CryptographicException("Цепочка сертификатов PNT не прошла проверку.");
     }
 

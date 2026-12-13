@@ -33,7 +33,7 @@ static class PkiWebChecks
         var firstLeaf = authority.IssueAcp(coordinator, csr, names, now);
         var nextLeaf = authority.IssueAcp(coordinator, csr, names, now.AddMinutes(1));
         SslStreamCertificateContext Endpoint(PntPkiLeaf leaf) => PntPkiCrypto.OpenAcpEndpoint(cryptoData, coordinator, leaf,
-            authority.RootPem, authority.IssuerPem, authority.RootFingerprint, names, DateTimeOffset.UtcNow);
+            authority.RootPem, authority.RootFingerprint, names, DateTimeOffset.UtcNow);
 
         SslStreamCertificateContext? context = null;
         var required = false;
@@ -82,7 +82,7 @@ static class PkiWebChecks
             renewed.DefaultRequestHeaders.Authorization = Credentials();
             Assert((await renewed.GetAsync("/api/pki")).IsSuccessStatusCode,
                 "New HTTPS connections did not pick up the renewed leaf on the same listener.");
-            Console.WriteLine("PASS: managed ACP waits for its certificate, sends the issuer chain and rotates TLS without a restart; PKI API scope and authentication verified.");
+            Console.WriteLine("PASS: managed ACP waits for its directly root-signed certificate and rotates TLS without a restart. PKI API scope and authentication verified.");
         }
         finally { await panel.Stop(); }
     }
@@ -100,8 +100,9 @@ static class PkiWebChecks
                 RevocationMode = X509RevocationMode.NoCheck,
                 DisableCertificateDownloads = true
             },
-            RemoteCertificateValidationCallback = (_, presented, _, errors) =>
-                errors == SslPolicyErrors.None && presented?.GetSerialNumberString() == serial
+            RemoteCertificateValidationCallback = (_, presented, chain, errors) =>
+                errors == SslPolicyErrors.None && presented?.GetSerialNumberString() == serial &&
+                chain is { ChainElements.Count: 2 } && chain.ChainElements[1].Certificate.RawData.AsSpan().SequenceEqual(root.RawData)
         }
     }) { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(8) };
 

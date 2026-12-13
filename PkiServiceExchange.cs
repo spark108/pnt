@@ -42,8 +42,7 @@ internal sealed partial class PkiService
         if (state.Cluster != configuration.Cluster || requireCoordinator && state.Coordinator != configuration.Coordinator ||
             state.Version <= 0 || !CoordinatorState.IsPkiAuthority(db, state.Authority, state.Coordinator) ||
             !Verify(proof, state.Coordinator, configuration) ||
-            !string.Equals(Fingerprint(Encoding.UTF8.GetBytes(state.Root)), state.RootFingerprint, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(Fingerprint(Encoding.UTF8.GetBytes(state.Issuer)), state.IssuerFingerprint, StringComparison.OrdinalIgnoreCase))
+            !SameFingerprint(Fingerprint(Encoding.UTF8.GetBytes(state.Root)), state.RootFingerprint))
             throw new UnauthorizedAccessException("Подпись или корень ЦС PNT не подтверждены.");
         return state;
     }
@@ -62,7 +61,6 @@ internal sealed partial class PkiService
         if (db.Get("pki:root") is { } pinned && !PermitsRootChange(pinned, state))
             throw new UnauthorizedAccessException("Замена доверенного корня ЦС PNT требует отдельного решения.");
         await storage.WritePkiFile(Folder + "/root.crt", Encoding.UTF8.GetBytes(state.Root), token, requireAuthority);
-        await storage.WritePkiFile(Folder + "/issuer.crt", Encoding.UTF8.GetBytes(state.Issuer), token, requireAuthority);
         foreach (var file in state.Certificates)
         {
             await storage.WritePkiFile(CsrPath(file.Node, file.Request), file.Csr, token, requireAuthority);
@@ -70,6 +68,8 @@ internal sealed partial class PkiService
         }
         foreach (var list in state.Lists ?? [])
         {
+            if (!SameFingerprint(list.Signer, state.RootFingerprint) &&
+                state.Roots?.Any(root => SameFingerprint(root.Fingerprint, list.Signer)) != true) continue;
             var signer = list.Signer.ToLowerInvariant();
             if (!IsId(signer, 64)) throw new InvalidDataException("Неверный отпечаток издателя списка отзыва.");
             await storage.WritePkiFile($"{Folder}/crl/{signer}.crl", Encoding.ASCII.GetBytes(list.Pem), token, requireAuthority);

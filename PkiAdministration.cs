@@ -6,9 +6,8 @@ namespace Pnt;
 
 internal sealed partial class PkiService
 {
-    sealed record RootChange(string Fingerprint, string Root, string IssuerFingerprint, string Issuer, string Next,
-        bool Compromised, bool Retired, string? Generation = null);
-    sealed record RevokedLeaf(CertificateRecord Certificate, long At, string Issuer, string Root);
+    sealed record RootChange(string Fingerprint, string Root, string Next, bool Compromised, bool Retired, string? Generation = null);
+    sealed record RevokedLeaf(CertificateRecord Certificate, long At, string Root);
     sealed record RevocationList(string Signer, string Pem, long Number, DateTimeOffset NextUpdate);
     volatile PublicState? certificatePolicy;
 
@@ -27,9 +26,6 @@ internal sealed partial class PkiService
             {
                 case "revoke" when message.Target is { } node && message.Host is { } profile && Profiles.Contains(profile):
                     state = RevokeLeaf(state, node, profile, now);
-                    break;
-                case "import-crl" when message.StoreData?.Deserialize<byte[]>(App.Json) is { Length: > 0 and <= 1048576 } encoded:
-                    state = ImportRootCrl(state, encoded, now);
                     break;
                 case "rotate-root" when message.Command is "planned" or "compromised":
                     state = RotateRoot(state, message.Command == "compromised", now);
@@ -58,30 +54,13 @@ internal sealed partial class PkiService
         }
         var generation = Guid.NewGuid().ToString("N");
         using var ca = PntPkiAuthority.Open(AuthorityDirectory(generation));
-        var previous = new RootChange(state.RootFingerprint, state.Root, state.IssuerFingerprint, state.Issuer,
-            ca.RootFingerprint, compromised, compromised, state.Generation);
+        var previous = new RootChange(state.RootFingerprint, state.Root, ca.RootFingerprint, compromised, compromised, state.Generation);
         var next = Append(state with
         {
-            Generation = generation, Root = ca.RootPem, Issuer = ca.IssuerPem, RootFingerprint = ca.RootFingerprint,
-            IssuerFingerprint = ca.IssuerFingerprint, BackupPath = ca.RootKeyPath, Roots = [.. state.Roots ?? [], previous],
-            Certificates = IdentifyIssuers(state)
+            Generation = generation, Root = ca.RootPem, RootFingerprint = ca.RootFingerprint,
+            BackupPath = ca.RootKeyPath, Roots = [.. state.Roots ?? [], previous]
         }, new(App.Now, self, compromised ? "root-compromised" : "root-rotating", ca.RootFingerprint));
-        return EnsureIssuerCrl(next, ca, now);
-    }
-
-    PublicState ImportRootCrl(PublicState state, byte[] encoded, DateTimeOffset now)
-    {
-        var list = PntPkiCrl.VerifyIssuerRevocation(encoded, state.Root, state.RootFingerprint, state.Issuer, now);
-        var existing = state.Lists?.SingleOrDefault(item => SameFingerprint(item.Signer, state.RootFingerprint));
-        var number = list.Number ?? 0;
-        if (existing is not null && number <= existing.Number && list.Pem != existing.Pem)
-            throw new InvalidDataException("Список отзыва корня PNT устарел.");
-        state = SetList(state, new(state.RootFingerprint, list.Pem, number, list.NextUpdate));
-        if (state.RevokedIssuers?.Contains(state.IssuerFingerprint, StringComparer.OrdinalIgnoreCase) == true) return state;
-        return Append(state with
-        {
-            RevokedIssuers = [.. state.RevokedIssuers ?? [], state.IssuerFingerprint], Certificates = IdentifyIssuers(state)
-        }, new(App.Now, self, "issuer-revoked", state.IssuerFingerprint));
+        return EnsureRootCrl(next, ca, now);
     }
 
     PublicState RevokeLeaf(PublicState state, string node, string profile, DateTimeOffset now)
@@ -89,51 +68,46 @@ internal sealed partial class PkiService
         var target = state.Certificates.SingleOrDefault(file => file.Node == node && file.Profile == profile)
             ?? throw new InvalidOperationException("Сертификат для узла и профиля не найден.");
         if (IsRevoked(state, target)) return state;
-        var chain = ChainFor(state, target) ?? throw new InvalidOperationException("Издатель сертификата уже выведен из эксплуатации.");
-        var issuer = target.IssuerFingerprint ?? state.IssuerFingerprint;
-        var generation = CurrentIssuer(state, target) ? state.Generation : state.Roots?.Single(root => SameFingerprint(root.Fingerprint, chain.Fingerprint)).Generation;
-        var updated = Append(state with { Revoked = [.. state.Revoked ?? [], new(target, now.ToUnixTimeMilliseconds(), issuer, chain.Fingerprint)] },
+        var root = RootFor(state, target) ?? throw new InvalidOperationException("Издатель сертификата уже выведен из эксплуатации.");
+        var updated = Append(state with { Revoked = [.. state.Revoked ?? [], new(target, now.ToUnixTimeMilliseconds(), root.Fingerprint)] },
             new(App.Now, node, "revoked", "key-compromise", target.Certificate.Serial, Profile: profile));
-        using var ca = PntPkiAuthority.Open(AuthorityDirectory(generation), chain.Fingerprint, issuer);
-        return EnsureIssuerCrl(updated, ca, now, force: true);
+        using var ca = PntPkiAuthority.Open(AuthorityDirectory(root.Generation), root.Fingerprint);
+        return EnsureRootCrl(updated, ca, now, force: true);
     }
 
-    static PublicState EnsureIssuerCrl(PublicState state, PntPkiAuthority ca, DateTimeOffset now, bool force = false)
+    static PublicState EnsureRootCrl(PublicState state, PntPkiAuthority ca, DateTimeOffset now, bool force = false)
     {
-        var issuer = ca.IssuerFingerprint;
-        var previous = state.Lists?.SingleOrDefault(list => SameFingerprint(list.Signer, issuer));
+        var root = ca.RootFingerprint;
+        var previous = state.Lists?.SingleOrDefault(list => SameFingerprint(list.Signer, root));
         if (!force && previous is not null && previous.NextUpdate > now.AddDays(1)) return state;
         var number = (previous?.Number ?? 0) + 1;
         var nextUpdate = now.AddDays(7);
-        var revoked = (state.Revoked ?? []).Where(item => SameFingerprint(item.Issuer, issuer) &&
-            item.Certificate.Certificate.NotAfter > now).Select(item => new PntPkiRevocation(item.Certificate.Certificate.Serial,
+        if (nextUpdate > ca.RootNotAfter) nextUpdate = ca.RootNotAfter;
+        var revoked = (state.Revoked ?? []).Where(item => SameFingerprint(item.Root, root) &&
+            item.Certificate.IssuerFingerprint is null && item.Certificate.Certificate.NotAfter > now)
+            .Select(item => new PntPkiRevocation(item.Certificate.Certificate.Serial,
                 DateTimeOffset.FromUnixTimeMilliseconds(item.At), X509RevocationReason.KeyCompromise));
-        return SetList(state, new(issuer, ca.BuildIssuerCrl(revoked, number, now, nextUpdate), number, nextUpdate));
+        var list = new RevocationList(root, ca.BuildRootCrl(revoked, number, now, nextUpdate), number, nextUpdate);
+        return Touch(state with { Lists = [.. (state.Lists ?? []).Where(item => !SameFingerprint(item.Signer, root)), list] });
     }
-
-    static PublicState SetList(PublicState state, RevocationList list) => Touch(state with
-        { Lists = [.. (state.Lists ?? []).Where(previous => !SameFingerprint(previous.Signer, list.Signer)), list] });
-
-    static CertificateRecord[] IdentifyIssuers(PublicState state) => [.. state.Certificates.Select(file => file with
-        { RootFingerprint = file.RootFingerprint ?? state.RootFingerprint, IssuerFingerprint = file.IssuerFingerprint ?? state.IssuerFingerprint })];
 
     static bool SameFingerprint(string? first, string? second) => string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
 
-    static bool CurrentIssuer(PublicState state, CertificateRecord file) => SameFingerprint(state.RootFingerprint, file.RootFingerprint ?? state.RootFingerprint) &&
-        SameFingerprint(state.IssuerFingerprint, file.IssuerFingerprint ?? state.IssuerFingerprint);
+    static bool SignedByCurrentRoot(PublicState state, CertificateRecord file) =>
+        file.IssuerFingerprint is null && SameFingerprint(file.RootFingerprint, state.RootFingerprint);
 
     static bool IsRevoked(PublicState state, CertificateRecord file) =>
-        state.RevokedIssuers?.Contains(file.IssuerFingerprint ?? state.IssuerFingerprint, StringComparer.OrdinalIgnoreCase) == true ||
         state.Revoked?.Any(item => item.Certificate.Certificate.Serial == file.Certificate.Serial &&
-            SameFingerprint(item.Issuer, file.IssuerFingerprint ?? state.IssuerFingerprint)) == true ||
+            SameFingerprint(item.Root, file.RootFingerprint)) == true ||
         state.Roots?.Any(root => root.Retired && SameFingerprint(root.Fingerprint, file.RootFingerprint)) == true;
 
-    static (string Root, string Issuer, string Fingerprint)? ChainFor(PublicState state, CertificateRecord file)
+    static (string Pem, string Fingerprint, string? Generation)? RootFor(PublicState state, CertificateRecord file)
     {
-        if (CurrentIssuer(state, file)) return (state.Root, state.Issuer, state.RootFingerprint);
-        var previous = state.Roots?.FirstOrDefault(root => !root.Retired &&
-            SameFingerprint(root.Fingerprint, file.RootFingerprint) && SameFingerprint(root.IssuerFingerprint, file.IssuerFingerprint));
-        return previous is null ? null : (previous.Root, previous.Issuer, previous.Fingerprint);
+        // Legacy snapshots may contain leaves issued by an intermediate. Reconciliation replaces those leaves.
+        if (file.IssuerFingerprint is not null) return null;
+        if (SignedByCurrentRoot(state, file)) return (state.Root, state.RootFingerprint, state.Generation);
+        var previous = state.Roots?.FirstOrDefault(root => !root.Retired && SameFingerprint(root.Fingerprint, file.RootFingerprint));
+        return previous is null ? null : (previous.Root, previous.Fingerprint, previous.Generation);
     }
 
     static bool PermitsRootChange(string previous, PublicState state)
@@ -146,13 +120,13 @@ internal sealed partial class PkiService
 
     internal bool IsUsable(SslStreamCertificateContext context)
     {
-        if (certificatePolicy is not { } state) return false;
-        var serial = context.TargetCertificate.SerialNumber;
-        var issuer = context.IntermediateCertificates.Count > 0 ? PntPkiCrypto.Fingerprint(context.IntermediateCertificates[0]) : null;
-        return context.TargetCertificate.NotAfter.ToUniversalTime() > DateTime.UtcNow &&
-            state.Revoked?.Any(item => item.Certificate.Certificate.Serial == serial && SameFingerprint(item.Issuer, issuer)) != true &&
-            state.RevokedIssuers?.Contains(issuer ?? "", StringComparer.OrdinalIgnoreCase) != true &&
-            state.Roots?.Any(root => root.Retired && SameFingerprint(root.IssuerFingerprint, issuer)) != true;
+        if (certificatePolicy is not { } state || !endpointRoots.TryGetValue(context, out var signingRoot)) return false;
+        var leaf = context.TargetCertificate;
+        return leaf.NotAfter.ToUniversalTime() > DateTime.UtcNow &&
+            (SameFingerprint(state.RootFingerprint, signingRoot.Fingerprint) ||
+                state.Roots?.Any(root => !root.Retired && SameFingerprint(root.Fingerprint, signingRoot.Fingerprint)) == true) &&
+            state.Revoked?.Any(item => item.Certificate.Certificate.Serial == leaf.SerialNumber &&
+                SameFingerprint(item.Root, signingRoot.Fingerprint)) != true;
     }
 
     async Task RetireTrust(PublicState state, CancellationToken token)

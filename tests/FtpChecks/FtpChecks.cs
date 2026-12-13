@@ -34,7 +34,7 @@ static class FtpChecks
         var first = ca.Issue(node, profile, request, names, now);
         var second = ca.Issue(node, profile, request, names, now.AddSeconds(1));
         SslStreamCertificateContext Context(PntPkiLeaf leaf) =>
-            PntPkiCrypto.OpenEndpoint(data, node, profile, leaf, ca.RootPem, ca.IssuerPem, ca.RootFingerprint, names, now);
+            PntPkiCrypto.OpenEndpoint(data, node, profile, leaf, ca.RootPem, ca.RootFingerprint, names, now);
 
         SslStreamCertificateContext? active = null;
         string? revoked = null;
@@ -96,7 +96,7 @@ static class FtpChecks
                 "An existing FTPS session continued using a revoked certificate.");
             Assert((await Command(secondControl, "NOOP")).StartsWith("200 ", StringComparison.Ordinal),
                 "FTPS rejected a currently valid replacement certificate.");
-            Console.WriteLine("PASS: FTPS waits for CA issuance, sends a trusted chain, keeps one certificate for control and data, rotates and rejects revoked sessions.");
+            Console.WriteLine("PASS: FTPS uses directly root-signed certificates on control and data connections, rotates them and rejects revoked sessions.");
         }
         finally { await gateway.Stop(); }
 
@@ -137,8 +137,9 @@ static class FtpChecks
                 RevocationMode = X509RevocationMode.NoCheck,
                 DisableCertificateDownloads = true
             },
-            RemoteCertificateValidationCallback = (_, presented, _, errors) =>
-                errors == SslPolicyErrors.None && presented?.GetSerialNumberString() == serial
+            RemoteCertificateValidationCallback = (_, presented, chain, errors) =>
+                errors == SslPolicyErrors.None && presented?.GetSerialNumberString() == serial &&
+                chain is { ChainElements.Count: 2 } && chain.ChainElements[1].Certificate.RawData.AsSpan().SequenceEqual(root.RawData)
         };
     }
 
