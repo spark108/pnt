@@ -8,7 +8,10 @@ internal static class WebBundle
     internal const string Archive = "web.zip";
     internal const string StorageRoot = "/var/www/";
     internal const int Maximum = 24 * 1024 * 1024;
-    static readonly string[] Names = ["index.html", "proxy/index.html", "proxy/proxy.css", "proxy/proxy.js", "geography.json", "cesium.zip"];
+    static readonly string[] SharedNames = ["index.html", "geography.json", "cesium.zip"];
+    static readonly string[] LegacyProxy = ["proxy/index.html", "proxy/proxy.css", "proxy/proxy.js"];
+    static readonly string[] Acp = ["acp.css", "acp.js", "acp-globe.js", "tabler.min.css", "tabler.min.js"];
+    static readonly HashSet<string> AllowedNames = new([.. SharedNames, .. LegacyProxy, .. Acp], StringComparer.Ordinal);
 
     internal static string Name(string revision) => "pnt-web-" + revision;
     internal static bool IsName(string name) => name.StartsWith("pnt-web-", StringComparison.Ordinal) &&
@@ -20,8 +23,10 @@ internal static class WebBundle
         var output = new MemoryStream();
         try
         {
+            var panel = Acp.Any(name => File.Exists(Path.Combine(directory, name))) ? Acp : LegacyProxy;
+            string[] names = ["index.html", .. panel, "geography.json", "cesium.zip"];
             using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
-                foreach (var name in Names)
+                foreach (var name in names)
                 {
                     var path = Path.Combine(directory, name);
                     if (new FileInfo(path) is not { Exists: true, Length: > 0 and <= Maximum, LinkTarget: null })
@@ -41,12 +46,20 @@ internal static class WebBundle
 
     internal static (Dictionary<string, byte[]> Files, Dictionary<string, byte[]> Cesium) Read(Stream input)
     {
-        var files = ReadZip(input, name => Names.Contains(name, StringComparer.Ordinal), Maximum);
-        if (files.Count != Names.Length) throw new InvalidDataException("Комплект веб-панели неполный.");
+        var files = ReadZip(input, AllowedNames.Contains, Maximum);
+        var acpCount = Acp.Count(files.ContainsKey);
+        var proxyCount = LegacyProxy.Count(files.ContainsKey);
+        var completeAcp = acpCount == Acp.Length && (proxyCount == 0 || proxyCount == LegacyProxy.Length);
+        var completeLegacy = acpCount == 0 && proxyCount == LegacyProxy.Length;
+        if (SharedNames.Any(name => !files.ContainsKey(name)) || (!completeAcp && !completeLegacy) ||
+            files.Values.Any(data => data.Length == 0))
+            throw new InvalidDataException("Комплект веб-панели неполный.");
         using var cesium = new MemoryStream(files["cesium.zip"], writable: false);
         var globe = ReadZip(cesium, PortableAssetPath, 96 * 1024 * 1024);
         if (!globe.ContainsKey("Cesium.js")) throw new InvalidDataException("Комплект Cesium неполный.");
         files.Remove("cesium.zip");
+        if (completeAcp)
+            foreach (var name in LegacyProxy) files.Remove(name);
         return (files, globe);
     }
 
@@ -111,14 +124,17 @@ internal sealed class WebAssets(StorageControl storage, ComponentCache component
                 {
                     using var input = bundle.Data;
                     var (files, cesium) = WebBundle.Read(input);
-                    var paths = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+                    var paths = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                    foreach (var (name, data) in files)
                     {
-                        ["index.html"] = files["index.html"],
-                        ["proxy/index.html"] = files["proxy/index.html"],
-                        ["assets/proxy.css"] = files["proxy/proxy.css"],
-                        ["assets/proxy.js"] = files["proxy/proxy.js"],
-                        ["assets/geography.json"] = files["geography.json"]
-                    };
+                        var path = name switch
+                        {
+                            "index.html" or "proxy/index.html" => name,
+                            "proxy/proxy.css" or "proxy/proxy.js" => "assets/" + name["proxy/".Length..],
+                            _ => "assets/" + name
+                        };
+                        paths.Add(path, data);
+                    }
                     foreach (var (name, data) in cesium) paths.Add("assets/cesium/" + name, data);
                     Volatile.Write(ref snapshot, new(bundle.Hash, paths, App.Now));
                 }
@@ -131,12 +147,16 @@ internal sealed class WebAssets(StorageControl storage, ComponentCache component
         finally { gate.Release(); }
     }
 
-    internal async Task<IResult> Serve(string path, string contentType, HttpContext context, bool cache = false)
+    internal async Task<IResult> Serve(string path, string contentType, HttpContext context, bool cache = false, string? fallbackPath = null)
     {
         var token = context.RequestAborted;
         var current = await Load(token);
         if (current is null) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-        if (!current.Files.ContainsKey(path)) return Results.NotFound();
+        if (!current.Files.ContainsKey(path))
+        {
+            if (fallbackPath is null || !current.Files.ContainsKey(fallbackPath)) return Results.NotFound();
+            path = fallbackPath;
+        }
         try
         {
             var read = storage.UseFiles(files => files.Open("system", StorageFileSystem.ActiveWebRoot + '/' + path,
