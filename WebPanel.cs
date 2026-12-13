@@ -88,13 +88,21 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             }
             await next();
         });
-        void MapAsset(string route, string file, string mime, bool cache = false)
+        void MapAsset(string route, string file, string mime, bool cache = false, string? fallbackPath = null)
         {
-            Func<HttpContext, Task<IResult>> handler = context => Asset(file, mime, context, cache: cache);
+            Func<HttpContext, Task<IResult>> handler = context => Asset(file, mime, context, cache, fallbackPath);
             server.MapGet(route, handler);
         }
-        MapAsset("/", "index.html", "text/html; charset=utf-8");
-        MapAsset("/proxy", "proxy/index.html", "text/html; charset=utf-8");
+        const string html = "text/html; charset=utf-8";
+        foreach (var route in new[] { "/", "/nodes", "/nodes/{id}", "/routes", "/routes/{id}", "/map", "/map/{id}",
+            "/proxy/rules", "/proxy/groups", "/forwards" })
+            MapAsset(route, "index.html", html);
+        MapAsset("/proxy", "proxy/index.html", html, fallbackPath: "index.html");
+        foreach (var file in new[] { "acp.css", "acp.js", "acp-globe.js", "tabler.min.css", "tabler.min.js" })
+        {
+            var path = "assets/" + file;
+            MapAsset("/" + path, path, WebAssets.CesiumType(file));
+        }
         MapAsset("/assets/proxy.css", "assets/proxy.css", "text/css; charset=utf-8");
         MapAsset("/assets/proxy.js", "assets/proxy.js", "text/javascript; charset=utf-8");
         server.MapGet("/api/proxy", (CancellationToken token) => ProxyState(token));
@@ -276,8 +284,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         throw new ArgumentException("Широта от −90 до 90, долгота от −180 до 180.");
     }
 
-    Task<IResult> Asset(string path, string contentType, HttpContext context, bool cache = false) =>
-        Assets?.Serve(path, contentType, context, cache) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+    Task<IResult> Asset(string path, string contentType, HttpContext context, bool cache = false, string? fallbackPath = null) =>
+        Assets?.Serve(path, contentType, context, cache, fallbackPath) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
     static IResult SensorUnavailable() => Results.Json(new { error = "Файл датчиков узла недоступен." },
         statusCode: StatusCodes.Status503ServiceUnavailable);

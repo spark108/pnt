@@ -294,12 +294,14 @@ static class WebChecks
             Assert((await client.PostAsJsonAsync(proxyPriority + "up", rule)).StatusCode == HttpStatusCode.Forbidden, "Priority API bypassed CSRF");
             Assert((await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup })).StatusCode == HttpStatusCode.Forbidden, "Group API bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
-            var proxyPage = await client.GetStringAsync("/proxy");
-            Assert(proxyPage.Contains("/assets/proxy.js") && proxyPage.Contains("proxy-root"), "Proxy page missing");
-            Assert((await client.GetAsync("/assets/proxy.js")).Content.Headers.ContentType?.MediaType == "text/javascript",
-                "Proxy bundle unavailable");
-            Assert((await client.GetAsync("/assets/proxy.css")).Content.Headers.ContentType?.MediaType == "text/css",
-                "Proxy stylesheet unavailable");
+            foreach (var page in new[] { "/", "/nodes", "/nodes/" + self, "/routes", "/map", "/proxy", "/proxy/groups", "/forwards" })
+                Assert((await client.GetByteArrayAsync(page)).SequenceEqual(expectedHtml), "The ACP shell is unavailable at " + page);
+            foreach (var (asset, type) in new[] { ("acp.js", "text/javascript"), ("acp-globe.js", "text/javascript"), ("tabler.min.js", "text/javascript"),
+                ("acp.css", "text/css"), ("tabler.min.css", "text/css") })
+            {
+                using var response = await client.GetAsync("/assets/" + asset);
+                Assert(response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType == type, "Missing ACP asset " + asset);
+            }
             var proxyState = await client.GetFromJsonAsync<JsonElement>("/api/proxy");
             Assert(proxyState.GetProperty("node").GetProperty("id").GetString() == self &&
                 proxyState.GetProperty("exits").EnumerateArray().All(node => node.GetProperty("id").GetString() != self) &&
