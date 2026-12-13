@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using Pnt.Transport;
@@ -50,6 +51,7 @@ internal sealed partial class StorageMetadata
 internal sealed partial class StorageFileSystem
 {
     internal const string DistributionRoot = "/var/dist/";
+    readonly SemaphoreSlim[] distributionWriters = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
     internal StorageDistributionEntry? Distribution(string? name, string? hash) => ReadMetadata(meta => meta.Distribution(name, hash));
     internal CachedComponent[] DistributionCatalog() => ReadMetadata(meta => meta.DistributionCatalog());
@@ -70,33 +72,90 @@ internal sealed partial class StorageFileSystem
     static bool ValidBootstrapPath(string[] parts, CachedComponent component) =>
         string.Equals("/" + string.Join('/', parts), DistributionPath(component), StringComparison.Ordinal);
 
-    internal async Task StoreDistribution(CachedComponent component, Stream input, CancellationToken token, StorageNetwork? network = null)
+    internal async Task<bool> StoreDistribution(CachedComponent component, Stream input, CancellationToken token, StorageNetwork? network = null)
     {
-        var name = component.Name;
-        if (Distribution(name, component.Sha256) is { } existing && Open("system", existing.Path).Version.Size == component.Size)
+        var writer = distributionWriters[(int)((uint)StringComparer.Ordinal.GetHashCode(component.Sha256) % distributionWriters.Length)];
+        await writer.WaitAsync(token);
+        try { return await StoreDistributionLocked(component, input, token, network); }
+        finally { writer.Release(); }
+    }
+
+    async Task<bool> StoreDistributionLocked(CachedComponent component, Stream input, CancellationToken token, StorageNetwork? network)
+    {
+        var existing = Distribution(component.Name, component.Sha256);
+        var entry = new StorageDistributionEntry(existing?.Path ?? DistributionPath(component), component);
+        var heads = DistributionHeads(entry.Path);
+        var reusable = existing is not null ? OpenDistributionVersion(entry, heads, token) : FindDistributionVersion(entry, heads, token);
+        if (reusable is { } stored)
         {
-            // The loopback upload must be consumed fully before its final reply.
+            // Consume and verify the upload before confirming that the existing copy can be reused.
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var remaining = component.Size;
             var buffer = new byte[64 * 1024];
             while (remaining > 0)
             {
                 var count = await input.ReadAsync(buffer.AsMemory(0, (int)Math.Min(remaining, buffer.Length)), token);
                 if (count == 0) throw new IOException("Дистрибутив PNT получен не полностью.");
+                digest.AppendData(buffer.AsSpan(0, count));
                 remaining -= count;
             }
             if (await input.ReadAsync(buffer.AsMemory(0, 1), token) != 0) throw new IOException("Дистрибутив превышает подписанный размер.");
-            return;
+            if (Convert.ToHexStringLower(digest.GetHashAndReset()) != component.Sha256)
+                throw new IOException("Дистрибутив PNT не совпадает с подписанным манифестом.");
+            if (existing is null)
+                Change(meta =>
+                {
+                    meta.RecordDistribution(entry.Path, component);
+                    meta.MarkSystemPriority(meta.Entry(stored.Version.File));
+                    return true;
+                }, component.Publisher == node ? WriteAccess.System : WriteAccess.User);
+            return existing is null;
         }
+        if (heads.Length > 1) throw NoDistributionVersion();
         await StoreBootstrapComponent(DistributionPath(component), component, input, token, network);
+        return existing is null;
     }
 
     internal async Task CopyDistribution(StorageDistributionEntry entry, Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,
         CancellationToken token)
     {
-        var read = Open("system", entry.Path);
-        if (read.Version.Size != entry.Manifest.Size) throw new IOException("Размер дистрибутива не совпадает с подписанным манифестом.");
+        var read = OpenDistributionVersion(entry, DistributionHeads(entry.Path), token) ?? throw NoDistributionVersion();
         foreach (var bytes in Read(read, 0, null, token)) await write(bytes, token);
     }
+
+    StorageRead? OpenDistributionVersion(StorageDistributionEntry entry, StorageVersion[] heads, CancellationToken token) =>
+        heads is [var head] && head.Size == entry.Manifest.Size
+            ? Open("system", entry.Path, head.Id, token: token)
+            : FindDistributionVersion(entry, heads, token);
+
+    StorageVersion[] DistributionHeads(string path)
+    {
+        try { return Versions("system", path, deleted: false).Where(version => version.Head).ToArray(); }
+        catch (FileNotFoundException) { return []; }
+    }
+
+    StorageRead? FindDistributionVersion(StorageDistributionEntry entry, StorageVersion[] heads, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        // A Storage manifest hashes the version metadata too. Match the artifact by the SHA-256 of its bytes.
+        foreach (var version in heads.Where(version => version.Size == entry.Manifest.Size))
+        {
+            try
+            {
+                var read = Open("system", entry.Path, version.Id, token: token);
+                using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                foreach (var bytes in Read(read, 0, null, token)) digest.AppendData(bytes.Span);
+                if (Convert.ToHexStringLower(digest.GetHashAndReset()) == entry.Manifest.Sha256) return read;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException)
+            {
+                // Another head may still have a complete local copy of the signed artifact.
+            }
+        }
+        return null;
+    }
+
+    static IOException NoDistributionVersion() => new("Нет доступной версии дистрибутива PNT, совпадающей с подписанным манифестом.");
 }
 
 internal sealed partial class StorageControl
@@ -122,12 +181,7 @@ internal sealed partial class StorageControl
             await PublishWebFiles(component.Name[8..], WebBundle.PublicationFiles(web), token);
             return;
         }
-        var added = await UseFilesAsync(async files =>
-        {
-            var existing = files.Distribution(component.Name, component.Sha256) is not null;
-            await files.StoreDistribution(component, input, token, clusterNetwork);
-            return !existing;
-        }, token);
+        var added = await UseFilesAsync(files => files.StoreDistribution(component, input, token, clusterNetwork), token);
         if (added) DistributionCommitted?.Invoke(component);
     }
 

@@ -247,6 +247,7 @@ static class StorageChecks
             store.Remove(b.Id);
             Require(store.Read(orphan).Length == 4, "Removing the evacuated volume lost its blocks.");
             await CheckFileSystem(store);
+            await CheckDistributionConflicts(store);
         }
         Console.WriteLine("PASS: FastCDC, multi-volume accounting, quotas, concurrent reservations, CAS, durable publish, corruption, index recovery, offline volume");
     }
@@ -996,6 +997,85 @@ static class StorageChecks
         Require(first.Versions("general", "/Recovered/Report.txt", true).Any(version => version.Id == latest.Id),
             "Empty Trash removed retained historical versions.");
         Console.WriteLine("PASS: area trash, signed metadata, recursive restore, version history and cleanup.");
+    }
+
+    static async Task CheckDistributionConflicts(StorageBlockStore blocks)
+    {
+        var files = new StorageFileSystem(blocks, "fixture");
+        byte[] artifact = [81, 14, 25, 37];
+        byte[] conflicting = [82, 14, 25, 37];
+        var component = new CachedComponent("pnt-release-" + new string('c', 40) + "-linux-x64-debian13",
+            Convert.ToHexStringLower(SHA256.HashData(artifact)), artifact.Length, "fixture", [], []);
+        var path = StorageFileSystem.DistributionPath(component);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var first = new DelayedRead(artifact, gate.Task);
+        using var second = new DelayedRead(artifact, gate.Task);
+        var firstWrite = files.StoreBootstrapComponent(path, component, first, default);
+        var secondWrite = files.StoreBootstrapComponent(path, component, second, default);
+        gate.SetResult();
+        var versions = await Task.WhenAll(firstWrite, secondWrite);
+        Require(files.Stat("system", path).Heads.Length == 2, "Fixture did not produce two distribution heads.");
+        Reject(() => files.Open("system", path));
+        var entry = files.Distribution(component.Name, component.Sha256)!;
+        Require((await Copy()).SequenceEqual(artifact), "Identical heads blocked the signed distribution download.");
+
+        var alternate = component with { Sha256 = Convert.ToHexStringLower(SHA256.HashData(conflicting)) };
+        using var alternateInput = new MemoryStream(conflicting);
+        var unrelated = await files.StoreBootstrapComponent(StorageFileSystem.DistributionPath(alternate), alternate, alternateInput, default);
+        PublishConflictingVersion([]);
+        Require((await Copy()).SequenceEqual(artifact), "A same-sized head was used in place of the signed distribution.");
+        using var repeat = new MemoryStream(artifact);
+        await files.StoreDistribution(component, repeat, default);
+        using var wrong = new MemoryStream(conflicting);
+        Reject(() => files.StoreDistribution(component, wrong, default).GetAwaiter().GetResult());
+        Require(files.Stat("system", path).Heads.Length == 3, "Reusing a verified component changed the existing branches.");
+
+        // Journal replay may have installed the versions without a local distribution catalog entry.
+        blocks.Metadata(index =>
+        {
+            using var command = index.Command("DELETE FROM vfs_distribution WHERE name=$name", ("$name", component.Name));
+            return command.ExecuteNonQuery();
+        });
+        using var imported = new MemoryStream(artifact);
+        Require(await files.StoreDistribution(component, imported, default) &&
+            files.Distribution(component.Name, component.Sha256) is not null && files.Stat("system", path).Heads.Length == 3,
+            "A verified replica could not be registered without modifying the branches.");
+
+        PublishConflictingVersion(versions.Select(version => version.Id).ToArray());
+        var bytesWritten = 0;
+        Reject(() => files.CopyDistribution(entry, (part, _) => { bytesWritten += part.Length; return Task.CompletedTask; }, default)
+            .GetAwaiter().GetResult());
+        Require(bytesWritten == 0 && files.Stat("system", path).Heads.Length == 2 && files.Versions("system", path, false).Length == 4,
+            "An unverified distribution was emitted or retained versions were removed.");
+
+        var simultaneous = component with { Name = "pnt-release-" + new string('c', 40) + "-win-x64" };
+        var publishGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var firstUpload = new DelayedRead(artifact, publishGate.Task);
+        using var secondUpload = new DelayedRead(artifact, publishGate.Task);
+        var firstPublication = files.StoreDistribution(simultaneous, firstUpload, default);
+        var secondPublication = files.StoreDistribution(simultaneous, secondUpload, default);
+        publishGate.SetResult();
+        var publications = await Task.WhenAll(firstPublication, secondPublication);
+        Require(publications.Count(added => added) == 1 &&
+            files.Stat("system", StorageFileSystem.DistributionPath(simultaneous)).Heads.Length == 1,
+            "Concurrent uploads published duplicate distribution versions.");
+        Console.WriteLine("PASS: signed distribution survives equal or divergent heads, rejects unrelated bytes and preserves version history.");
+
+        void PublishConflictingVersion(Guid[] parents) => blocks.Metadata(index =>
+        {
+            using var transaction = index.Begin();
+            var meta = new StorageMetadata(index, transaction);
+            var version = meta.PublishCopy(meta.Entry(versions[0].File), unrelated, "fixture", parents);
+            transaction.Commit();
+            return version;
+        });
+
+        async Task<byte[]> Copy()
+        {
+            using var bytes = new MemoryStream();
+            await files.CopyDistribution(entry, (part, token) => bytes.WriteAsync(part, token).AsTask(), default);
+            return bytes.ToArray();
+        }
     }
 
     static async Task CheckFileSystem(StorageBlockStore blocks)
