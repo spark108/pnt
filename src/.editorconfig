@@ -1,0 +1,10 @@
+[*.cs]
+dotnet_diagnostic.IDE0130.severity = warning
+
+# Store partials share Pnt.Core.
+[Core/State/*.cs]
+dotnet_style_namespace_match_folder = false
+
+# Storage partials share Pnt.Storage across subsystem folders.
+[Storage/{Blocks,Files,Metadata,Mounts,Replication,System}/*.cs]
+dotnet_style_namespace_match_folder = false

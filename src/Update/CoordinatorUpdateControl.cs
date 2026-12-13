@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Xml;
@@ -234,10 +235,23 @@ internal sealed class CoordinatorUpdateControl(Store db, X509Certificate2 identi
 
     static async Task<string> ResolveVersion(string revision, CancellationToken token)
     {
+        using var current = await RequestProject(revision, CoordinatorRelease.SourceProject, token);
+        if (current.StatusCode != HttpStatusCode.NotFound) return await ReadVersion(current, token);
+
+        using var legacy = await RequestProject(revision, CoordinatorRelease.LegacySourceProject, token);
+        return await ReadVersion(legacy, token);
+    }
+
+    static async Task<HttpResponseMessage> RequestProject(string revision, string path, CancellationToken token)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"https://raw.githubusercontent.com/spark108/pnt/{revision}/pnt.csproj");
+            $"https://raw.githubusercontent.com/spark108/pnt/{revision}/{path}");
         request.Headers.UserAgent.ParseAdd("PNT-Coordinator");
-        using var response = await Versions.SendAsync(request, token);
+        return await Versions.SendAsync(request, token);
+    }
+
+    static async Task<string> ReadVersion(HttpResponseMessage response, CancellationToken token)
+    {
         response.EnsureSuccessStatusCode();
         var project = await response.Content.ReadAsStringAsync(token);
         using var input = new StringReader(project);

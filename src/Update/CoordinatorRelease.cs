@@ -12,6 +12,8 @@ namespace Pnt.Update;
 
 internal static class CoordinatorRelease
 {
+    internal const string SourceProject = "src/pnt.csproj";
+    internal const string LegacySourceProject = "pnt.csproj";
     const string Repository = "https://github.com/spark108/pnt.git";
     const string MasterReference = "https://api.github.com/repos/spark108/pnt/git/ref/heads/master";
     const string ColdSourceRef = "refs/heads/pnt-cold";
@@ -428,7 +430,8 @@ internal static class CoordinatorRelease
             }
             var output = work.CreateSubdirectory("publish").FullName;
             var runtime = IsLinux(target) ? target[..target.LastIndexOf('-')] : target;
-            List<string> arguments = ["publish", "pnt.csproj", "-c", "Release", "-r", runtime, "--self-contained", "true",
+            var project = File.Exists(Path.Combine(source, SourceProject)) ? SourceProject : LegacySourceProject;
+            List<string> arguments = ["publish", project, "-c", "Release", "-r", runtime, "--self-contained", "true",
                 "-p:PublishSingleFile=true", "-p:SourceRevisionId=" + revision, "-o", output];
             if (IsLinux(target))
             {

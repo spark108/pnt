@@ -47,7 +47,7 @@ class WorkerChecks(unittest.TestCase):
             fresh = function(script, "install_dependencies", '    echo new-dependencies >> "$TRACE"\n    [ "${FAIL_DEPS:-0}" = 0 ]')
             old = function(script, "install_dependencies", '    echo old-dependencies >> "$TRACE"\n    return 77')
             (source / ".git").mkdir()
-            project = "pnt.csproj"
+            project = "pnt.csproj" if legacy_layout else "src/pnt.csproj"
             (source / project).parent.mkdir(exist_ok=True)
             (source / project).touch()
             (source / "pnt.sh").write_text(old, encoding="utf-8", newline="\n")

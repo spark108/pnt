@@ -40,7 +40,7 @@ jobs:
             apt-get install -y --no-install-recommends gcc libc6-dev libfuse3-dev
             cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror /source/storage-native/fuse.c -o /output/pnt-storage-fuse.so -lfuse3
           '
-          dotnet publish pnt.csproj -c Release -r "linux-$PNT_ARCH" --self-contained true \
+          dotnet publish src/pnt.csproj -c Release -r "linux-$PNT_ARCH" --self-contained true \
             -p:PublishSingleFile=true -p:PntFuseBridge="$RUNNER_TEMP/pnt-storage-fuse.so" -o "$RUNNER_TEMP/pnt-bin"
       - name: Download and test the Debian packages
         run: |

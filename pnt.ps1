@@ -24,7 +24,12 @@ function Source-Script([string]$Directory,[string]$Relative){
     if(Test-Path -LiteralPath $candidate -PathType Leaf){return $candidate}
     return (Join-Path $Directory $Relative)
 }
-$scriptRoot=if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'pnt.csproj') -PathType Leaf){
+function Source-Project([string]$Directory){
+    $project=Join-Path $Directory 'src/pnt.csproj'
+    if(Test-Path -LiteralPath $project -PathType Leaf){return $project}
+    return (Join-Path $Directory 'pnt.csproj')
+}
+$scriptRoot=if(Test-Path -LiteralPath (Source-Project $PSScriptRoot) -PathType Leaf){
     $PSScriptRoot
 }else{
     Split-Path $PSScriptRoot -Parent
@@ -308,11 +313,12 @@ try {
                 if(-not (Test-Path $source)){Native git -Arguments @('clone',$repository,$source)}
                 elseif(-not (Test-Path (Join-Path $source '.git'))){throw 'The PNT source directory exists but is not a Git checkout.'}
             }
-            if(-not (Test-Path (Join-Path $source 'pnt.csproj'))){throw 'Run install from the source checkout.'}
+            $project=Source-Project $source
+            if(-not (Test-Path -LiteralPath $project -PathType Leaf)){throw 'Run install from the source checkout.'}
             Begin-Stage 'Building PNT' 55
             $shellExtension=Join-Path $temp 'pnt-storage-properties.dll'
             & (Source-Script $source 'deploy/build-windows-properties.ps1') -Runtime $rid -Output $shellExtension
-            Native dotnet -Arguments @('publish',(Join-Path $source 'pnt.csproj'),'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true',"-p:PntWindowsProperties=$shellExtension",'-o',$build);Stage 'Binary built'
+            Native dotnet -Arguments @('publish',$project,'-c','Release','-r',$rid,'--self-contained','true','-p:PublishSingleFile=true','-p:PntWithWinFsp=true',"-p:PntWindowsProperties=$shellExtension",'-o',$build);Stage 'Binary built'
             $releaseRevision=& git -C $source rev-parse HEAD
         }
         # Previously published packages also serve as recovery packages for older nodes.

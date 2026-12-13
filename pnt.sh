@@ -262,12 +262,14 @@ publish_release() {
 }
 
 publish_source() {
-    [ -f "$SCRIPT_DIR/pnt.csproj" ] || die 'pnt.csproj is missing.'
+    project=$SCRIPT_DIR/src/pnt.csproj
+    if [ ! -f "$project" ]; then project=$SCRIPT_DIR/pnt.csproj; fi
+    [ -f "$project" ] || die 'PNT project file is missing.'
     as_invoker mkdir -p "$TEMP_DIR/build"
     fuse_bridge=$TEMP_DIR/build/pnt-storage-fuse.so
     as_invoker cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror "$SCRIPT_DIR/storage-native/fuse.c" -o "$fuse_bridge" -lfuse3
     source_revision=${1:-}
-    set -- "$SCRIPT_DIR/pnt.csproj" -c Release -r "$(runtime_id)" --self-contained true \
+    set -- "$project" -c Release -r "$(runtime_id)" --self-contained true \
         -p:PublishSingleFile=true -p:PntFuseBridge="$fuse_bridge" -o "$TEMP_DIR/build"
     if [ -n "$source_revision" ]; then set -- "$@" "-p:SourceRevisionId=$source_revision"; fi
     as_invoker dotnet publish "$@"

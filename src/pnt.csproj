@@ -5,7 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <Version>1.1.3</Version>
     <ImplicitUsings>enable</ImplicitUsings>
-    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RootNamespace>Pnt</RootNamespace>
     <Nullable>enable</Nullable>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <PntWithWinFsp Condition="'$(PntWithWinFsp)' == '' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">true</PntWithWinFsp>
@@ -22,18 +22,19 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="src/**/*.cs" Exclude="src/bin/**;src/obj/**" />
+    <CompilerVisibleProperty Include="RootNamespace" />
+    <CompilerVisibleProperty Include="ProjectDir" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
-    <EmbeddedResource Include="proxy-packets/$(RuntimeIdentifier).gz" Condition="Exists('proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="proxy-packets/*.gz" Condition="!Exists('proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="proxy-packets/licenses.txt" Condition="Exists('proxy-packets/licenses.txt')" />
-    <EmbeddedResource Include="scripts/deploy/access.ps1" Link="deploy/access.ps1" />
+    <EmbeddedResource Include="../proxy-packets/$(RuntimeIdentifier).gz" Condition="Exists('../proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../proxy-packets/*.gz" Condition="!Exists('../proxy-packets/$(RuntimeIdentifier).gz')" LogicalName="pnt.proxy-packets.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../proxy-packets/licenses.txt" Condition="Exists('../proxy-packets/licenses.txt')" />
+    <EmbeddedResource Include="../scripts/deploy/access.ps1" Link="deploy/access.ps1" LogicalName="pnt.deploy.access.ps1" />
     <EmbeddedResource Include="$(PntFuseBridge)" LogicalName="pnt.storage.fuse3" Condition="'$(PntFuseBridge)' != ''" />
     <EmbeddedResource Include="$(PntWindowsProperties)" LogicalName="pnt.storage.windows-properties" Condition="'$(PntWindowsProperties)' != ''" />
-    <EmbeddedResource Include="scripts/deploy/vpn_adapter.py" Link="deploy/vpn_adapter.py" />
-    <EmbeddedResource Include="scripts/deploy/vpn_server.py" Link="deploy/vpn_server.py" />
+    <EmbeddedResource Include="../scripts/deploy/vpn_adapter.py" Link="deploy/vpn_adapter.py" LogicalName="pnt.deploy.vpn_adapter.py" />
+    <EmbeddedResource Include="../scripts/deploy/vpn_server.py" Link="deploy/vpn_server.py" LogicalName="pnt.deploy.vpn_server.py" />
     <PackageReference Include="System.CommandLine" Version="2.0.0" />
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
   </ItemGroup>
