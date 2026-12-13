@@ -1,13 +1,33 @@
-# Proxy panel
+# PNT ACP
 
-The `/proxy` page is built from `proxy/ProxyPanel.jsx`. After changing the React source, run
-`npm ci` and `npm run build` in `web/proxy`, then include the updated `proxy.js`.
-The release kit carries the built assets as an optional web archive. The installer publishes
-it to `system/var/www/<commit>/<sha256>/web.zip` in PNT Storage. Running the panel does not require
-Node.js. To publish a directory of assets for the current version, run
+The Tabler single-page application is served from `/`. Its overview, node list,
+routes, globe, proxy rules and groups, and TCP forwards have separate URLs.
+Development sources are `index.html`, `acp.css`, `acp.js`, and `acp-globe.js`.
+The bundled Tabler CSS and JavaScript are served from the same node. The current
+ACP requires no npm build. The React proxy assets are kept for older bundles.
+
+The release kit carries the web archive. The installer publishes it to
+`system:/var/www/<commit>/<sha256>/web.zip` in PNT Storage. To publish an
+updated web directory for the current installed version, run
 `pnt cache web-publish-directory installed web` on a node with PNT Storage.
-For a browser check, run the WebChecks server described below and use
-`node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright available.
+
+Node monitoring reads the JSON snapshot from
+`system:/dev/cluster/sensors/<node_id>` through the authenticated HTTP route
+`/api/storage/system/dev/cluster/sensors/<node_id>`. The same local snapshot
+is available at `system:/dev/sensors`. The node samples CPU, RAM and disk
+space every five seconds and keeps recent samples in memory. The ACP refreshes
+the selected node every five seconds.
+
+A registered `system:/dev/<device>` uses a local source on the serving node.
+The source may be a service-owned snapshot or a read-only mapping to a host
+file. Only cluster-readable registrations appear under
+`system:/dev/cluster/<device>/<node_id>`. Opening a remote entry reads the
+corresponding local device through the authenticated PNT transport. Private
+local mappings are visible through the local mount and CLI.
+
+Run the WebChecks server described below and use
+`node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright
+available to verify proxy rules, groups, and TCP forward dialogs.
 
 # Globe assets
 
