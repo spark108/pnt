@@ -170,7 +170,7 @@ internal sealed class StorageWinFspMount : IDisposable
             var handle = core.UseFiles(files =>
             {
                 var value = files.Stat(area.Name, path);
-                var file = value.Entry.Directory ? null : new StorageMountedFile(core, network, area.Name, files.Open(area.Name, path), token);
+                var file = value.Entry.Directory ? null : new StorageMountedFile(core, network, area.Name, files.Open(area.Name, path, token: token), token);
                 return new OpenFile(value, file, (createOptions & WriteThrough) != 0, grantedAccess);
             }, token);
             if (handle.File is not null && (grantedAccess & (uint)(FileSystemRights.WriteData | FileSystemRights.AppendData)) != 0)

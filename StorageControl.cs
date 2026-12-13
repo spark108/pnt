@@ -43,10 +43,12 @@ internal sealed partial class StorageControl : IDisposable
     StorageBlockStore? store;
     StorageFileSystem? files;
     volatile Func<StorageWebFiles?>? webFiles;
+    volatile StorageDevice[] devices = [];
     int active;
     bool stopped;
     internal long Created { get; } = App.Now;
     internal Func<StorageWebFiles?>? WebFiles { get => webFiles; set => webFiles = value; }
+    internal StorageDevice[] Devices { private get => devices; set => devices = StorageDevice.Validate(value); }
 
     internal StorageControl(string data, string node, X509Certificate2? identity = null, bool automaticMount = false,
         string? installationDirectory = null, StorageSystemLocalFiles? systemLocalFiles = null,
@@ -191,7 +193,7 @@ internal sealed partial class StorageControl : IDisposable
             var localFiles = files ??= new StorageFileSystem(localBlocks, node, identity, () => clusterNetwork?.StorageMembers() ?? [],
                 () => clusterNetwork?.StorageTapDevices() ?? [], () => ownerFiles.Read("node.json"), systemLocalFiles,
                 () => clusterNetwork?.StoragePlacements() ?? [], auditGate, auditReadOnly, auditSystemWrites,
-                () => WebFiles?.Invoke());
+                () => WebFiles?.Invoke(), () => Devices);
             active++;
             return (localBlocks, localFiles);
         }
@@ -215,6 +217,26 @@ internal sealed partial class StorageControl : IDisposable
         try { return await action(core.Files); }
         finally { Leave(); }
     }
+
+    internal bool IsClusterDevice(string name) => Devices.Any(device => device.ClusterReadable &&
+        device.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    internal Task<byte[]> ReadLocalDevice(string name, CancellationToken token, bool requireClusterReadable = false) => requireClusterReadable
+        ? Task.FromResult(UseFiles(files => files.ReadExportableDevice(name), token))
+        : ReadDeviceContent(StorageFileSystem.LocalDevicePath(name), token, includeLocal: true);
+
+    internal Task<byte[]> ReadClusterDevice(string name, string node, CancellationToken token) =>
+        ReadDeviceContent(StorageFileSystem.ClusterDevicePath(name, node), token);
+
+    internal Task<byte[]> ReadSensorFile(string node, CancellationToken token) => ReadClusterDevice("sensors", node, token);
+
+    internal Task<byte[]> ReadLocalSensors(CancellationToken token) => ReadLocalDevice("sensors", token);
+
+    Task<byte[]> ReadDeviceContent(string path, CancellationToken token, bool includeLocal = false) => UseFilesAsync(async files =>
+    {
+        var read = await files.OpenAsync("system", path, includeLocal: includeLocal, token: token);
+        return read.Content ?? throw new IOException("Содержимое устройства PNT недоступно.");
+    }, token);
 
     internal StorageStatus VolumeStatus(CancellationToken token)
     {
@@ -274,7 +296,7 @@ internal sealed partial class StorageControl : IDisposable
             object value;
             if (args is ["read", var path, .. var options])
             {
-                var read = localFiles.Open(Area(options), path, OptionalId(options, "--version"));
+                var read = await localFiles.OpenAsync(Area(options), path, OptionalId(options, "--version"), token: token);
                 var offset = OptionNumber(options, "--offset") ?? 0;
                 var length = OptionNumber(options, "--length");
                 if (offset > read.Version.Size) throw new ArgumentException("Смещение превышает размер файла.");

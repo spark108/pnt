@@ -26,7 +26,7 @@ internal sealed partial class StorageFileSystem
         System.Security.Cryptography.X509Certificates.X509Certificate2? identity = null, Func<Node[]>? members = null,
         Func<TapStatus[]>? tap = null, Func<byte[]?>? ownerNode = null, StorageSystemLocalFiles? systemLocalFiles = null,
         Func<NodePlacement[]>? placements = null, ReaderWriterLockSlim? auditGate = null, Func<bool>? auditReadOnly = null,
-        Func<bool>? auditSystemWrites = null, Func<StorageWebFiles?>? webFiles = null)
+        Func<bool>? auditSystemWrites = null, Func<StorageWebFiles?>? webFiles = null, Func<StorageDevice[]>? devices = null)
     {
         this.blocks = blocks;
         this.node = node;
@@ -35,6 +35,8 @@ internal sealed partial class StorageFileSystem
         this.auditReadOnly = auditReadOnly;
         this.auditSystemWrites = auditSystemWrites;
         this.webFiles = webFiles;
+        this.devices = devices ?? (() => []);
+        deviceMembers = members ?? (() => []);
         nodePlacements = placements ?? (() => []);
         generalMembers = () => (members?.Invoke() ?? []).Where(member => member.Id != node).Select(member => member.Id).ToArray();
         systemView = new StorageSystemView(node, members ?? (() => []), tap ?? (() => []), () => blocks.PoolReserve(), ownerNode, systemLocalFiles);
@@ -294,7 +296,7 @@ internal sealed partial class StorageFileSystem
         {
             var directory = systemVirtualDirectories.SingleOrDefault(path => StorageSystemView.Id(path) == id);
             var folder = directory is null
-                ? systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id)
+                ? DeviceDirectory(id) ?? systemView.Resources(includeLocal: true).SingleOrDefault(resource => resource.Info.Entry.Id == id)
                 : SystemDirectory(directory, includeLocal: true);
             if (folder is null) throw;
             return SystemViewChildren(folder, includeLocal: true);
@@ -359,9 +361,10 @@ internal sealed partial class StorageFileSystem
         if (IsSystem(area))
         {
             if (SystemMountTarget(parts) is { } target) return Versions(target.Area, target.Path, deleted);
-            if (ActiveWebPath(LogicalPath(parts)) is { } webPath)
+            var pathName = LogicalPath(parts);
+            if (Within(pathName, DeviceRoot) || ActiveWebPath(pathName) is not null)
             {
-                var resource = ResolveWebView(webPath);
+                var resource = ResolveSystemView(parts, includeLocal: false)!;
                 FileEntry(resource.Info.Entry);
                 return resource.Info.Heads;
             }
@@ -390,13 +393,22 @@ internal sealed partial class StorageFileSystem
         };
     }
 
-    internal StorageRead Open(string name, string path, Guid? version = null, bool includeLocal = true)
+    internal StorageRead Open(string name, string path, Guid? version = null, bool includeLocal = true,
+        CancellationToken token = default) => OpenAsync(name, path, version, includeLocal, token).GetAwaiter().GetResult();
+
+    internal async Task<StorageRead> OpenAsync(string name, string path, Guid? version = null, bool includeLocal = true,
+        CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         var parts = StoragePath.Parse(path);
         if (IsSystem(name))
         {
-            if (SystemMountTarget(parts) is { } target) return Open(target.Area, target.Path, version, includeLocal: false);
-            if (ResolveSystemView(parts, includeLocal) is { } resource)
+            if (SystemMountTarget(parts) is { } target)
+                return await OpenAsync(target.Area, target.Path, version, includeLocal: false, token).ConfigureAwait(false);
+            var resource = ClusterDeviceMember(parts) is { } device
+                ? await OpenClusterDevice(device.Name, device.Node, version, token).ConfigureAwait(false)
+                : LocalDeviceName(parts) is { } local ? OpenLocalDevice(local, clusterReadable: !includeLocal) : ResolveSystemView(parts, includeLocal);
+            if (resource is not null)
             {
                 var view = resource.Info.Heads.SingleOrDefault();
                 if (view is null || (version is not null && view.Id != version)) throw new FileNotFoundException("Версия ресурса PNT не найдена.");

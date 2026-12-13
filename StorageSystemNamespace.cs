@@ -2,7 +2,8 @@ namespace Pnt;
 
 internal sealed partial class StorageFileSystem
 {
-    static readonly string[] systemVirtualDirectories = ["/bin", "/bin/pnt", "/mnt", "/etc/pnt/local", "/var/logs/local"];
+    static readonly string[] systemVirtualDirectories = ["/bin", "/bin/pnt", "/mnt", "/etc/pnt/local", "/var/logs/local",
+        DeviceRoot, ClusterDevices];
 
     static bool IsSystem(string area) => area.Equals("system", StringComparison.OrdinalIgnoreCase);
 
@@ -24,6 +25,7 @@ internal sealed partial class StorageFileSystem
         if (Within(path, StorageSystemView.Root)) return systemView.Resolve(path, includeLocal);
         if (ActiveWebPath(path) is { } webPath) return ResolveWebView(webPath);
         if (Named(path, "/mnt/system")) return SystemMountDescriptor();
+        if (Within(path, DeviceRoot)) return ResolveDeviceView(parts, path, includeLocal);
         if (Within(path, "/bin") || Within(path, "/mnt") || Within(path, "/etc/pnt/local") || Within(path, "/var/logs/local"))
         {
             var directory = systemVirtualDirectories.SingleOrDefault(candidate => Named(path, candidate));
@@ -49,6 +51,7 @@ internal sealed partial class StorageFileSystem
         var parent = path switch
         {
             "/bin/pnt" => StorageSystemView.Id("/bin"),
+            ClusterDevices => StorageSystemView.Id(DeviceRoot),
             "/etc/pnt/local" or "/var/logs/local" => ReadMetadata(meta => meta.Resolve(StorageMetadata.SystemArea,
                 StoragePath.Parse(path[..path.LastIndexOf('/')])).Id),
             _ => StorageMetadata.SystemArea
@@ -64,6 +67,7 @@ internal sealed partial class StorageFileSystem
         return folder.Path switch
         {
             var path when Within(path, ActiveWebRoot) => WebChildren(folder.Info.Entry.Id),
+            var path when Within(path, DeviceRoot) => DeviceChildren(path, includeLocal),
             "/bin" => [SystemDirectory("/bin/pnt", includeLocal).Info],
             "/mnt" => [.. ReadMetadata(meta => meta.Areas().Where(area => area.Id != StorageMetadata.SystemArea)
                 .Select(area => MountRootInfo(meta, area)).ToArray()), SystemMountDescriptor().Info],
@@ -106,9 +110,11 @@ internal sealed partial class StorageFileSystem
         var children = meta.Children(Folder(directory).Id);
         if (directory.Id == StorageMetadata.SystemArea)
         {
-            var entries = children.Where(child => !Named(child.Name, ".pnt") && !Named(child.Name, "bin") && !Named(child.Name, "mnt"));
+            var entries = children.Where(child => !Named(child.Name, ".pnt") && !Named(child.Name, "bin") &&
+                !Named(child.Name, "mnt") && !Named(child.Name, "dev"));
             return [.. entries.Select(child => Info(meta, child)), systemView.Directory(StorageSystemView.Root, directory.Id).Info,
-                systemView.Directory("/bin", directory.Id).Info, systemView.Directory("/mnt", directory.Id).Info];
+                systemView.Directory("/bin", directory.Id).Info, systemView.Directory("/mnt", directory.Id).Info,
+                systemView.Directory(DeviceRoot, directory.Id).Info];
         }
         if (directory.Area == StorageMetadata.SystemArea && directory.Parent is { } parentId &&
             (Named(directory.Name, "pnt") || Named(directory.Name, "logs") || Named(directory.Name, "www")))

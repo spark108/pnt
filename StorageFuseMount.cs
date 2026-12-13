@@ -177,7 +177,7 @@ internal sealed class StorageFuseMount : IDisposable
     }
 
     StorageMountedFile OpenFile(string path) => new(core, network, area,
-        core.UseFiles(files => files.Open(area, path), lifetime.Token), lifetime.Token);
+        core.UseFiles(files => files.Open(area, path, token: lifetime.Token), lifetime.Token), lifetime.Token);
 
     int Read(ulong handle, IntPtr output, int size, long offset)
     {

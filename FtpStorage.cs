@@ -15,7 +15,7 @@ internal sealed class FtpStorage(StorageControl core, StorageNetwork network)
         {
             if (!upload)
             {
-                var read = files.Open(area, path, includeLocal: false);
+                var read = await files.OpenAsync(area, path, includeLocal: false, token: token);
                 await foreach (var bytes in files.ReadDistributed(read, offset, null, network, token))
                     await stream.WriteAsync(bytes, token);
                 return true;
@@ -25,7 +25,7 @@ internal sealed class FtpStorage(StorageControl core, StorageNetwork network)
                 await files.Write(area, path, stream, null, token, network);
                 return true;
             }
-            var source = files.Open(area, path);
+            var source = await files.OpenAsync(area, path, includeLocal: false, token: token);
             await using var prefix = new StorageInput(files.ReadDistributed(source, 0, offset, network, token), stream);
             if (offset > source.Version.Size) throw new IOException("Смещение за концом файла Storage.");
             await files.Write(area, path, prefix, source.Version.Id, token, network);
