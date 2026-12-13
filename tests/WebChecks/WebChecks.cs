@@ -142,6 +142,19 @@ static class WebChecks
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
         var revision=new string('a',40);
         using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
+        storage.Attach(new StorageNetwork(db, cert));
+        var sensors = new NodeMetrics();
+        sensors.Sample();
+        NodeMetricsResult SensorSnapshot(string node) => node == self ? sensors.Read() : NodeMetricsResult.Empty("unsupported");
+        var mappedFile = Path.Combine(folder, "local-device.txt");
+        await File.WriteAllTextAsync(mappedFile, "local source");
+        storage.Devices =
+        [
+            new("sensors", true, () => StorageDeviceSnapshot.Json(sensors.Read()),
+                node => StorageDeviceSnapshot.Json(SensorSnapshot(node)),
+                (node, _) => Task.FromResult(StorageDeviceSnapshot.Json(SensorSnapshot(node)))),
+            StorageDevice.MapLocalFile("test-local", mappedFile)
+        ];
         await CheckSystemWriter(storage, self);
         using var components=new ComponentCache(db,cert);
         components.BindStorage(storage);
@@ -151,8 +164,10 @@ static class WebChecks
             var root = files.List("system", "/var/www").Single(file => file.Entry.Name == "html");
             return root.Entry.Directory && files.List(root.Entry.Id).Length == 0;
         }, default), "The active web root was missing before a bundle was available.");
-        var panel=new WebPanel(db,cert,proxy,0,ionHttp);await panel.Refresh();
+        var panel=new WebPanel(db,cert,proxy,0,ionHttp) { ReadSensorFile = storage.ReadSensorFile };await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
+        const string sensorApi = "/api/storage/system/dev/cluster/sensors/";
+        const string sensorDirectory = "/dev/cluster/sensors";
         try
         {
             Assert((await client.GetAsync("/api/state")).StatusCode==HttpStatusCode.Unauthorized,"Web authentication bypassed");
@@ -161,7 +176,42 @@ static class WebChecks
             Assert((await client.GetAsync("/api/cesium/ion/v1/assets/11/endpoint")).StatusCode==HttpStatusCode.Unauthorized,"Ion endpoint bypassed authentication");
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:web-test-password")));
             Assert((await client.GetAsync("/")).StatusCode==HttpStatusCode.ServiceUnavailable,"Unpublished web assets unexpectedly served.");
+            using (var unauthenticatedSensor = new HttpRequestMessage(HttpMethod.Get, sensorApi + self))
+            {
+                unauthenticatedSensor.Headers.Authorization = new AuthenticationHeaderValue("Basic", "invalid");
+                Assert((await client.SendAsync(unauthenticatedSensor)).StatusCode == HttpStatusCode.Unauthorized,
+                    "Sensor device bypassed web authentication");
+            }
             var state=await client.GetFromJsonAsync<JsonElement>("/api/state");var csrf=state.GetProperty("csrfToken").GetString()!;
+            sensors.Sample();
+            var listedSensors = storage.UseFiles(files => files.List("system", sensorDirectory).Select(item => item.Entry.Name).ToArray(), default);
+            Assert(listedSensors.Contains(self) && listedSensors.Contains("bbbbbbbbbbbbbbbb"), "The cluster sensor directory does not list enrolled nodes.");
+            Assert(Encoding.UTF8.GetString(await storage.ReadLocalDevice("test-local", default)) == "local source" &&
+                !storage.UseFiles(files => files.List("system", "/dev/cluster").Any(item => item.Entry.Name == "test-local") ||
+                    files.List("system", "/dev", includeLocal: false).Any(item => item.Entry.Name == "test-local"), default),
+                "A mapped local file escaped the local device namespace.");
+            try
+            {
+                await storage.ReadLocalDevice("test-local", default, requireClusterReadable: true);
+                throw new Exception("The cluster device reader accepted a local-only file.");
+            }
+            catch (FileNotFoundException) { }
+            try
+            {
+                storage.UseFiles(files => files.Open("system", "/dev/test-local", includeLocal: false), default);
+                throw new Exception("A remote Storage session opened a mapped local-only file.");
+            }
+            catch (FileNotFoundException) { }
+            var localSensor = storage.UseFiles(files => files.Open("system", "/dev/sensors").Content!, default);
+            var ownSensor = await client.GetByteArrayAsync(sensorApi+self);
+            Assert(localSensor.SequenceEqual(ownSensor), "The ACP response differs from the local virtual sensor file.");
+            var reading = JsonSerializer.Deserialize<NodeMetricsResult>(ownSensor, App.Json);
+            Assert(reading is { Status: "ready", Series.Length: > 0, OsVersion.Length: > 0 } && reading.Series[^1].RamTotalBytes > 0,
+                "Local sensor file omitted real operating system metrics.");
+            var remoteSensor = await client.GetByteArrayAsync(sensorApi+"bbbbbbbbbbbbbbbb");
+            Assert(remoteSensor.SequenceEqual(storage.UseFiles(files => files.Open("system", sensorDirectory+"/bbbbbbbbbbbbbbbb").Content!, default)) &&
+                JsonSerializer.Deserialize<NodeMetricsResult>(remoteSensor, App.Json)?.Status == "unsupported", "Unavailable peer's sensor file was not served consistently.");
+            Assert((await client.GetAsync(sensorApi+"0000000000000000")).StatusCode==HttpStatusCode.NotFound,"A nonexistent node received a sensor file.");
             using(var web=WebBundle.Pack(Path.Combine(AppContext.BaseDirectory,"web"))!)
             {
                 await components.Publish(WebBundle.Name(revision), web, default);
@@ -368,6 +418,7 @@ static class WebChecks
                 Console.WriteLine("BROWSER_URL=https://127.0.0.1:"+panel.ListeningPort);
                 for(var i=0;i<180;i++)
                 {
+                    sensors.Sample();
                     db.PutTraffic(new(self,"bbbbbbbbbbbbbbbb",250000,125000,App.Now,5000));
                     db.PutLink(new(self,"bbbbbbbbbbbbbbbb",11.2,App.Now,true));
                     db.PutLink(new("bbbbbbbbbbbbbbbb","cccccccccccccccc",18.1,App.Now,true));

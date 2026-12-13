@@ -26,6 +26,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     internal int ListeningPort {get;private set;}
     internal WebAssets? Assets { get; set; }
     internal Func<CoordinatorNodeOperation, CancellationToken, Task<JsonElement?>>? SubmitNodeOperation { get; set; }
+    internal Func<string, CancellationToken, Task<byte[]>>? ReadSensorFile { get; set; }
     readonly SemaphoreSlim gate = new(1, 1);
     readonly Dictionary<string, (int Failures, long Until)> attempts = new();
     readonly string csrfToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
@@ -146,6 +147,16 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         });
         server.MapGet("/api/imagery/nasa/{z:int}/{y:int}/{x:int}.jpg",imagery.Tile);
         server.MapGet("/api/state", () => Results.Json(State()));
+        server.MapGet("/api/storage/system/dev/cluster/sensors/{id}", async (string id, CancellationToken token) =>
+        {
+            if (db.Resolve(id) is not { Removed: false } node)
+                return Results.NotFound(new { error = "Узел не найден." });
+            if (ReadSensorFile is not { } read) return SensorUnavailable();
+            try { return Results.Bytes(await read(node.Id, token), "application/json; charset=utf-8"); }
+            catch (FileNotFoundException) { return Results.NotFound(new { error = "Файл датчиков узла не найден." }); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            { return SensorUnavailable(); }
+        });
         server.MapGet("/api/events",async (HttpContext context)=>
         {
             using var stop=CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted,server.Lifetime.ApplicationStopping);
@@ -267,6 +278,9 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
 
     Task<IResult> Asset(string path, string contentType, HttpContext context, bool cache = false) =>
         Assets?.Serve(path, contentType, context, cache) ?? Task.FromResult(Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
+
+    static IResult SensorUnavailable() => Results.Json(new { error = "Файл датчиков узла недоступен." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
 
     async Task<IResult> ProxyState(CancellationToken token)
     {

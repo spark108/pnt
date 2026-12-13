@@ -72,6 +72,11 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             fetchDeparture: FetchDeparture);
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
         web.SubmitNodeOperation = nodeOperations.Submit;
+        if (Storage is { } sensorStorage)
+        {
+            RegisterNodeDevices(sensorStorage);
+            web.ReadSensorFile = sensorStorage.ReadSensorFile;
+        }
         if (Migration is { } authority)
             db.SubmitCoordinatorSettings = edits => (Topology is { } topology && CoordinatorPartitionSettings.LocalView(db) is { } partition
                 ? topology.EditPartitionSettings(partition, edits, authority, Storage, routing, stop.Token)
@@ -103,6 +108,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         var diagnosticsWork = Storage is { IsConfigured: true } diagnosticStore
             ? Task.Run(() => StorageServiceDiagnostics.PublishStart(diagnosticStore, id, stop.Token)) : Task.CompletedTask;
         var maintenanceWork = Task.Run(Maintain);
+        var metricsWork = Task.Run(RunNodeMetrics);
         var directLinksWork = routing.MaintainDirectLinks(stop.Token);
         var nodeReportWork = RunNodeReports(nodeOperations, stop.Token);
         var updateWork = Rollout is { } rollout && Migration is { } migration && Storage is { } updateStorage
@@ -139,7 +145,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             stop.Cancel();
             if (udp is not null && QuicTransport.Supported) { await udp.DisposeAsync(); await udpWork; Firewall.Close(ControlPort, "udp"); }
             MultiplexPool.CloseLocal(id);
-            await FinishMaintenance(maintenanceWork);
+            await FinishMaintenance(Task.WhenAll(maintenanceWork, metricsWork));
             await FinishMaintenance(directLinksWork);
             await nodeReportWork;
             await updateWork;
@@ -605,6 +611,9 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
                 break;
             case "route-info":
                 await Peer.Send(stream, new Message("route-info", id, Pings: db.Pings().ToArray(), Links: db.Links().ToArray())); break;
+            case NodeDeviceRequest when routed:
+                await Peer.Send(stream, await ReceiveNodeDevice(request, stop.Token), stop.Token);
+                break;
             case "route-search":
                 if (request.Hops is {Length: > 0} trail && trail[^1] == request.Id || request.Id == id && request.Hops is {Length: 0})
                     await Peer.Send(stream, new Message("route-found", id, RequestId: request.RequestId, Routes: await routing.Search(request)));
@@ -766,7 +775,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             task.Id != path[0] || task.Deadline <= App.Now || path.Any(node => db.Resolve(node) is not { Removed: false }) ||
             authenticatedFingerprint is not null && !QuicMember(path[0], authenticatedFingerprint) || routing.HasRevokedHop(path) ||
             task.Type is not ("sync" or "probe" or "exec" or "ping-external" or "tcp-check" or "interfaces" or "tunnel" or
-                "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or
+                "vpn-admin" or "latency-open" or "file-session" or "tap-status" or "tap-vpn" or NodeDeviceRequest or
                 CoordinatorNodeOperations.SubmitRequest or CoordinatorNodeOperations.ApplyRequest or CoordinatorNodeOperations.ReportRequest or
                 ProxyControl.Remote or ProxyControl.Open or ComponentCache.Info or ComponentCache.Download or ComponentCache.Catalog or
                 ComponentCache.DistributionHint or StorageNetwork.Request or CoordinatorMigration.ProbeRequest or CoordinatorMigration.UpdateRequest or
@@ -783,6 +792,11 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
         if (task.Type != "sync" && task.Type != "tunnel" && task.Target != id)
         {
             await Peer.Send(incoming, new Message("error", Error: "Назначение задачи не совпадает с маршрутом.", RequestId: task.RequestId)); return;
+        }
+        if (task.Type == NodeDeviceRequest && authenticatedFingerprint is null && path.Length > 2)
+        {
+            await Peer.Send(incoming, new Message(NodeDeviceReply, Id: id, Error: "Для устройства требуется защищённый канал до узла.", RequestId: task.RequestId));
+            return;
         }
         if (task.Type == "tunnel" && (task.Via ?? task.Target) != id)
         {
