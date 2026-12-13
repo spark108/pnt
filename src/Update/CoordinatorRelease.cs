@@ -469,12 +469,13 @@ internal static class CoordinatorRelease
     {
         var container = "pnt-build-" + Guid.NewGuid().ToString("N");
         var debian = target[(target.LastIndexOf('-') + "-debian".Length)..];
+        // The Linux shell treats CR from a CRLF source checkout as part of the final argument.
         var script = """
             apt-get update
             apt-get install -y --no-install-recommends gcc libc6-dev libfuse3-dev
             cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror /source/storage-native/fuse.c -o /output/pnt-storage-fuse.so -lfuse3
             sh /source/pnt.sh _kit-dependencies /output
-            """;
+            """.ReplaceLineEndings("\n");
         try
         {
             await Run("docker", ["run", "--rm", "--name", container,
