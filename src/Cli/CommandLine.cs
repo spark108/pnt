@@ -83,6 +83,8 @@ static class CommandLine
                 {
                     "--fingerprint" => "Показать отпечаток сертификата.",
                     "--require-cluster" => "Вернуть ошибку, если узел не состоит в активном кластере.",
+                    "--confirm" when path.StartsWith("storage trash ", StringComparison.Ordinal) => "Подтвердить безвозвратное удаление.",
+                    "--confirm" when path == "storage remove" => "Подтвердить перенос каталога с содержимым в корзину.",
                     "--confirm" => "Подтвердить исключение пустой области.",
                     "--recursive" => "Рекурсивно удалить записи каталога.",
                     "--deleted" => "Включить историю удалённого файла.",
@@ -260,6 +262,7 @@ static class CommandLine
         Leaf("storage mount status", "Показать состояние монтирования областей.");
         Leaf("storage unmount", "Размонтировать область на этом узле.", [("area", "Имя области.")]);
         Group("storage versions", "Неизменяемые версии файлов и разрешение конфликтов.");
+        Group("storage trash", "Просмотр, восстановление и очистка корзины области.");
         var areaOption = ("--area", "Имя логической области. По умолчанию general.", false);
         Leaf("storage gc", "Проверить локальные ссылки или убрать временные файлы блоков.",
             options: [areaOption], flags: ["--dry-run", "--temporary"]);
@@ -316,8 +319,15 @@ static class CommandLine
             [("source", "Исходный путь."), ("destination", "Путь назначения.")], [areaOption]);
         Leaf("storage copy", "Скопировать файл внутри области.",
             [("source", "Исходный путь."), ("destination", "Путь назначения.")], [areaOption, versionOption]);
-        Leaf("storage remove", "Удалить объект из текущего дерева с сохранением истории.",
+        Leaf("storage remove", "Переместить объект из дерева пользовательской области в корзину.",
             [("path", "Путь к объекту.")], [areaOption], ["--recursive", "--confirm"]);
+        Leaf("storage trash list", "Показать объекты в корзине области.", options: [areaOption], flags: ["--json"]);
+        Leaf("storage trash restore", "Восстановить объект на прежнее место или по указанному пути.",
+            [("id", "ID объекта в корзине.")], [areaOption, ("--to", "Путь назначения в той же области.", false)]);
+        Leaf("storage trash purge", "Безвозвратно удалить объект из корзины.",
+            [("id", "ID объекта в корзине.")], [areaOption], ["--confirm"]);
+        Leaf("storage trash empty", "Безвозвратно удалить всё содержимое корзины области.",
+            options: [areaOption], flags: ["--confirm"]);
         Leaf("storage versions list", "Показать версии файла.",
             [("path", "Путь к файлу.")], [areaOption], ["--deleted"]);
         Leaf("storage versions restore", "Опубликовать сохранённую версию по указанному пути.",

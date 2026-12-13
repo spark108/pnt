@@ -54,6 +54,27 @@ Require((await Invoke("storage", "ls", "--color=on")).Code != 17 && executed is 
 await Invoke("storage", "sync", "status", "--node", "0123456789abcdef", "--json");
 Require(executed is ["storage", "sync", "status", "--node", "0123456789abcdef", "--json"],
     "Storage sync status lost its raw output switch or node filter.");
+await Invoke("storage", "trash", "list");
+Require(executed is ["storage", "trash", "list"], "Storage trash list did not dispatch with the default area.");
+await Invoke("storage", "trash", "list", "--json", "--area", "archive");
+Require(executed is ["storage", "trash", "list", "--area", "archive", "--json"],
+    "Storage trash list lost its area or JSON switch.");
+const string trashId = "b1372375-8460-4887-8260-21400c6f6ab6";
+await Invoke("storage", "trash", "restore", trashId);
+Require(executed is ["storage", "trash", "restore", trashId], "Storage trash restore required an alternate path.");
+await Invoke("storage", "trash", "restore", trashId, "--to", "/Восстановлено/файл.txt", "--area", "archive");
+Require(executed is ["storage", "trash", "restore", trashId, "--area", "archive", "--to", "/Восстановлено/файл.txt"],
+    "Storage trash restore lost its destination or area.");
+await Invoke("storage", "trash", "purge", trashId, "--confirm", "--area", "archive");
+Require(executed is ["storage", "trash", "purge", trashId, "--area", "archive", "--confirm"],
+    "Storage trash purge lost its explicit confirmation or area.");
+await Invoke("storage", "trash", "empty", "--area", "archive", "--confirm");
+Require(executed is ["storage", "trash", "empty", "--area", "archive", "--confirm"],
+    "Storage trash empty lost its explicit confirmation or area.");
+Require((await Invoke("storage", "trash", "purge", "--confirm")).Code != 17 && executed is null,
+    "Storage trash purge accepted a missing item ID.");
+Require((await Invoke("storage", "trash", "empty", "--to", "/elsewhere")).Code != 17 && executed is null,
+    "Storage trash empty accepted a restore-only destination.");
 Require((await Invoke("install", "--package", "kits/PNT Debian.tar.gz", "-r", "root@192.0.2.20")).Code == 17 &&
     executed is ["install", "-r", "root@192.0.2.20", "--package", "kits/PNT Debian.tar.gz"], "Remote installation lost the local bundle path.");
 Require((await Invoke("install", "--package", "kit.tar.gz")).Code != 0 && executed is null, "Remote bundle accepted without an SSH server.");

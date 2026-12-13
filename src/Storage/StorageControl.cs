@@ -608,8 +608,21 @@ internal sealed partial class StorageControl : IDisposable
             if (recursive && !removeOptions.Contains("--confirm", StringComparer.Ordinal))
                 throw new ArgumentException("Для рекурсивного удаления требуется --confirm.");
             files.Remove(Area(removeOptions), entry, recursive);
-            return "Объект удалён из дерева.";
+            return "Объект перемещён в корзину.";
         }
+        if (args is ["trash", "list", .. var trashOptions])
+            return files.ListTrash(Area(trashOptions)).Select(item => new TrashListRow(
+                item.Id, item.Path, item.Directory, item.DeletedAt, item.Size, item.Node)).ToArray();
+        if (args is ["trash", "restore", var trashRestore, .. var trashRestoreOptions])
+            return files.RestoreTrash(Area(trashRestoreOptions), TrashId(trashRestore), Option(trashRestoreOptions, "--to"));
+        if (args is ["trash", "purge", var trashPurge, .. var trashPurgeOptions] && TrashConfirmed(trashPurgeOptions))
+        {
+            var id = TrashId(trashPurge);
+            files.PurgeTrash(Area(trashPurgeOptions), id);
+            return new { Purged = id };
+        }
+        if (args is ["trash", "empty", .. var trashEmptyOptions] && TrashConfirmed(trashEmptyOptions))
+            return new { Removed = files.EmptyTrash(Area(trashEmptyOptions)) };
         if (args is ["versions", "list", var history, .. var historyOptions])
             return files.Versions(Area(historyOptions), history, historyOptions.Contains("--deleted", StringComparer.Ordinal));
         if (args is ["versions", "restore", var restoreId, var restorePath, .. var restoreOptions])
@@ -626,6 +639,13 @@ internal sealed partial class StorageControl : IDisposable
 
     static Guid Id(string value) => Guid.TryParse(value, out var id) && id != Guid.Empty
         ? id : throw new ArgumentException("Укажите корректный идентификатор области Storage.");
+
+    sealed record TrashListRow(Guid Id, string Path, bool Directory, long DeletedAt, long Size, string Node);
+
+    static Guid TrashId(string value) => Guid.TryParse(value, out var id) && id != Guid.Empty
+        ? id : throw new ArgumentException("Укажите корректный ID объекта в корзине.");
+
+    static bool TrashConfirmed(string[] options) => options is ["--confirm"] or ["--area", _, "--confirm"];
 
     static string? Option(string[] options, string name)
     {
@@ -667,6 +687,17 @@ internal sealed partial class StorageControl : IDisposable
         }
         if (args is ["volume" or "area", "remove" or "drain", _])
             throw new ArgumentException("Для операции требуется --confirm или интерактивное подтверждение.");
+        if ((args is ["trash", "purge", _, .. var purgeOptions] && !TrashConfirmed(purgeOptions)) ||
+            (args is ["trash", "empty", .. var emptyOptions] && !TrashConfirmed(emptyOptions)))
+        {
+            if (Console.IsInputRedirected)
+                throw new ArgumentException("Для операции требуется --confirm или интерактивное подтверждение.");
+            var operation = args[1] == "purge" ? $"Безвозвратно удалить объект {TrashId(args[2])} из корзины" :
+                $"Безвозвратно очистить корзину области {Area(args[2..])}";
+            Console.Error.Write($"{operation}? [y/N] ");
+            if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase)) return 1;
+            args = [.. args, "--confirm"];
+        }
         if (args is ["volume", "add", var path, .. _]) args[2] = Path.GetFullPath(path);
         var authorityPath = Path.Combine(data, "storage", Authority);
         if (!File.Exists(authorityPath))
@@ -772,6 +803,22 @@ internal sealed partial class StorageControl : IDisposable
         }
         else if (listingOutput is not null)
             StorageListing.Print(payload.Deserialize<StorageFileInfo[]>(App.Json)!, listingOutput);
+        else if (args is ["trash", "list", ..])
+        {
+            if (args is ["trash", "list", "--json"] or ["trash", "list", "--area", _, "--json"])
+                Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json)
+                    { WriteIndented = true, Encoder = JavaScriptEncoder.Create(UnicodeRanges.All) }));
+            else
+            {
+                var items = payload.Deserialize<TrashListRow[]>(App.Json)!;
+                if (items.Length == 0) Console.WriteLine("Корзина пуста.");
+                else CliOutput.Table(["ID", "Путь", "Тип", "Размер, байт", "Удалено, UTC", "Узел"],
+                    items.Select(item => new CliCell[] { item.Id.ToString(), item.Path, item.Directory ? "Каталог" : "Файл",
+                        item.Size.ToString(CultureInfo.InvariantCulture),
+                        DateTimeOffset.FromUnixTimeMilliseconds(item.DeletedAt).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                        item.Node }));
+            }
+        }
         else if (args is ["sync", "status", ..] && !args.Contains("--json", StringComparer.Ordinal))
             StorageSyncOutput.Print(payload);
         else Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions(App.Json) { WriteIndented = true }));
