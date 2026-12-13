@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace Pnt.Storage;
@@ -8,7 +9,7 @@ internal sealed record WebStorageRead(string Kind, Guid? Area = null, Guid? Volu
 internal sealed record WebStorageMutation(string Kind, Guid? Area = null, Guid? Volume = null, string? Member = null,
     string? Name = null, string? Policy = null, int? Minimum = null, int? Target = null, string? Path = null,
     long? Limit = null, long? Reserve = null, long? SystemReserve = null, int? Priority = null, string? Mode = null,
-    int? Percent = null);
+    int? Percent = null, Guid? TrashItem = null);
 
 internal record WebStorageArea(Guid Id, string Name, bool Fixed, string Policy, int Minimum, int Target, long LogicalBytes,
     long UniqueBytes, long Blocks, long UnderReplicatedBlocks, bool CanRemove, string[]? Members = null);
@@ -16,6 +17,8 @@ internal record WebStorageArea(Guid Id, string Name, bool Fixed, string Policy, 
 internal record WebStorageBlock(Guid Area, string? AreaName, string Hash, int Size, Guid[] Volumes, string[] RemoteNodes);
 internal record WebStorageBlockFile(Guid Id, string Path, string Priority);
 internal record WebStorageBlocks(WebStorageBlock[] Items, string? Next);
+internal record WebStorageTrashItem(Guid Id, string Path, bool Directory, long DeletedAt, long Size, string Node);
+internal record WebStorageTrashPage(WebStorageTrashItem[] Items, string? Next);
 
 internal sealed partial class StorageControl
 {
@@ -31,6 +34,7 @@ internal sealed partial class StorageControl
             {
                 "areas" when request.Area is null => fileSystem.WebAreas(),
                 "area" when request.Area is { } id => fileSystem.WebAreas(id).Single(),
+                "trash" when request.Area is { } trashArea => WebTrash(fileSystem, trashArea, request),
                 "volumes" => WebVolumes(blocks),
                 "blocks" => fileSystem.WebBlocks(request),
                 "block" when request.Area is { } area && ValidWebHash(request.Hash) =>
@@ -68,6 +72,45 @@ internal sealed partial class StorageControl
     internal static bool ValidWebHash(string? value) =>
         value is { Length: 64 } && value.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    static string TrashAreaName(StorageArea area) => area.Id == StorageMetadata.SystemArea
+        ? throw new UnauthorizedAccessException("Корзина недоступна для области system.") : area.Name;
+
+    static WebStorageTrashPage WebTrash(StorageFileSystem files, Guid area, WebStorageRead request)
+    {
+        if (request.Limit is < 1 or > 50) throw new ArgumentException("Запрашивайте от 1 до 50 записей корзины.");
+        var name = TrashAreaName(files.WebArea(area));
+        var deletedAfter = long.MaxValue;
+        var idAfter = Guid.Empty;
+        if (request.After is { } cursor)
+        {
+            var separator = cursor.IndexOf('.');
+            if (separator <= 0 ||
+                !long.TryParse(cursor.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out deletedAfter) ||
+                !Guid.TryParseExact(cursor.AsSpan(separator + 1), "N", out idAfter))
+                throw new ArgumentException("Некорректная позиция в корзине.");
+        }
+
+        var items = new List<WebStorageTrashItem>(request.Limit);
+        // Leave room for the envelope and cursor even when the paths need JSON escaping.
+        var remaining = WebMaximumReply - 128;
+        foreach (var item in files.ListTrash(name)
+                     .Where(item => request.After is null || item.DeletedAt < deletedAfter ||
+                         (item.DeletedAt == deletedAfter && item.Id.CompareTo(idAfter) < 0))
+                     .OrderByDescending(item => item.DeletedAt).ThenByDescending(item => item.Id))
+        {
+            var entry = new WebStorageTrashItem(item.Id, item.Path, item.Directory, item.DeletedAt, item.Size, item.Node);
+            remaining -= JsonSerializer.SerializeToUtf8Bytes(entry, App.Json).Length + 1;
+            if (items.Count == request.Limit || remaining < 0)
+            {
+                if (items.Count == 0) throw new IOException("Запись корзины превышает допустимый объём ответа.");
+                var last = items[^1];
+                return new(items.ToArray(), last.DeletedAt.ToString(CultureInfo.InvariantCulture) + "." + last.Id.ToString("N"));
+            }
+            items.Add(entry);
+        }
+        return new(items.ToArray(), null);
+    }
+
     internal async Task<JsonElement?> ApplyWebStorage(JsonElement? payload, StorageNetwork? network, CancellationToken token)
     {
         if (AuditReadOnly) throw new StorageAuditReadOnlyException();
@@ -92,6 +135,15 @@ internal sealed partial class StorageControl
                 case "area-remove" when area is not null:
                     fileSystem.RemoveArea(area.Name);
                     return null;
+                case "trash-restore" when area is not null && request.TrashItem is { } restoreId && restoreId != Guid.Empty:
+                    fileSystem.RestoreTrash(TrashAreaName(area), restoreId, request.Path);
+                    return null;
+                case "trash-purge" when area is not null && request.TrashItem is { } purgeId && purgeId != Guid.Empty:
+                    fileSystem.PurgeTrash(TrashAreaName(area), purgeId);
+                    return null;
+                case "trash-empty" when area is not null:
+                    result = new { Removed = fileSystem.EmptyTrash(TrashAreaName(area)) };
+                    break;
                 case "member-admit" or "member-revoke" when area is not null && request.Member is { } member:
                     if (area.Id == StorageMetadata.SystemArea)
                         throw new UnauthorizedAccessException("Доступ к области system задаёт служба PNT.");

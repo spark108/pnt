@@ -12,6 +12,7 @@ const balanceModes = {
 };
 const units = ['Б','КиБ','МиБ','ГиБ','ТиБ','ПиБ'];
 const number = new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1});
+const deletedTime = new Intl.DateTimeFormat('ru-RU',{dateStyle:'medium',timeStyle:'short'});
 const bytes = value => {
   if(!Number.isFinite(value))return '—';
   const power=Math.min(units.length-1,Math.floor(Math.log(Math.max(1,value))/Math.log(1024)));
@@ -49,7 +50,8 @@ export function createStoragePage(ui) {
 
   function render({target,detail=[]}){
     dispose();
-    view={target,detail,kind:target?(detail[0]==='blocks'?'blocks':'volumes'):(detail[0]==='area'?'area':'areas'),
+    const clusterPage=detail[0]==='area'?(detail[2]==='trash'?'trash':'area'):'areas';
+    view={target,detail,kind:target?(detail[0]==='blocks'?'blocks':'volumes'):clusterPage,
       areas:[],data:null,error:'',area:'',volume:detail[0]==='blocks'?detail[1]??'':'',cursors:['']};
     return header()+'<div id="storage-nav"></div><div id="storage-content" aria-live="polite">'+
       viewportEmpty('Загрузка хранилища…')+'</div>';
@@ -70,8 +72,11 @@ export function createStoragePage(ui) {
         tabs.map(([id,title,href])=>'<a class="nav-link'+(kind===id?' active':'')+'" href="'+esc(href)+'"'+
           (kind===id?' aria-current="page"':'')+'>'+title+'</a>').join('')+'</nav><div class="storage-actions">'+actions+'</div></div>';
     }
-    const title=kind==='area'&&current.data?'<h2 class="h2 mb-0">'+esc(current.data.name)+'</h2>':'';
-    if(kind==='area')actions=link('/storage','К областям','layers')+refresh;
+    const area=kind==='trash'?current.data?.area:kind==='area'?current.data:null;
+    const title=area?'<h2 class="h2 mb-0">'+esc(area.name)+'</h2>':'';
+    if(kind==='area')actions=link('/storage','К областям','layers')+
+      (area&&area.name!=='system'?link(areaHref(area.id)+'/trash','Корзина','delete'):'')+refresh;
+    if(kind==='trash')actions=link(areaHref(current.detail[1]),'К области','layers')+refresh;
     return '<div class="storage-header">'+title+'<div class="storage-actions ms-auto">'+actions+'</div></div>';
   }
 
@@ -106,6 +111,27 @@ export function createStoragePage(ui) {
       (members?'<ul class="storage-rows">'+members+'</ul>':'<div class="card-body text-secondary">Нет назначений.</div>')+'</section></div>';
   }
 
+  function trashList(current){
+    const {page}=current.data;
+    const rows=page.items.map(item=>'<li class="storage-trash-row"><div class="storage-trash-info">'+
+      '<strong class="storage-path">'+esc(item.path)+'</strong><div class="text-secondary">'+
+      (item.directory?'Папка':'Файл · '+bytes(item.size))+' · Удалено '+deletedTime.format(item.deletedAt)+
+      ' · '+esc(nodeName(item.node))+'</div></div><div class="storage-actions">'+
+      button('Восстановить','refresh','storage-trash-restore',item.id,'btn-sm btn-outline-secondary')+
+      button('Удалить навсегда','delete','storage-trash-purge',item.id,'btn-sm btn-outline-danger')+'</div></li>').join('');
+    const empty=page.items.length||current.cursors.length>1?
+      button('Очистить корзину','delete','storage-trash-empty','','btn-sm btn-outline-danger'):'';
+    return '<section class="card storage-card">'+cardHead('Корзина',empty)+
+      (rows?'<ul class="storage-rows">'+rows+'</ul>':'<div class="card-body text-secondary">Корзина пуста.</div>')+
+      paging(current)+'</section>';
+  }
+
+  function paging({cursors,data}){
+    return cursors.length>1||data.page.next?'<div class="card-footer justify-content-between">'+
+      button('Назад','chevron','storage-previous','','btn-sm btn-outline-secondary',cursors.length<2)+
+      button('Далее','chevron','storage-next','','btn-sm btn-outline-secondary',!data.page.next)+'</div>':'';
+  }
+
   function volumeList(data){
     const {volumes,capacity,free,freeAfterReserve,pressureDisabled,defaultVolumeError,poolReservePercent}=data;
     const options='<div class="card mb-3"><div class="card-body storage-section">'+
@@ -136,7 +162,7 @@ export function createStoragePage(ui) {
   }
 
   function blockList(current){
-    const {data,area,volume,areas,cursors}=current;
+    const {data,area,volume,areas}=current;
     const local=data.volumes;
     const list=data.page.items;
     const availableAreas=new Map([...areas.map(item=>[item.id,item.name]),...list.map(item=>[item.area,item.areaName])]);
@@ -151,13 +177,10 @@ export function createStoragePage(ui) {
         '</strong><span class="node-meta d-block">'+esc(block.areaName)+' · '+bytes(block.size)+'</span></span>'+
         '<span class="mono storage-path storage-block-path">'+esc(paths.join(', '))+'</span>'+status+icon('chevron')+'</button></li>';
     }).join('');
-    const paging=cursors.length>1||data.page.next?'<div class="card-footer justify-content-between">'+
-      button('Назад','chevron','storage-previous','','btn-sm btn-outline-secondary',cursors.length<2)+
-      button('Далее','chevron','storage-next','','btn-sm btn-outline-secondary',!data.page.next)+'</div>':'';
     return '<section class="card storage-card">'+cardHead('Локальные блоки')+'<div class="card-body storage-filters">'+
       label('Область',select('storage-area-filter',areaOptions))+label('Том',select('storage-volume-filter',volumeOptions))+'</div>'+
       (rows?'<ul class="storage-rows">'+rows+'</ul>':'<div class="card-body text-secondary">Подходящих блоков нет.</div>')+
-      paging+'</section>';
+      paging(current)+'</section>';
   }
 
   function paint(current) {
@@ -165,7 +188,8 @@ export function createStoragePage(ui) {
     patch('storage-nav',controls(current));
     if(current.error){patch('storage-content',viewportEmpty(current.error));return;}
     if(!current.data)return;
-    const pages={areas:()=>areaList(current.data),area:()=>areaDetails(current.data),volumes:()=>volumeList(current.data),blocks:()=>blockList(current)};
+    const pages={areas:()=>areaList(current.data),area:()=>areaDetails(current.data),trash:()=>trashList(current),
+      volumes:()=>volumeList(current.data),blocks:()=>blockList(current)};
     patch('storage-content',pages[current.kind]());
   }
 
@@ -181,6 +205,12 @@ export function createStoragePage(ui) {
       let result;
       if(current.kind==='areas')result=await get(api+'/areas');
       if(current.kind==='area')result=await get(areaPath(current.detail[1]));
+      if(current.kind==='trash'){
+        const path=areaPath(current.detail[1]), query=new URLSearchParams();
+        if(current.cursors.at(-1))query.set('after',current.cursors.at(-1));
+        const [area,page]=await Promise.all([get(path),get(path+'/trash?'+query)]);
+        result={area,page};
+      }
       if(current.kind==='volumes')result=await get(base+'/volumes');
       if(current.kind==='blocks'){
         const query=new URLSearchParams({limit:'24'});
@@ -208,11 +238,39 @@ export function createStoragePage(ui) {
   async function save(current,path,method,body,message,next){
     const result=await request(path,{method,body});
     if(view===current){
+      if(current.kind==='trash')current.cursors=[''];
       if(next)navigate(next(result));
       else await refresh();
     }
     showToast(message);
     return result;
+  }
+
+  function trashEditor(current,kind,id){
+    const {area,page}=current.data;
+    const path=areaPath(area.id)+'/trash';
+    if(kind==='storage-trash-empty'){
+      showModal('Очистить корзину?', '<p class="mb-0">Все записи корзины области '+esc(area.name)+
+        ' будут удалены без возможности восстановления из корзины.</p>',
+      {action:'Очистить',danger:true,onSave:()=>save(current,path,'DELETE',undefined,'Корзина очищена.')});
+      return;
+    }
+    const item=page.items.find(item=>item.id===id);
+    if(!item)return;
+    const target=path+'/'+segment(id);
+    if(kind==='storage-trash-purge'){
+      showModal('Удалить навсегда?', '<p class="storage-path mb-2">'+esc(item.path)+
+        '</p><p class="mb-0">Восстановить запись из корзины будет невозможно.</p>',
+      {action:'Удалить навсегда',danger:true,onSave:()=>save(current,target,'DELETE',undefined,'Запись удалена из корзины.')});
+      return;
+    }
+    showModal('Восстановить из корзины',
+      label('Путь восстановления',input('storage-restore-path',item.path,'maxlength="4096"'))+
+      '<div class="form-hint">Измените путь, если нужно восстановить запись в другое место той же области.</div>',
+      {action:'Восстановить',onSave:fields=>{
+        const path=fields.get('storage-restore-path');
+        return save(current,target+'/restore','POST',{path:path&&path!==item.path?path:null},'Запись восстановлена.');
+      }});
   }
 
   function areaEditor(current,area){
@@ -309,6 +367,11 @@ export function createStoragePage(ui) {
         case 'storage-member-remove':
           showModal('Отозвать доступ?', '<p class="mb-0">'+esc(nodeName(id))+' потеряет доступ к области '+esc(data.name)+'.</p>',{
             action:'Отозвать',danger:true,onSave:()=>save(current,areaPath(data.id)+'/members/'+segment(id),'DELETE',undefined,'Доступ отозван.')});
+          break;
+        case 'storage-trash-restore':
+        case 'storage-trash-purge':
+        case 'storage-trash-empty':
+          if(current.kind==='trash')trashEditor(current,name,id);
           break;
         case 'storage-volume-create': volumeEditor(current); break;
         case 'storage-volume-edit': {

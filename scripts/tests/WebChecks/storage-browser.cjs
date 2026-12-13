@@ -53,8 +53,33 @@ async function checkStorage(url) {
     await chooseTarget('');
     await page.waitForURL(url + '/storage');
     assert(await page.evaluate(() => window.storageBrowserMarker), 'Changing the target reloaded the app');
+
+    const shellArea = title => page.locator('.storage-grid .card').filter({
+      has: page.getByRole('heading', { name: title, exact: true })
+    });
+    await shellArea('web-browser-trash').getByRole('link', { name: 'Открыть', exact: true }).click();
+    await page.getByRole('link', { name: 'Корзина', exact: true }).click();
+    await page.waitForURL(/\/storage\/area\/[^/]+\/trash$/);
+    await page.getByRole('heading', { name: 'Корзина', exact: true }).waitFor();
+    const trashItem = path => page.locator('.storage-trash-row').filter({ hasText: path });
+    await trashItem('/restore.txt').getByRole('button', { name: 'Восстановить', exact: true }).click();
+    await dialog.getByLabel('Путь восстановления').fill('/recovered.txt');
+    await confirm('Восстановить');
+    await dialog.waitFor({ state: 'hidden' });
+    await trashItem('/restore.txt').waitFor({ state: 'detached' });
+    await page.getByText('Запись восстановлена.', { exact: true }).waitFor();
+    await trashItem('/purge.txt').getByRole('button', { name: 'Удалить навсегда', exact: true }).click();
+    await confirm('Удалить навсегда');
+    await dialog.waitFor({ state: 'hidden' });
+    await trashItem('/purge.txt').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Очистить корзину', exact: true }).click();
+    await confirm('Очистить');
+    await dialog.waitFor({ state: 'hidden' });
+    await page.getByText('Корзина пуста.', { exact: true }).waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Storage trash overflows on mobile');
+    assert(await page.evaluate(() => window.storageBrowserMarker), 'Opening Storage trash reloaded the app');
     assert.deepEqual(errors, []);
-    console.log('PASS: Storage area creation and deletion, scoped volumes, real block details and mobile layout.');
+    console.log('PASS: Storage areas, scoped volumes, real block details, trash actions and mobile layout.');
   } finally {
     await browser.close();
   }

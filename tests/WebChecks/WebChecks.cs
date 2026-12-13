@@ -190,6 +190,7 @@ static class WebChecks
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         const string sensorApi = "/api/storage/system/dev/cluster/sensors/";
         const string sensorDirectory = "/dev/cluster/sensors";
+        var generalTrash = "/api/storage/areas/" + StorageMetadata.General + "/trash";
         try
         {
             Assert((await client.GetAsync("/api/state")).StatusCode==HttpStatusCode.Unauthorized,"Web authentication bypassed");
@@ -203,6 +204,12 @@ static class WebChecks
                 unauthenticatedStorage.Headers.Authorization = new AuthenticationHeaderValue("Basic", "invalid");
                 Assert((await client.SendAsync(unauthenticatedStorage)).StatusCode == HttpStatusCode.Unauthorized,
                     "Storage inventory bypassed web authentication");
+            }
+            using (var unauthenticatedTrash = new HttpRequestMessage(HttpMethod.Get, generalTrash))
+            {
+                unauthenticatedTrash.Headers.Authorization = new AuthenticationHeaderValue("Basic", "invalid");
+                Assert((await client.SendAsync(unauthenticatedTrash)).StatusCode == HttpStatusCode.Unauthorized,
+                    "Storage trash bypassed authentication");
             }
             using (var unauthenticatedSensor = new HttpRequestMessage(HttpMethod.Get, sensorApi + self))
             {
@@ -317,9 +324,12 @@ static class WebChecks
             Assert((await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup })).StatusCode == HttpStatusCode.Forbidden, "Group API bypassed CSRF");
             Assert((await client.PostAsJsonAsync("/api/storage/areas", new { name = "web-check" })).StatusCode == HttpStatusCode.Forbidden,
                 "Storage mutation bypassed CSRF");
+            Assert((await client.DeleteAsync(generalTrash)).StatusCode == HttpStatusCode.Forbidden,
+                "Emptying Storage trash bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
             foreach (var page in new[] { "/", "/nodes", "/nodes/" + self, "/routes", "/map", "/proxy", "/proxy/groups", "/forwards",
-                "/settings", "/storage", "/storage/area/" + StorageMetadata.General, "/node/" + self + "/overview",
+                "/settings", "/storage", "/storage/area/" + StorageMetadata.General,
+                "/storage/area/" + StorageMetadata.General + "/trash", "/node/" + self + "/overview",
                 "/node/" + self + "/proxy/groups", "/node/" + self + "/storage/blocks" })
                 Assert((await client.GetByteArrayAsync(page)).SequenceEqual(expectedHtml), "The ACP shell is unavailable at " + page);
             foreach (var asset in WebBundle.AcpAssets)
@@ -329,6 +339,7 @@ static class WebChecks
                 Assert(response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType == type, "Missing ACP asset " + asset);
             }
             await CheckStorageHttp(folder, storage, client, self);
+            await CheckStorageTrashHttp(storage, client);
             var proxyState = await client.GetFromJsonAsync<JsonElement>("/api/proxy");
             var clusterProxy = await client.GetFromJsonAsync<JsonElement>(proxyGroups);
             Assert(clusterProxy.GetProperty("status").ValueKind == JsonValueKind.Null &&
@@ -443,8 +454,12 @@ static class WebChecks
             Assert(await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) is null,"SSE retained access after web credential configuration changed");
             if(args.Contains("--serve"))
             {
+                storage.UseFiles(files => files.CreateArea("web-browser-trash", "balanced"), default);
+                foreach (var path in new[] { "/restore.txt", "/purge.txt", "/empty.txt" })
+                    await PutInTrash(storage, "web-browser-trash", path);
                 panel.SubmitNodeOperation = async (operation, token) =>
                 {
+                    if (operation.Kind == WebStorage.Operation) return await storageOperations.Submit(operation, token);
                     if (operation.Target == self) return await ApplyNodeEdit(db, operation);
                     using var target = new Store(Path.Combine(folder, operation.Target + ".db"));
                     target.Set("self", operation.Target);
@@ -536,6 +551,54 @@ static class WebChecks
         var remote = await client.GetAsync("/api/storage/nodes/bbbbbbbbbbbbbbbb/volumes");
         Assert(!remote.IsSuccessStatusCode, "Remote storage read silently returned local data without a coordinator");
         Console.WriteLine("PASS: authenticated Storage areas, volumes, policies and real block placement through ACP HTTP.");
+    }
+
+    static async Task PutInTrash(StorageControl storage, string area, string path)
+    {
+        using var content = new MemoryStream("PNT Storage trash fixture"u8.ToArray());
+        await storage.UseFilesAsync(files => files.Write(area, path, content, null, default), default);
+        storage.UseFiles(files => { files.Remove(area, path, recursive: false); return true; }, default);
+    }
+
+    static async Task CheckStorageTrashHttp(StorageControl storage, HttpClient client)
+    {
+        var area = storage.UseFiles(files => files.CreateArea("web-trash", "balanced"), default);
+        var path = "/api/storage/areas/" + area.Id + "/trash";
+        var system = "/api/storage/areas/" + StorageMetadata.SystemArea + "/trash";
+        Assert((await client.GetAsync(system)).StatusCode == HttpStatusCode.Forbidden &&
+            (await client.DeleteAsync(system)).StatusCode == HttpStatusCode.Forbidden, "ACP enabled trash for system");
+        Assert((await client.GetAsync(path + "?after=invalid")).StatusCode == HttpStatusCode.BadRequest, "ACP accepted invalid trash cursor");
+
+        await PutInTrash(storage, area.Name, "/restore.txt");
+        await PutInTrash(storage, area.Name, "/purge.txt");
+        var first = await client.GetFromJsonAsync<JsonElement>(path + "?limit=1");
+        var next = first.GetProperty("next").GetString();
+        Assert(!string.IsNullOrEmpty(next), "ACP trash did not return the next page");
+        var second = await client.GetFromJsonAsync<JsonElement>(path + "?limit=1&after=" + Uri.EscapeDataString(next!));
+        var items = new[] { first.GetProperty("items")[0], second.GetProperty("items")[0] };
+        var restore = items.Single(item => item.GetProperty("path").GetString() == "/restore.txt");
+        Assert(restore.GetProperty("deletedAt").GetInt64() > 0 && restore.GetProperty("size").GetInt64() > 0 &&
+            !restore.TryGetProperty("windowsOwner", out _), "ACP trash returned wrong metadata");
+        var restorePath = path + "/" + restore.GetProperty("id").GetGuid() + "/restore";
+        using var conflictContent = new MemoryStream("existing file"u8.ToArray());
+        await storage.UseFilesAsync(files => files.Write(area.Name, "/restore.txt", conflictContent, null, default), default);
+        using (var conflict = await client.PostAsJsonAsync(restorePath, new { path = (string?)null }))
+            Assert(!conflict.IsSuccessStatusCode, "ACP trash restore overwrote an existing file");
+        using (var response = await client.PostAsJsonAsync(restorePath, new { path = "/recovered.txt" }))
+            Assert(response.IsSuccessStatusCode, "ACP trash restore failed: " + await response.Content.ReadAsStringAsync());
+        Assert(storage.UseFiles(files => files.Stat(area.Name, "/recovered.txt").Entry.Name, default) == "recovered.txt",
+            "ACP restore didn't recreate the file at the requested path");
+        var purge = items.Single(item => item.GetProperty("path").GetString() == "/purge.txt");
+        using (var response = await client.DeleteAsync(path + "/" + purge.GetProperty("id").GetGuid()))
+            Assert(response.IsSuccessStatusCode, "ACP couldn't permanently remove a trash entry");
+        await PutInTrash(storage, area.Name, "/empty.txt");
+        using (var response = await client.DeleteAsync(path))
+            Assert(response.IsSuccessStatusCode &&
+                (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("removed").GetInt32() == 1,
+                "ACP didn't empty the trash or previously purged entries remained");
+        var empty = await client.GetFromJsonAsync<JsonElement>(path);
+        Assert(empty.GetProperty("items").GetArrayLength() == 0, "ACP still lists removed trash entries");
+        Console.WriteLine("PASS: authenticated, paginated ACP trash list, restore with a new path, purge and empty.");
     }
 
     static void CheckWebBundleProfile(string folder)

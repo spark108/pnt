@@ -20,6 +20,7 @@ internal sealed class WebStorage(Store db, StorageControl? storage,
     sealed record BalanceSettings(string? Mode);
     sealed record ReserveSettings(int? Percent);
     sealed record ScrubSettings(Guid? Volume);
+    sealed record TrashRestoreSettings(string? Path);
 
     internal static string ClusterTarget(Store db, string self) =>
         CoordinatorPartitionSettings.LocalView(db)?.Observation.Candidate ??
@@ -27,9 +28,9 @@ internal sealed class WebStorage(Store db, StorageControl? storage,
 
     internal static bool IsClusterMutation(JsonElement? payload) =>
         payload?.Deserialize<WebStorageMutation>(App.Json)?.Kind is "area-create" or "area-policy" or "area-remove" or
-            "member-admit" or "member-revoke";
+            "member-admit" or "member-revoke" or "trash-restore" or "trash-purge" or "trash-empty";
 
-    internal static bool IsClusterRead(WebStorageRead read) => read.Kind is "area" or "areas";
+    internal static bool IsClusterRead(WebStorageRead read) => read.Kind is "area" or "areas" or "trash";
 
     internal void Map(WebApplication server)
     {
@@ -44,6 +45,15 @@ internal sealed class WebStorage(Store db, StorageControl? storage,
         api.MapDelete("/areas/{area:guid}", (Guid area, CancellationToken token) => Change(null, new("area-remove", Area: area), token));
         api.MapPut("/areas/{area:guid}/members/{id}", (Guid area, string id, CancellationToken token) => SetMember(area, id, true, token));
         api.MapDelete("/areas/{area:guid}/members/{id}", (Guid area, string id, CancellationToken token) => SetMember(area, id, false, token));
+        var trash = api.MapGroup("/areas/{area:guid}/trash");
+        trash.MapGet("", (Guid area, string? after, int? limit, CancellationToken token) =>
+            Read(null, new("trash", Area: area, After: after, Limit: limit ?? 24), token));
+        trash.MapPost("/{id:guid}/restore", (Guid area, Guid id, TrashRestoreSettings input, CancellationToken token) =>
+            Change(null, new("trash-restore", Area: area, Path: input.Path, TrashItem: id), token));
+        trash.MapDelete("/{id:guid}", (Guid area, Guid id, CancellationToken token) =>
+            Change(null, new("trash-purge", Area: area, TrashItem: id), token));
+        trash.MapDelete("", (Guid area, CancellationToken token) =>
+            Change(null, new("trash-empty", Area: area), token));
 
         var node = api.MapGroup("/nodes/{id}");
         node.MapGet("/volumes", (string id, CancellationToken token) => Read(id, new("volumes"), token));
@@ -122,6 +132,8 @@ internal sealed class WebStorage(Store db, StorageControl? storage,
         catch (UnauthorizedAccessException error)
         { return Results.Json(new { error = error.Message }, statusCode: 403); }
         catch (StorageAuditReadOnlyException error)
+        { return Results.Conflict(new { error = error.Message }); }
+        catch (StoragePathOccupiedException error)
         { return Results.Conflict(new { error = error.Message }); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         { return Results.Json(new { error = "Истекло время ожидания ответа PNT Storage." }, statusCode: 503); }
