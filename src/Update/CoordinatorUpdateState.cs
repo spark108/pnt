@@ -20,19 +20,25 @@ internal static class CoordinatorUpdateState
     internal static CoordinatorUpdateOperation? Load(Store db)
     {
         if (Read(db.Get(Key)) is not { } request) return null;
-        return Effective(request, CoordinatorRolloutState.Load(db));
+        var revision = request is { PrepareOnly: true, Phase: Requested }
+            ? CoordinatorState.Load(db)?.Configuration.Revision : null;
+        return Effective(request, CoordinatorRolloutState.Load(db), revision);
     }
 
     internal static bool Terminal(string phase) => phase is Prepared or UpToDate or Aborted or
         CoordinatorRolloutState.Ready or CoordinatorRolloutState.AuditAdministrator;
 
-    internal static bool BlocksClusterChanges(Store db) => Load(db) is { Phase: var phase } &&
+    internal static bool BlocksClusterChanges(Store db) => Load(db) is { Phase: var phase } operation &&
+        operation is not { PrepareOnly: true, Phase: Requested } &&
         (!Terminal(phase) || phase == CoordinatorRolloutState.AuditAdministrator);
 
-    static CoordinatorUpdateOperation Effective(CoordinatorUpdateOperation request, CoordinatorRolloutPlan? plan)
+    static CoordinatorUpdateOperation Effective(CoordinatorUpdateOperation request, CoordinatorRolloutPlan? plan, Guid? revision)
     {
-        if (plan?.Id != request.Id) return request;
-        return request with { Phase = plan.Phase == Aborted ? Aborted : request.Phase == Aborting ? Aborting : plan.Phase };
+        if (plan?.Id == request.Id)
+            return request with { Phase = plan.Phase == Aborted ? Aborted : request.Phase == Aborting ? Aborting : plan.Phase };
+        // A kit-only request never enters audit. Once its configuration is superseded, it must not occupy the queue.
+        return request is { PrepareOnly: true, Phase: Requested } && request.Revision != revision
+            ? request with { Phase = Aborted } : request;
     }
 
     internal static CoordinatorUpdateOperation Accept(Store db, string local, Guid revision, Guid request, string requester,
@@ -54,7 +60,7 @@ internal static class CoordinatorUpdateState
                 throw new InvalidOperationException("Координатор PNT ещё не принял сохранённый план обновления.");
             if (previous is not null)
             {
-                var current = Effective(previous, rollout);
+                var current = Effective(previous, rollout, configuration.Revision);
                 if (previous.Id == request)
                 {
                     if (previous.RequestedBy != requester || previous.PrepareOnly != prepareOnly)
@@ -92,7 +98,7 @@ internal static class CoordinatorUpdateState
             var plan = CoordinatorRolloutState.Load(db);
             if (!HandoffImported(authority, request, plan))
                 throw new InvalidOperationException("Координатор PNT ещё не принял сохранённый план обновления.");
-            var current = Effective(request, plan);
+            var current = Effective(request, plan, revision);
             if (Terminal(current.Phase) || current.Phase == Aborting) return false;
             if (plan?.Id == request.Id)
             {

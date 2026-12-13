@@ -217,7 +217,7 @@ internal sealed class CoordinatorUpdateControl(Store db, X509Certificate2 identi
             _ => authority.Mode
         };
         var history = CoordinatorRolloutRuntime.History(db);
-        return new CoordinatorUpdateView(mode, authority.Coordinator, null, null, SnapshotDetail(db, operation), operation,
+        return new CoordinatorUpdateView(mode, authority.Coordinator, null, null, SnapshotDetail(db, operation, authority.Revision), operation,
             plan?.Release ?? artifacts?.Release ?? (operation is null ? null : CoordinatorRolloutState.PinnedRelease(db, operation.Id)),
             packages, details, LastPrepare: Success(history.LastPrepared), LastUpdate: Success(history.LastUpdated),
             Errors: history.Errors.Select(error => new CoordinatorUpdateError(error.Operation, error.At,
@@ -227,8 +227,12 @@ internal sealed class CoordinatorUpdateControl(Store db, X509Certificate2 identi
     static CoordinatorUpdateSuccess? Success(CoordinatorUpdateMilestone? value) =>
         value is null ? null : new CoordinatorUpdateSuccess(value.Operation, value.Release, value.At);
 
-    static string? SnapshotDetail(Store db, CoordinatorUpdateOperation? operation) =>
-        CoordinatorRolloutRuntime.Progress(db) is { } progress && progress.Operation == operation?.Id ? progress.Detail : null;
+    static string? SnapshotDetail(Store db, CoordinatorUpdateOperation? operation, Guid revision)
+    {
+        if (operation is { PrepareOnly: true, Phase: CoordinatorUpdateState.Aborted } && operation.Revision != revision)
+            return "Подготовка комплектов для прежней ревизии кластера прекращена.";
+        return CoordinatorRolloutRuntime.Progress(db) is { } progress && progress.Operation == operation?.Id ? progress.Detail : null;
+    }
 
     static string? FormatVersion(string? version, string? revision) => version is null ? revision :
         revision is null || version.Contains('+') ? version : $"{version}+{revision}";

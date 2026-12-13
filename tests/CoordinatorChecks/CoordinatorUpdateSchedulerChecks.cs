@@ -4,6 +4,44 @@ namespace Pnt;
 
 static partial class CoordinatorChecks
 {
+    static async Task CheckPrepareClusterChanges(string directory)
+    {
+        using var leader = Certificate.Load(Path.Combine(directory, "prepare-cluster-leader.pfx"));
+        using var first = Certificate.Load(Path.Combine(directory, "prepare-cluster-first.pfx"));
+        using var second = Certificate.Load(Path.Combine(directory, "prepare-cluster-second.pfx"));
+        var leaderId = Certificate.Id(leader);
+        using var db = Create(Path.Combine(directory, "prepare-cluster.db"), leader, [leader, first, second]);
+        var audit = CoordinatorState.Bootstrap(db, leader, Release);
+        CoordinatorState.Activate(db);
+        var ready = CoordinatorState.Complete(db, leader, audit.Configuration.Revision).Configuration;
+        var preparation = CoordinatorUpdateState.Accept(db, leaderId, ready.Revision, Guid.NewGuid(), leaderId, prepareOnly: true);
+        var release = new string('a', 40);
+        CoordinatorRolloutState.PinRelease(db, leaderId, ready.Revision, preparation.Id, release);
+        Require(!CoordinatorUpdateState.BlocksClusterChanges(db) && CoordinatorUpdateControl.Snapshot(db, ready).Mode == CoordinatorState.Ready,
+            "Preparing release kits applied rollout restrictions");
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var runtime = new CoordinatorRolloutRuntime(db, leader);
+        var work = runtime.WorkUntilCanceled(preparation.Id, (pass, _) => Task.Delay(Timeout.InfiniteTimeSpan, pass), timeout.Token);
+        var ordered = ready.Members.OrderByDescending(member => member.Priority).ToArray();
+        var changed = CoordinatorState.Place(db, leader, ready.Revision, ordered[2].Node, ordered[0].Node, ordered[1].Node).Configuration;
+        await work.WaitAsync(timeout.Token);
+
+        var snapshot = CoordinatorUpdateControl.Snapshot(db, changed);
+        Require(changed.Revision != ready.Revision && snapshot.Operation?.Phase == CoordinatorUpdateState.Aborted &&
+            snapshot.Mode == CoordinatorState.Ready && !CoordinatorUpdateState.BlocksClusterChanges(db),
+            "Changing the roster left an obsolete preparation waiting in the update queue");
+        Reject<InvalidOperationException>(() => CoordinatorUpdateState.FinishPreparation(db, leaderId, preparation, release, upToDate: false),
+            "An obsolete preparation published success under the previous revision");
+        var start = CoordinatorUpdateState.Accept(db, leaderId, changed.Revision, Guid.NewGuid(), leaderId,
+            expectedOperation: preparation.Id);
+        Require(start.Id != preparation.Id && !start.PrepareOnly && CoordinatorUpdateState.BlocksClusterChanges(db),
+            "An obsolete preparation blocked a new rollout, or the actual rollout did not protect the cluster");
+        Reject<InvalidOperationException>(() => CoordinatorState.Place(db, leader, changed.Revision,
+            ordered[1].Node, ordered[0].Node, ordered[2].Node), "A real update allowed the roster to change");
+        Console.WriteLine("PASS: kit preparation allows cluster changes and a superseded preparation releases the update queue");
+    }
+
     static async Task CheckLocalPreparationLifetime(string directory)
     {
         using var leader = Certificate.Load(Path.Combine(directory, "preparation-lifetime.pfx"));

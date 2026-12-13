@@ -44,7 +44,9 @@ Interactive local installation and updates on Debian and Windows show progress a
 
 `pnt update` and `pnt update status` show the cluster state, package availability in PNT Storage, node progress, current package and node errors, and the last successful operations. `pnt update logs` shows the coordinator's saved error log with timestamps and operation IDs. `pnt update check` compares the installed and available versions. The `pnt update --check` alias performs the same check.
 
-`pnt update prepare` builds and publishes packages without starting a rollout. `pnt update start` checks for a release, uses compatible packages already in PNT Storage and schedules sequential installation after every participant confirms preparation. A repeated `start` reports the active rollout. `pnt update abort` cancels the operation before installation starts. After manually restoring a skipped node, run `pnt update resolve <node>` on the coordinator. See the [update plan](updates/PNT_UPDATE_PLAN.md) for recovery details.
+`pnt update prepare` builds and publishes packages while cluster operations continue. If the coordinator configuration revision changes, the pending preparation ends and the coordinator can accept a new preparation or update request. Published packages remain in PNT Storage.
+
+`pnt update start` checks for a release, uses compatible packages already in PNT Storage and schedules sequential installation after every participant confirms preparation. The active rollout blocks conflicting cluster configuration changes. A repeated `start` reports the active rollout. `pnt update abort` cancels the operation before installation starts. After manually restoring a skipped node, run `pnt update resolve <node>` on the coordinator. See the [update plan](updates/PNT_UPDATE_PLAN.md) for recovery details.
 
 ### Remote Debian installation
 
