@@ -177,6 +177,11 @@ internal static class CoordinatorRelease
         using (var metadata = new StreamReader(entries["revision"].Open()))
             if (metadata.ReadToEnd().Trim() != revision)
                 throw new InvalidDataException("Ревизия комплекта Windows PNT не совпала.");
+        if (entries.TryGetValue(WebBundle.Archive, out var web))
+        {
+            using var content = web.Open();
+            ReleaseKit.VerifyWeb(content, web.Length);
+        }
         using var executable = entries["pnt.exe"].Open();
         VerifyWindowsExecutable(executable, entries["pnt.exe"].Length, revision, target, token);
     }
@@ -400,7 +405,9 @@ internal static class CoordinatorRelease
             if (!result.EndsWith("+" + revision, StringComparison.Ordinal))
                 throw new InvalidDataException("Собранный бинарник PNT не соответствует точной ревизии.");
             var staged = Path.Combine(work.FullName, IsLinux(target) ? "release.tar.gz" : "release.zip");
-            ComponentRelease.Pack(staged, revision, target, binary, source, Path.Combine(work.FullName, "apt"));
+            // The checked-out revision owns the format and asset list of its release kit.
+            await Run(binary, ["_release-kit", "pack", staged, revision, target, binary, source,
+                Path.Combine(work.FullName, "apt")], source, budget.Token);
             var digest = await Verify(staged, revision, target, budget.Token);
             File.Move(staged, destination);
             return (destination, digest);

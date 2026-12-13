@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -55,6 +56,7 @@ static class WebChecks
         using var cert=Certificate.Load(Path.Combine(folder,"node.pfx"));
         using var db=new Store(Path.Combine(folder,"pnt.db"));var self=Certificate.Id(cert);db.Set("self",self);db.Set("cluster","test");
         CheckLegacySystemCatalog(folder, self);
+        CheckWebBundleProfile(folder);
         using(var tiles=new TileHandler())
         using(var tileHttp=new HttpClient(tiles))
         using(var imagery=new NasaImagery(tileHttp))
@@ -435,6 +437,46 @@ static class WebChecks
             Console.WriteLine("PASS: geolocation, web auth/CSRF, local Cesium assets, SSE live ping and proxy rule management.");
         }
         finally{await panel.Stop();}
+    }
+
+    static void CheckWebBundleProfile(string folder)
+    {
+        var legacy = Directory.CreateDirectory(Path.Combine(folder, "legacy-web-profile")).FullName;
+        Directory.CreateDirectory(Path.Combine(legacy, "proxy"));
+        var index = Path.Combine(legacy, "index.html");
+        File.WriteAllText(index, "<title>Legacy PNT</title>");
+        foreach (var name in new[] { "proxy/index.html", "proxy/proxy.css", "proxy/proxy.js", "geography.json" })
+            File.WriteAllText(Path.Combine(legacy, name), "fixture");
+        using (var cesium = ZipFile.Open(Path.Combine(legacy, "cesium.zip"), ZipArchiveMode.Create))
+        using (var script = new StreamWriter(cesium.CreateEntry("Cesium.js").Open()))
+            script.Write("fixture");
+
+        using var packed = WebBundle.Pack(legacy)!;
+        Assert(WebBundle.Read(packed).Files.ContainsKey("proxy/proxy.js"), "A genuine legacy web bundle was rejected.");
+
+        var acpIndex = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "web", "index.html"));
+        File.WriteAllText(index, acpIndex);
+        RejectMissingAcp(() => { using var bundle = WebBundle.Pack(legacy); });
+
+        // Reproduce a previous-version packer shipping the new index with only the old assets.
+        using var invalid = new MemoryStream();
+        invalid.Write(packed.ToArray());
+        invalid.Position = 0;
+        using (var zip = new ZipArchive(invalid, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            zip.GetEntry("index.html")!.Delete();
+            using var replacement = new StreamWriter(zip.CreateEntry("index.html").Open());
+            replacement.Write(acpIndex);
+        }
+        invalid.Position = 0;
+        RejectMissingAcp(() => WebBundle.Read(invalid));
+
+        static void RejectMissingAcp(Action operation)
+        {
+            try { operation(); }
+            catch (InvalidDataException error) when (error.Message.Contains("Tabler ACP", StringComparison.Ordinal)) { return; }
+            throw new Exception("An ACP index with missing assets was accepted.");
+        }
     }
 
     static async Task CheckNodeEdits(string folder, Store db, WebPanel panel, HttpClient client, string self)

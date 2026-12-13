@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text;
 using Microsoft.AspNetCore.Http;
 
 namespace Pnt;
@@ -34,6 +35,13 @@ internal static class WebBundle
                     var entry = zip.CreateEntry(name, CompressionLevel.Fastest);
                     entry.LastWriteTime = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
                     using var source = File.OpenRead(path);
+                    if (name == "index.html" && panel == LegacyProxy)
+                    {
+                        var html = new byte[(int)source.Length];
+                        source.ReadExactly(html);
+                        EnsureLegacyIndex(html);
+                        source.Position = 0;
+                    }
                     using var target = entry.Open();
                     source.CopyTo(target);
                 }
@@ -54,6 +62,7 @@ internal static class WebBundle
         if (SharedNames.Any(name => !files.ContainsKey(name)) || (!completeAcp && !completeLegacy) ||
             files.Values.Any(data => data.Length == 0))
             throw new InvalidDataException("Комплект веб-панели неполный.");
+        if (completeLegacy) EnsureLegacyIndex(files["index.html"]);
         using var cesium = new MemoryStream(files["cesium.zip"], writable: false);
         var globe = ReadZip(cesium, PortableAssetPath, 96 * 1024 * 1024);
         if (!globe.ContainsKey("Cesium.js")) throw new InvalidDataException("Комплект Cesium неполный.");
@@ -61,6 +70,13 @@ internal static class WebBundle
         if (completeAcp)
             foreach (var name in LegacyProxy) files.Remove(name);
         return (files, globe);
+    }
+
+    static void EnsureLegacyIndex(byte[] index)
+    {
+        var html = Encoding.UTF8.GetString(index);
+        if (Acp.Any(name => html.Contains("/assets/" + name, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("В комплекте веб-панели отсутствуют ресурсы Tabler ACP, указанные в index.html.");
     }
 
     static bool PortableAssetPath(string name)

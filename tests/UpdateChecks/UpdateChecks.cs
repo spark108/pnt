@@ -222,7 +222,56 @@ static class UpdateChecks
             "A corrupt mirror kit did not fall back to GitHub.");
         Assert(sources.Requests.All(uri => uri.AbsolutePath.Contains($"pnt-kit-{revision}/pnt-{target}.tar.gz")), "Wrong release asset name.");
         Assert(File.ReadAllBytes(download).SequenceEqual(bytes), "Downloaded archive differs from the verified one.");
+        CheckPackagedWeb(directory, checkout, kit, binary, apt, revision, target);
         Console.WriteLine("PASS: complete kit, platform and revision checks, coordinator cache publication, link rejection, checksum and mirror fallback.");
+    }
+
+    static void CheckPackagedWeb(string directory, string checkout, string plainKit, string binary, string apt,
+        string revision, string target)
+    {
+        var web = Directory.CreateDirectory(Path.Combine(checkout, "web")).FullName;
+        File.WriteAllText(Path.Combine(web, "index.html"), """<script type="module" src="/assets/acp.js"></script>""");
+        foreach (var name in new[] { "acp.css", "acp.js", "acp-globe.js", "tabler.min.css", "tabler.min.js", "geography.json" })
+            File.WriteAllText(Path.Combine(web, name), "fixture");
+        using (var cesium = ZipFile.Open(Path.Combine(web, "cesium.zip"), ZipArchiveMode.Create))
+        using (var writer = new StreamWriter(cesium.CreateEntry("Cesium.js").Open()))
+            writer.Write("fixture");
+
+        var kitWithWeb = Path.Combine(directory, "kit-with-web.tar.gz");
+        ComponentRelease.Pack(kitWithWeb, revision, target, binary, checkout, apt);
+        Assert(ReleaseKit.InspectLinux(kitWithWeb, target, revision, requireTarget: true).Complete,
+            "The Debian verifier rejected a complete release containing the modern ACP.");
+
+        var badKit = Path.Combine(directory, "kit-with-invalid-web.tar.gz");
+        using (var original = File.OpenRead(plainKit))
+        using (var decompressed = new GZipStream(original, CompressionMode.Decompress))
+        using (var reader = new TarReader(decompressed))
+        using (var output = File.Create(badKit))
+        using (var compressed = new GZipStream(output, CompressionMode.Compress))
+        using (var writer = new TarWriter(compressed))
+        {
+            while (reader.GetNextEntry(copyData: true) is { } entry) writer.WriteEntry(entry);
+            using var invalid = new MemoryStream("incomplete zip"u8.ToArray());
+            writer.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, WebBundle.Archive) { DataStream = invalid });
+        }
+        Reject(() => ReleaseKit.InspectLinux(badKit, target, revision), "A Debian kit with a broken nested web bundle was accepted.");
+
+        var badWindows = Path.Combine(directory, "kit-with-invalid-web.zip");
+        using (var zip = ZipFile.Open(badWindows, ZipArchiveMode.Create))
+        {
+            foreach (var name in new[] { "pnt.exe", "pnt.bat", "deploy/pnt.ps1", "deploy/access.ps1", "deploy/operation-ui.ps1", "revision", WebBundle.Archive })
+            {
+                using var writer = new StreamWriter(zip.CreateEntry(name).Open());
+                writer.Write(name == "revision" ? revision : "fixture");
+            }
+        }
+        try { CoordinatorRelease.Verify(badWindows, revision, "win-x64", CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (InvalidDataException error) when (error.Message.StartsWith("Некорректный комплект веб-панели PNT.", StringComparison.Ordinal))
+        {
+            Console.WriteLine("PASS: Linux and Windows release verification checks nested ACP web.zip, while older web-less releases remain usable.");
+            return;
+        }
+        throw new Exception("The Windows verifier failed to reject a broken nested web bundle.");
     }
 
     static void Reject(Action inspect, string message)

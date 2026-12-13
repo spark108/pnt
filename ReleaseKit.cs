@@ -50,6 +50,7 @@ static class ReleaseKit
                 if (elf[..6].SequenceEqual("\u007fELF\u0002\u0001"u8))
                     architecture = (elf[18], elf[19]) switch { (62, 0) => "x64", (183, 0) => "arm64", _ => null };
             }
+            if (name == WebBundle.Archive) VerifyWeb(entry.DataStream!, entry.Length);
         }
         if (!Required.All(entries.Contains) || architecture is null || revision is not { Length: 40 } ||
             !revision.All(Uri.IsHexDigit) || expectedRevision is not null && revision != expectedRevision)
@@ -59,6 +60,23 @@ static class ReleaseKit
             ((target ?? expectedTarget) is { } platform && !platform.StartsWith("linux-" + architecture + "-", StringComparison.Ordinal)))
             throw new InvalidDataException("Комплект PNT не соответствует платформе целевого сервера.");
         return (revision, entries.Contains("apt/complete") && entries.Any(name => name.EndsWith(".deb", StringComparison.Ordinal)));
+    }
+
+    internal static void VerifyWeb(Stream input, long length)
+    {
+        if (length is <= 0 or > WebBundle.Maximum)
+            throw new InvalidDataException("Недопустимый размер комплекта веб-панели PNT.");
+        try
+        {
+            var bytes = new byte[(int)length];
+            input.ReadExactly(bytes);
+            if (input.ReadByte() != -1)
+                throw new InvalidDataException("Длина архива не совпала.");
+            using var web = new MemoryStream(bytes, writable: false);
+            WebBundle.Read(web);
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException)
+        { throw new InvalidDataException("Некорректный комплект веб-панели PNT. " + error.Message, error); }
     }
 
     internal static async Task DownloadLinux(HttpClient http, string revision, string target, string destination,

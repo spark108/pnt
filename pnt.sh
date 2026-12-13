@@ -573,11 +573,12 @@ build_remote_kit() (
     [ "$(as_invoker git -C "$sources" rev-parse HEAD)" = "$revision" ] || exit 1
     SCRIPT_DIR=$sources
     if [ "$(invoker)" != root ]; then chown "$(invoker)" "$TEMP_DIR"; fi
-    publish_source || exit 1
+    publish_source "$revision" || exit 1
     dependencies=$TEMP_DIR/runtime-kit
     install -d -m 755 "$dependencies"
     download_kit_dependencies "$dependencies" || exit 1
-    "$BIN" _release-kit pack "$archive" "$revision" "$target" "$TEMP_DIR/build/pnt" "$sources" "$dependencies/apt" || exit 1
+    candidate=$TEMP_DIR/build/pnt
+    as_invoker "$candidate" _release-kit pack "$archive" "$revision" "$target" "$candidate" "$sources" "$dependencies/apt" || exit 1
     "$BIN" _release-kit verify-complete "$archive" "$target" "$revision" || exit 1
     name="pnt-release-$revision-$target-offline"
     "$BIN" cache publish "$name" "$archive" || exit 1
