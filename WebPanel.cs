@@ -25,6 +25,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     internal const string NodeLocationOperation = "node-location";
     internal int ListeningPort {get;private set;}
     internal WebAssets? Assets { get; set; }
+    internal StorageControl? Storage { get; set; }
+    internal RouteTransport? Routing { get; set; }
     internal Func<CoordinatorNodeOperation, CancellationToken, Task<JsonElement?>>? SubmitNodeOperation { get; set; }
     internal Func<string, CancellationToken, Task<byte[]>>? ReadSensorFile { get; set; }
     readonly SemaphoreSlim gate = new(1, 1);
@@ -95,17 +97,19 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         }
         const string html = "text/html; charset=utf-8";
         foreach (var route in new[] { "/", "/nodes", "/nodes/{id}", "/routes", "/routes/{id}", "/map", "/map/{id}",
-            "/proxy/rules", "/proxy/groups", "/forwards" })
+            "/settings", "/proxy/rules", "/proxy/groups", "/forwards", "/storage/{**detail}",
+            "/node/{id}/overview", "/node/{id}/proxy/{**detail}", "/node/{id}/forwards", "/node/{id}/storage/{**detail}" })
             MapAsset(route, "index.html", html);
         MapAsset("/proxy", "proxy/index.html", html, fallbackPath: "index.html");
-        foreach (var file in new[] { "acp.css", "acp.js", "acp-globe.js", "tabler.min.css", "tabler.min.js" })
+        foreach (var file in WebBundle.AcpAssets)
         {
             var path = "assets/" + file;
             MapAsset("/" + path, path, WebAssets.CesiumType(file));
         }
         MapAsset("/assets/proxy.css", "assets/proxy.css", "text/css; charset=utf-8");
         MapAsset("/assets/proxy.js", "assets/proxy.js", "text/javascript; charset=utf-8");
-        server.MapGet("/api/proxy", (CancellationToken token) => ProxyState(token));
+        server.MapGet("/api/proxy", (string? target, CancellationToken token) => ProxyState(target, token));
+        server.MapGet("/api/proxy/groups", () => Results.Json(ProxySnapshot(db.Self(), null)));
         server.MapPost("/api/proxy/groups", (WebProxyGroup input, HttpContext context) =>
             ChangeProxyGroup(new(ProxyControl.Local, Name: input.Name, Command: "group-create"), context.RequestAborted));
         server.MapDelete("/api/proxy/groups", (string group, HttpContext context) =>
@@ -125,17 +129,17 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
                 "down" => ChangeProxyGroup(new(ProxyControl.Local, Name: group, Target: input.Target, Via: input.Exit, Command: "group-node-down"), context.RequestAborted),
                 _ => Task.FromResult(Results.BadRequest(new { error = "Выберите направление изменения приоритета." }))
             });
-        server.MapPost("/api/proxy/rules", (WebProxyRule rule, HttpContext context) => ChangeProxyRule("add", rule, context.RequestAborted));
-        server.MapDelete("/api/proxy/rules", (string destination, string exit, string? group, HttpContext context) =>
-            ChangeProxyRule("remove", new(destination, exit, group), context.RequestAborted));
-        server.MapPost("/api/proxy/rules/priority/{direction}", (string direction, WebProxyRule rule, HttpContext context) => direction switch
+        server.MapPost("/api/proxy/rules", (WebProxyRule rule, string? target, HttpContext context) => ChangeProxyRule("add", rule, target, context.RequestAborted));
+        server.MapDelete("/api/proxy/rules", (string destination, string exit, string? group, string? target, HttpContext context) =>
+            ChangeProxyRule("remove", new(destination, exit, group), target, context.RequestAborted));
+        server.MapPost("/api/proxy/rules/priority/{direction}", (string direction, WebProxyRule rule, string? target, HttpContext context) => direction switch
         {
-            "up" => ChangeProxyRule("priority-up", rule, context.RequestAborted),
-            "down" => ChangeProxyRule("priority-down", rule, context.RequestAborted),
+            "up" => ChangeProxyRule("priority-up", rule, target, context.RequestAborted),
+            "down" => ChangeProxyRule("priority-down", rule, target, context.RequestAborted),
             _ => Task.FromResult(Results.BadRequest(new { error = "Выберите направление изменения приоритета." }))
         });
-        server.MapPut("/api/proxy/enabled", (WebProxyEnabled input, HttpContext context) => input.Enabled is { } enabled
-            ? ChangeProxy(new Message(ProxyControl.Local, Command: enabled ? "enable" : "disable"), context.RequestAborted)
+        server.MapPut("/api/proxy/enabled", (WebProxyEnabled input, string? target, HttpContext context) => input.Enabled is { } enabled
+            ? ChangeProxy(target, enabled ? "enable" : "disable", null, null, context.RequestAborted)
             : Task.FromResult(Results.BadRequest(new { error = "Укажите состояние прокси." })));
         server.MapGet("/assets/cesium/{**path}", (string? path, HttpContext context) => path is null
             ? Task.FromResult(Results.NotFound()) : Asset("assets/cesium/" + path, WebAssets.CesiumType(path), context, cache: true));
@@ -155,6 +159,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         });
         server.MapGet("/api/imagery/nasa/{z:int}/{y:int}/{x:int}.jpg",imagery.Tile);
         server.MapGet("/api/state", () => Results.Json(State()));
+        new WebStorage(db, Storage, SubmitNodeOperation).Map(server);
         server.MapGet("/api/storage/system/dev/cluster/sensors/{id}", async (string id, CancellationToken token) =>
         {
             if (db.Resolve(id) is not { Removed: false } node)
@@ -290,10 +295,23 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     static IResult SensorUnavailable() => Results.Json(new { error = "Файл датчиков узла недоступен." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
 
-    async Task<IResult> ProxyState(CancellationToken token)
+    WebProxyTarget ProxyTarget() => new(db, cert, proxy, SubmitNodeOperation, Routing);
+
+    async Task<IResult> ProxyState(string? target, CancellationToken token)
     {
-        var status = await proxy.Command(new(ProxyControl.Local, Command: "status"), token);
-        var currentNode = db.Self();
+        try
+        {
+            var control = ProxyTarget();
+            var currentNode = control.Resolve(target);
+            return Results.Json(ProxySnapshot(currentNode, await control.Status(currentNode.Id, token)));
+        }
+        catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
+        { return Results.Json(new { error = error.Message }, statusCode: 503); }
+    }
+
+    object ProxySnapshot(Node? currentNode, ProxyStatus? status)
+    {
         var nodes = db.Nodes().Where(node => !node.Removed)
             .OrderBy(node => node.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(node => node.Id)
             .Select(node => new { node.Id, node.Name, node.Ip }).ToArray();
@@ -308,7 +326,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
                     .OrderBy(target => names.GetValueOrDefault(target.Node) ?? target.Node, StringComparer.CurrentCultureIgnoreCase)
                     .ThenBy(target => target.Node).Select(target => new { target.Node, target.Exits })
             });
-        return Results.Json(new { status, csrfToken, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, nodes, exits, groups });
+        return new { status, csrfToken, self = db.Self()?.Id, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, nodes, exits, groups };
     }
 
     async Task<IResult> ChangeProxyGroup(Message request, CancellationToken token)
@@ -316,13 +334,13 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         try
         {
             await proxy.GroupCommand(request, token);
-            return await ProxyState(token);
+            return await ProxyState(null, token);
         }
         catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
         catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
-    async Task<IResult> ChangeProxyRule(string action, WebProxyRule input, CancellationToken token)
+    async Task<IResult> ChangeProxyRule(string action, WebProxyRule input, string? target, CancellationToken token)
     {
         var destination = input.Destination?.Trim();
         var exit = input.Exit?.Trim();
@@ -340,22 +358,26 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             if (groupAction is null) return Results.BadRequest(new { error = "Неверная команда группы прокси." });
             try
             {
-                await proxy.GroupCommand(new(ProxyControl.Local, Name: input.Group, Via: exit, Command: groupAction), token);
-                return Results.Json(await proxy.Command(new(ProxyControl.Local, Command: "status"), token));
+                var control = ProxyTarget();
+                var node = control.Resolve(target);
+                await proxy.GroupCommand(new(ProxyControl.Local, Name: input.Group, Via: exit, Target: node.Id, Command: groupAction), token);
+                return Results.Json(await control.Status(node.Id, token));
             }
             catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
-            catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
+            { return Results.Json(new { error = e.Message }, statusCode: 409); }
         }
         if (action == "add" && db.Resolve(exit)?.Id != exit)
             return Results.BadRequest(new { error = "Узел выхода недоступен." });
-        return await ChangeProxy(new Message(ProxyControl.Local, Name: destination, Via: exit, Command: action), token);
+        return await ChangeProxy(target, action, destination, exit, token);
     }
 
-    async Task<IResult> ChangeProxy(Message request, CancellationToken token)
+    async Task<IResult> ChangeProxy(string? target, string action, string? destination, string? exit, CancellationToken token)
     {
-        try { return Results.Json(await proxy.Command(request, token, ignoreExisting: false)); }
+        try { return Results.Json(await ProxyTarget().Change(target, action, destination, exit, token)); }
         catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
-        catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
+        { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
     object State()
@@ -368,10 +390,12 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         var priorities = roster.ToDictionary(member => member.Node, member => (int?)member.Priority, StringComparer.Ordinal);
         var parents = NodePlacement.Parents(members, db.NodePlacements());
         var vpnServers = db.VpnServers().Where(server => !server.Removed).Select(server => server.Id).ToHashSet(StringComparer.Ordinal);
-        var tap = TapControl.MapInfo(db).Addresses.ToDictionary(address => address.Node, StringComparer.Ordinal);
+        var tapMap = TapControl.MapInfo(db);
+        var tap = tapMap.Addresses.ToDictionary(address => address.Node, StringComparer.Ordinal);
         return new
         {
             self, csrfToken, coordinator = authority?.Coordinator,
+            tap = new { tapMap.Enabled, tapMap.Subnet, tapMap.Coordinated, tapMap.Authoritative },
             nodes = members.Select(node => new
             {
                 node.Id, node.Name, node.Ip, node.Updating, node.UpdatingSince, node.BehindNat, node.Platform, node.RelayEnabled,

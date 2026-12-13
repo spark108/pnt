@@ -28,6 +28,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             storageControl = value;
             if (value is not null)
             {
+                web.Storage = value;
                 ftp.Storage = new(value, storageNetwork);
                 components.BindStorage(value);
                 value.DistributionCommitted = components.EnqueuePublishedDistribution;
@@ -73,6 +74,7 @@ sealed partial class Service(Store db, X509Certificate2 cert, ProxyService proxy
             fetchDeparture: FetchDeparture);
         proxy.SubmitSettingsOperation = nodeOperations.RunLocal;
         web.SubmitNodeOperation = nodeOperations.Submit;
+        web.Routing = routing;
         if (Storage is { } sensorStorage)
         {
             RegisterNodeDevices(sensorStorage);

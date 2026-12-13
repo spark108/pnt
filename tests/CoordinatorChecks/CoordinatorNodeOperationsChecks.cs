@@ -45,6 +45,8 @@ static partial class CoordinatorChecks
         var rejectReports = false;
         var dropDepartureAck = false;
         var fetchedDeparture = 0;
+        var storageDirectory = Directory.CreateDirectory(Path.Combine(directory, "operations-storage")).FullName;
+        using var storage = new StorageControl(storageDirectory, followerId, follower, installationDirectory: storageDirectory);
         var coordinator = new CoordinatorNodeOperations(primary, leader, new(primary, leader), new(primary, leader),
             (_, _) => throw new Exception("The coordinator unexpectedly executed the target's operation"),
             reportReceived: (proof, _) =>
@@ -57,12 +59,16 @@ static partial class CoordinatorChecks
                 return Task.CompletedTask;
             }, allowLocalReport: kind => kind == "test-report");
         var target = new CoordinatorNodeOperations(replica, follower, new(replica, follower), new(replica, follower),
-            (operation, _) =>
+            (operation, token) =>
             {
                 Require(operation.Target == followerId && operation.RequestId != Guid.Empty,
                     "The target did not get the authorized operation context");
                 if (operation.Kind is NodeManagement.LeaveOperation or NodeManagement.MaintenanceOperation)
                     return NodeManagement.ApplyOperation(replica, operation, (_, _) => throw new Exception("The operation did not use reboot"));
+                if (operation.Kind == WebStorage.ReadOperation)
+                    return Task.FromResult<JsonElement?>(storage.ReadWebStorage(operation.Payload!.Value.Deserialize<WebStorageRead>(App.Json)!, token));
+                if (operation.Kind == WebStorage.Operation)
+                    return storage.ApplyWebStorage(operation.Payload, null, token);
                 Require(operation.Kind == "test-operation", "Unexpected typed operation reached the target");
                 calls.Add(operation);
                 if (operation.Payload?.GetString() == "failure") throw new IOException("Requested test operation could not apply");
@@ -170,6 +176,18 @@ static partial class CoordinatorChecks
             reportedNode == followerId, "The coordinator did not receive the signed local maintenance report");
         replica.WriteCoordinatorRolloutNode("coordinator:local-rollout", "null");
         Console.WriteLine("PASS: local maintenance cleanup preserves rollout audit and reports through the coordinator");
+
+        var volumes = await coordinator.Submit(new(followerId, WebStorage.ReadOperation,
+            JsonSerializer.SerializeToElement(new WebStorageRead("volumes"), App.Json)), default);
+        Require(volumes?.GetProperty("volumes").EnumerateArray().Any(volume => volume.GetProperty("node").GetString() == followerId) == true,
+            "Signed Storage volume read did not return the selected node's data");
+        await coordinator.Submit(new(followerId, WebStorage.Operation,
+            JsonSerializer.SerializeToElement(new WebStorageMutation("balance", Mode: "most-free"), App.Json)), default);
+        var savedVolumes = await coordinator.Submit(new(followerId, WebStorage.ReadOperation,
+            JsonSerializer.SerializeToElement(new WebStorageRead("volumes"), App.Json)), default);
+        Require(savedVolumes?.GetProperty("balance").GetString() == "most-free",
+            "Signed Storage operation did not change the selected node's balance mode");
+        Console.WriteLine("PASS: remote Storage reads and changes travel over authenticated coordinator operations");
 
         dropDepartureAck = true;
         var removed = await coordinator.Receive(OperationSubmit(state, requester, followerId, null, NodeManagement.LeaveOperation), default);

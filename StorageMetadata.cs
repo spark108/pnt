@@ -164,14 +164,19 @@ internal sealed partial class StorageMetadata(StorageIndex index, SqliteTransact
         RecordBirth(area.Id);
     }
 
-    internal void RemoveArea(StorageArea area)
+    internal bool AreaEmpty(Guid id)
     {
-        if (area.Fixed) throw new IOException("Встроенную область PNT Storage нельзя удалить.");
         using var check = Query("""
             SELECT (SELECT count(*) FROM vfs_entries WHERE area=$id AND id!=$id) +
                    (SELECT count(*) FROM vfs_drafts WHERE area=$id)
-            """, ("$id", Id(area.Id)));
-        if ((long)check.ExecuteScalar()! != 0) throw new IOException("В области хранятся файлы, история или незавершённые записи.");
+            """, ("$id", Id(id)));
+        return (long)check.ExecuteScalar()! == 0;
+    }
+
+    internal void RemoveArea(StorageArea area)
+    {
+        if (area.Fixed) throw new IOException("Встроенную область PNT Storage нельзя удалить.");
+        if (!AreaEmpty(area.Id)) throw new IOException("В области хранятся файлы, история или незавершённые записи.");
         Execute("DELETE FROM vfs_entries WHERE id=$id; DELETE FROM vfs_areas WHERE id=$id", ("$id", Id(area.Id)));
     }
 

@@ -182,7 +182,7 @@ internal sealed partial class StorageFileSystem
         return expected;
     }
 
-    internal StorageArea CreateArea(string name, string policy)
+    internal StorageArea CreateArea(string name, string policy, StoragePolicy? settings = null)
     {
         name = StoragePath.Name(name);
         if (!KnownPolicy(policy))
@@ -193,6 +193,7 @@ internal sealed partial class StorageFileSystem
                 throw new IOException("Область с таким именем уже существует.");
             var area = new StorageArea(Guid.NewGuid(), name, policy, false);
             meta.AddArea(area);
+            if (settings is not null && settings != StoragePolicy.Default(area)) meta.PolicySet(area.Id, settings);
             return area;
         });
     }

@@ -1,4 +1,5 @@
 import { mountGlobe } from './acp-globe.js';
+import { createStoragePage } from './acp-storage.js';
 
 const $ = id => document.getElementById(id);
 const icons = {
@@ -22,6 +23,8 @@ const icons = {
   delete:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/>',
   focus:'<path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/><circle cx="12" cy="12" r="3"/>',
   layers:'<path d="m12 3 9 5-9 5-9-5zm-9 9 9 5 9-5m-18 4 9 5 9-5"/>',
+  check:'<path d="m5 12 4 4L19 6"/>',
+  refresh:'<path d="M20 7v5h-5M20 12a8 8 0 1 0-2.3 5.7"/>',
   edit:'<path d="m4 16 12-12 4 4L8 20H4zm10-10 4 4"/>'
 };
 const sections = {
@@ -29,6 +32,8 @@ const sections = {
   nodes:{path:'/nodes',title:'Узлы',icon:'server',subtitle:'Адреса, доступность и свойства узлов кластера.'},
   routes:{path:'/routes',title:'Маршруты',icon:'route',subtitle:'Построение пути между узлами и трафик прямых каналов.'},
   map:{path:'/map',title:'Карта',icon:'map',subtitle:'Расположение узлов и действующие прямые каналы.'},
+  settings:{path:'/settings',title:'Настройки кластера',icon:'layers',subtitle:'Координатор и общая сеть TAP.'},
+  storage:{path:'/storage',title:'Хранилище',icon:'layers',subtitle:'Области и политика репликации.'},
   proxy:{path:'/proxy',title:'Прокси',icon:'proxy',subtitle:'Правила выхода и общие группы адресов.'},
   forwards:{path:'/forwards',title:'Пробросы портов',icon:'plug',subtitle:'Входящие TCP-соединения, передаваемые через сеть PNT.'}
 };
@@ -59,24 +64,35 @@ const cardInfo = (title,value,note,key,tone,href) =>
   '</span><span class="tag-icon '+tone+'">'+icon(key)+'</span></div><div class="stat-value">'+value+'</div><div class="stat-note">'+note+'</div></div></a>';
 
 let state={nodes:[],rules:[],links:[],pings:[],traffic:[],routes:[]}, nodeById=new Map();
-let receivedAt=Date.now(), active='overview', subpage='', online=false, loaded=false, stateIssue='';
+let receivedAt=Date.now(), active='overview', subpage='', targetId=null, online=false, loaded=false, stateIssue='';
 let nodeQuery='', regularCollapsed=false, globeCollapsed=true, globe=null, selectedMap=null, globeInfoOpen=!matchMedia('(max-width:700px)').matches;
-let proxyData=null, proxyError='', proxyRequest=null, mutation=false, groupId=null;
+let proxyData=null, proxyError='', proxyRequest=null, proxyKey=null, mutation=false, groupId=null;
 let metrics=null, metricsRequest=null, metricsNode=null;
-let topologyData=null, topologyLoading=false, mapObserver=null;
+let topologyData=null, topologyLoading=false, mapObserver=null, nodeLocationMap=null;
 const routeState={from:'',to:'',hops:[],channel:'',highlighted:false};
 const pathGet = key => sections[key].path;
 const node = id => nodeById.get(id);
 const nodeName = id => node(id)?.name ?? id ?? '—';
 const now = () => state.time ? state.time+Date.now()-receivedAt : Date.now();
-const navItem = key => '<a class="nav-link'+(active===key?' active':'')+'" href="'+pathGet(key)+'" aria-label="'+sections[key].title+
-  '" title="'+sections[key].title+'"'+(active===key?' aria-current="page"':'')+'>'+icon(sections[key].icon)+'<span class="nav-label">'+sections[key].title+'</span></a>';
+const scopedPath = (target,page,...detail) => (target?nodePath('node',target)+(page==='overview'?'/overview':pathGet(page)):pathGet(page))+
+  detail.map(value=>'/'+encodeURIComponent(value)).join('');
+const scopePath = (page,...detail) => scopedPath(targetId,page,...detail);
+const pageTitle = key => key==='proxy'&&!targetId?'Группы прокси':sections[key].title;
+const navItem = key => {
+  const title=pageTitle(key), path=key==='proxy'?scopePath(key,targetId?'rules':'groups'):scopePath(key);
+  return '<a class="nav-link'+(active===key?' active':'')+'" href="'+esc(path)+'" aria-label="'+esc(title)+
+    '" title="'+esc(title)+'"'+(active===key?' aria-current="page"':'')+'>'+icon(sections[key].icon)+'<span class="nav-label">'+esc(title)+'</span></a>';
+};
 const availableOptions = (selected,excluded=[]) => state.nodes.filter(n=>!excluded.includes(n.id)).map(n=>option(n.id,n.name,selected)).join('');
 const routeChain = ids => '<div class="route-chain">'+ids.map(id=>'<span class="hop" title="'+esc(id)+'">'+esc(nodeName(id))+'</span>').join(icon('chevron'))+'</div>';
-const header = (action='') => '<div class="page-intro"><div><h1 id="page-title" tabindex="-1">'+sections[active].title+'</h1><p>'+sections[active].subtitle+'</p></div>'+action+'</div>';
+const pageSubtitle = () => active==='storage'&&targetId?nodeName(targetId)+' · Тома и блоки':sections[active].subtitle;
+const header = (action='',title=pageTitle(active),subtitle=pageSubtitle()) =>
+  '<div class="page-intro"><div><h1 id="page-title" tabindex="-1">'+esc(title)+'</h1><p>'+esc(subtitle)+'</p></div>'+action+'</div>';
 const modal=new tabler.Modal($('dialog'));
 const toast=new tabler.Toast($('toast'),{delay:3500});
 const htmlByElement=new WeakMap();
+const storageView=createStoragePage({$,patch,request,header,cardHead,button,iconButton,link,icon,badge,label,
+  select,option,input,esc,viewportEmpty,showModal,confirm,showToast,navigate,scopePath,node,nodeName,getState:()=>state});
 
 function patch(id, html) {
   const element=$(id);
@@ -125,8 +141,8 @@ function showModal(title, body, {action='Сохранить',danger=false,wide=f
     '<div class="modal-header"><h2 class="modal-title" id="dialog-title">'+esc(title)+'</h2>'+
     '<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button></div>'+
     '<form id="modal-form"><div class="modal-body" id="modal-body">'+body+'<div id="modal-error" class="text-danger mt-2" role="alert" hidden></div></div>'+
-    '<div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Отмена</button>'+
-    '<button type="submit" class="btn '+(danger?'btn-danger':'btn-primary')+'">'+esc(action)+'</button></div></form>';
+    '<div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">'+(onSave?'Отмена':'Закрыть')+'</button>'+
+    (onSave?'<button type="submit" class="btn '+(danger?'btn-danger':'btn-primary')+'">'+esc(action)+'</button>':'')+'</div></form>';
   const dialog=$('dialog'), form=$('modal-form'), submissions=[...form.querySelectorAll('button[type=submit]')];
   const pending=(value)=>{for(const submit of submissions)submit.disabled=value;};
   pending(true);
@@ -140,7 +156,7 @@ function showModal(title, body, {action='Сохранить',danger=false,wide=f
   dialog.addEventListener('hidden.bs.modal',()=>{closed=true;},{once:true});
   form.onsubmit=async event=>{
     event.preventDefault();
-    if(processing)return;
+    if(processing||!onSave)return;
     const values=new FormData(form,event.submitter);
     processing=true;
     pending(true);
@@ -193,7 +209,7 @@ function roleBadges(n) {
 function rowLink(n, selected=false) {
   const parent=node(n.parent);
   const spoken='Открыть узел '+n.name+(parent?' — дочерний узел '+parent.name:'');
-  return '<a class="node-row-link" href="'+nodePath('nodes',n.id)+'" aria-label="'+esc(spoken)+'"'+(selected?' aria-current="true"':'')+'></a>';
+  return '<a class="node-row-link" href="'+scopedPath(n.id,'overview')+'" aria-label="'+esc(spoken)+'"'+(selected?' aria-current="true"':'')+'></a>';
 }
 
 function currentEdges() {
@@ -248,11 +264,11 @@ function updateOverview() {
   const count=state.nodes.filter(reachable).length;
   const notLocated=state.nodes.filter(n=>!located(n)).length;
   const channels=pairs(currentEdges()).filter(l=>l.a===state.self||l.b===state.self).length;
-  const proxyStatus=proxyData?.status;
+  const groups=proxyKey==='groups'?proxyData?.groups:null;
   patch('overview-stats',[
     cardInfo('Узлы на связи',loaded?count+' <small>/ '+state.nodes.length+'</small>':'—',loaded?(state.nodes.length-count)+' без свежих данных':'Ожидание снимка сети','server','good','/nodes'),
     cardInfo('Прямые каналы',loaded?channels:'—','От локального узла','route','','/routes'),
-    cardInfo('Правила прокси',proxyStatus?.rules.length??'—',proxyStatus?(proxyStatus.enabled?'Проксирование включено':'Проксирование выключено'):'Настройки локального узла','proxy','','/proxy'),
+    cardInfo('Группы прокси',groups?.length??'—',groups?'Назначено на узлы · '+new Set(groups.flatMap(group=>group.targets.map(target=>target.node))).size:'Общие списки адресов','proxy','','/proxy/groups'),
     cardInfo('Пробросы TCP',loaded?state.rules.length:'—','В кластере','plug','','/forwards')
   ].join(''));
   const rows=orderedNodes().slice(0,5).map(({n})=>'<li class="node-row"><div class="d-flex align-items-center gap-2 skip-wrap">'+
@@ -381,6 +397,28 @@ function orderedNodes() {
   return rows;
 }
 
+function clusterSettingsPage() {
+  return header()+'<div id="cluster-settings" class="cluster-settings-grid"></div>';
+}
+
+function updateClusterSettings() {
+  const coordinator=node(state.coordinator);
+  const row=(label,value)=>'<dt>'+label+'</dt><dd>'+value+'</dd>';
+  const details=row('Координатор',coordinator?'<a href="'+scopedPath(coordinator.id,'overview')+'">'+esc(coordinator.name)+'</a>':esc(state.coordinator??'—'))+
+    row('Узлы на связи',loaded?state.nodes.filter(reachable).length+' / '+state.nodes.length:'—');
+  const tap=state.tap;
+  const tapDetails=row('Состояние',typeof tap?.enabled==='boolean'?badge(tap.enabled?'Включена':'Выключена',tap.enabled?'green':'secondary'):'—')+
+    row('Подсеть','<span class="mono">'+esc(tap?.subnet??'—')+'</span>');
+  patch('cluster-settings','<section class="card">'+cardHead('Управление кластером')+
+    '<div class="card-body"><dl class="detail-dl">'+details+'</dl></div></section><section class="card">'+cardHead('Сеть TAP')+
+    '<div class="card-body"><dl class="detail-dl">'+tapDetails+'</dl></div></section><section class="card">'+
+    cardHead('Группы прокси',link('/proxy/groups','Открыть группы','arrow','btn-sm btn-outline-secondary'))+'</section>');
+}
+
+function nodeOverviewPage() {
+  return '<div id="node-overview-heading">'+header('','Обзор узла',nodeName(targetId))+'</div><div id="node-details"></div>';
+}
+
 function nodesPage() {
   const unlocated=subpage==='unlocated';
   return header(link('/map','На карте','map'))+
@@ -450,23 +488,58 @@ function monitorBlocks() {
     '<th scope="col" class="text-end">Занято</th><th scope="col" class="text-end">Свободно</th></tr></thead><tbody id="monitor-disk-rows"></tbody></table></div></section></div>';
 }
 
+const detailNodeId=()=>active==='nodes'?subpage:active==='overview'?targetId:null;
+
+function clearNodeLocationMap() {
+  nodeLocationMap?.dispose();
+  nodeLocationMap=null;
+}
+
+function updateNodeLocation(n) {
+  const host=$('node-location-box');
+  if(!host)return;
+  const latitude=n.location?.latitude, longitude=n.location?.longitude;
+  const key=JSON.stringify([n.id,n.name,latitude,longitude]);
+  if(host.dataset.locationKey===key)return;
+  clearNodeLocationMap();
+  host.dataset.locationKey=key;
+  if(!located(n)){
+    host.innerHTML=cardHead('Расположение узла')+'<div class="card-body text-secondary">Геолокация не задана.</div>';
+    return;
+  }
+  const coordinates=number.format(latitude)+'°, '+number.format(longitude)+'°';
+  host.innerHTML=cardHead('Расположение узла',link(nodePath('map',n.id),'На глобусе','arrow','btn-sm btn-outline-secondary'))+
+    '<div class="vector-map node-location-map" id="node-location-map"></div><div class="card-footer node-location-caption">'+
+    '<span>'+esc(n.name)+'</span><span class="mono">'+esc(coordinates)+'</span></div>';
+  if(!tabler.VectorMap||!window.tablerVectorMaps?.world){
+    $('node-location-map').hidden=true;
+    return;
+  }
+  nodeLocationMap=new tabler.VectorMap($('node-location-map'),{markers:[{name:n.name,lat:latitude,lng:longitude}],
+    label:'Расположение узла '+n.name,zoom:true,zoomOnScroll:false,zoomInLabel:'Увеличить карту',zoomOutLabel:'Уменьшить карту'});
+}
+
 function updateNodeDetails() {
   const host=$('node-details');
   if(!host)return;
-  const n=node(subpage);
+  const n=node(detailNodeId());
   if(!n){
+    clearNodeLocationMap();
     patch('node-details',viewportEmpty(loaded?'Узел не найден.':stateIssue||'Загрузка узла…'));
     return;
   }
+  patch('node-overview-heading',header(status(n),'Обзор узла',n.name+(n.hostName?' · '+n.hostName:'')));
   if(!$('node-details-title')){
-    host.innerHTML='<div class="split-layout"><section class="card" aria-labelledby="node-details-title"><div class="card-header">'+
+    patch('node-details','<div class="split-layout"><section class="card" aria-labelledby="node-details-title"><div class="card-header">'+
       '<h2 class="card-title" id="node-details-title" tabindex="-1"></h2></div><div class="card-body"><dl class="detail-dl" id="node-detail-data"></dl></div><div class="card-footer actions-row">'+
       button('Переименовать','edit','rename',n.id,'btn-sm btn-outline-secondary')+button('Геолокация','map','location',n.id,'btn-sm btn-outline-secondary')+
-      '</div></section><section class="card">'+cardHead('Маршруты к узлу')+'<div class="card-body" id="node-route-data"></div></section></div>'+monitorBlocks();
+      '</div></section><div class="node-detail-aside"><section class="card" id="node-location-box"></section><section class="card">'+
+      cardHead('Маршруты к узлу')+'<div class="card-body" id="node-route-data"></div></section></div></div>'+monitorBlocks());
   }
   $('node-details-title').textContent=n.name;
   patch('node-detail-data',detailInfo(n));
   patch('node-route-data',nodeRoutes(n));
+  updateNodeLocation(n);
   updateMonitor();
 }
 
@@ -564,7 +637,7 @@ function updateMonitor() {
 }
 
 async function refreshMetrics() {
-  const id=active==='nodes'&&node(subpage)?subpage:null;
+  const requested=detailNodeId(),id=node(requested)?requested:null;
   if(id!==metricsNode){
     metricsRequest?.abort();
     metricsRequest=null;
@@ -583,7 +656,7 @@ async function refreshMetrics() {
   }finally{
     if(metricsRequest===controller)metricsRequest=null;
   }
-  if(!controller.signal.aborted&&active==='nodes'&&subpage===id)updateNodeDetails();
+  if(!controller.signal.aborted&&detailNodeId()===id)updateNodeDetails();
 }
 
 
@@ -717,7 +790,7 @@ function hideContext() {
 function showContext(id,x,y) {
   const n=node(id),context=$('globe-context');
   if(!n||!context)return;
-  context.innerHTML='<a class="dropdown-item" href="'+nodePath('nodes',id)+'">Свойства узла</a>'+
+  context.innerHTML='<a class="dropdown-item" href="'+scopedPath(id,'overview')+'">Обзор узла</a>'+
     '<button type="button" class="dropdown-item" data-do="rename" data-id="'+esc(id)+'">Переименовать</button>'+
     '<button type="button" class="dropdown-item" data-do="location" data-id="'+esc(id)+'">Геолокация</button>';
   context.hidden=false;
@@ -731,7 +804,7 @@ function updateGlobe() {
   if(!globe)return;
   const n=node(selectedMap);
   const info=n?'<div class="d-flex justify-content-between gap-2 align-items-center"><strong>'+esc(n.name)+'</strong>'+status(n)+'</div>'+
-    '<div class="actions-row">'+link(nodePath('nodes',n.id),'Свойства','arrow','btn-sm btn-outline-secondary')+
+    '<div class="actions-row">'+link(scopedPath(n.id,'overview'),'Обзор узла','arrow','btn-sm btn-outline-secondary')+
     link(nodePath('routes',n.id),'Маршруты','route','btn-sm btn-outline-secondary')+'</div>':
     '<span class="text-secondary">Выберите узел на глобусе.</span>';
   patch('globe-info','<details class="globe-info"'+(globeInfoOpen?' open':'')+'><summary>Узлы и связи</summary><div class="globe-body">'+info+
@@ -752,9 +825,12 @@ function proxyUrl(path='',parameters={}) {
   return '/api/proxy'+path+(params.size?'?'+params:'');
 }
 
+const proxyTargetUrl = (path='',params={}) => proxyUrl(path,{...params,target:targetId});
+const proxyGroupView = () => !targetId||subpage==='groups';
+
 function directRules() {
   const groups=new Map();
-  for(const rule of proxyData?.status.rules??[]){
+  for(const rule of proxyData?.status?.rules??[]){
     const key=JSON.stringify([rule.group??null,rule.destination]);
     if(!groups.has(key))groups.set(key,{destination:rule.destination,group:rule.group,entries:[]});
     groups.get(key).entries.push(rule);
@@ -764,15 +840,17 @@ function directRules() {
 }
 
 function proxyNodeName(id) {
-  return proxyData?.nodes.find(n=>n.id===id)?.name??nodeName(id);
+  return proxyData?.nodes?.find(n=>n.id===id)?.name??nodeName(id);
 }
 
 function proxyPage() {
-  const groups=subpage==='groups';
-  return header(groups?button('Создать группу','plus','new-group',''):'')+
-    '<nav class="nav nav-pills compact-tabs" aria-label="Прокси">'+
-    '<a class="nav-link '+(groups?'':'active')+'" href="/proxy">Правила</a>'+
-    '<a class="nav-link '+(groups?'active':'')+'" href="/proxy/groups">Группы</a></nav><div id="proxy-body"></div>';
+  if(!targetId)return header(button('Создать группу','plus','new-group'),'Группы прокси','Общие списки адресов и назначения на узлы.')+
+    '<div id="proxy-body"></div>';
+  const groups=proxyGroupView();
+  return '<div id="proxy-heading"></div><nav class="nav nav-pills compact-tabs" aria-label="Прокси">'+
+    '<a class="nav-link '+(groups?'':'active')+'" href="'+scopePath('proxy','rules')+'"'+(groups?'':' aria-current="page"')+'>Правила</a>'+
+    '<a class="nav-link '+(groups?'active':'')+'" href="'+scopePath('proxy','groups')+'"'+(groups?' aria-current="page"':'')+'>Группы</a>'+
+    '</nav><div id="proxy-body"></div>';
 }
 
 function selectedGroup() {
@@ -782,10 +860,11 @@ function selectedGroup() {
 
 function exitRow(id,index,length,key) {
   return '<div class="rule-line"><span class="priority-chip">'+(index+1)+'</span><div class="flex-fill skip-wrap"><strong>'+esc(proxyNodeName(id))+
-    '</strong><div class="node-meta">'+(index?'Резервный выход':'Основной выход')+'</div></div><div class="actions-row nowrap-actions">'+
+    '</strong><div class="node-meta">'+(index?'Резервный выход':'Основной выход')+'</div></div>'+
+    (key?'<div class="actions-row nowrap-actions">'+
     iconButton('up','Поднять приоритет','priority-up',key,index===0||mutation)+
     iconButton('down','Понизить приоритет','priority-down',key,index===length-1||mutation)+
-    iconButton('delete','Удалить выход','remove-exit',key,mutation)+'</div></div>';
+    iconButton('delete','Удалить выход','remove-exit',key,mutation)+'</div>':'')+'</div>';
 }
 
 function proxyWarning() {
@@ -794,66 +873,96 @@ function proxyWarning() {
 
 function updateProxy() {
   if(!$('proxy-body'))return;
+  if(targetId)patch('proxy-heading',header(proxyGroupView()?link('/proxy/groups','Группы кластера','arrow'):'','Прокси узла',nodeName(targetId)));
+  const create=$('main').querySelector('[data-do="new-group"]');
+  if(create)create.disabled=mutation||!proxyData;
   if(!proxyData){
     patch('proxy-body',viewportEmpty(proxyError||'Загрузка настроек…'));
     return;
   }
-  if(subpage==='groups'){
+  if(proxyGroupView()){
     patch('proxy-body',proxyWarning()+groupPanel());
     return;
   }
-  const proxyStatus=proxyData.status, selected=proxyData.node, rules=directRules();
-  const title='Проксирование'+(selected?' на '+selected.name:'');
+  const proxyStatus=proxyData.status, rules=directRules();
+  if(!proxyStatus){
+    patch('proxy-body',viewportEmpty(proxyError||'Узел не сообщил состояние проксирования.'));
+    return;
+  }
   const activeStatus=proxyStatus.error?'Ошибка запуска':proxyStatus.enabled?'Включено':'Выключено';
   const status=activeStatus+(proxyStatus.enabled?' · активно '+proxyStatus.active+' из '+(proxyStatus.destinations??rules.length):'');
   const editor=button('Добавить правило','plus','new-rule','','btn-primary',!proxyData.exits.length||mutation);
   const headline='<section class="card mb-3"><div class="card-body section-row"><div class="d-flex align-items-center gap-3">'+
-    '<span class="tag-icon '+(proxyStatus.enabled?'good':'')+'">'+icon('proxy')+'</span><div><strong>'+esc(title)+'</strong><div class="text-secondary">'+esc(status)+
+    '<span class="tag-icon '+(proxyStatus.enabled?'good':'')+'">'+icon('proxy')+'</span><div><strong>Проксирование</strong><div class="text-secondary">'+esc(status)+
     '</div></div></div><label class="form-check form-switch m-0"><input class="form-check-input" type="checkbox" role="switch" id="proxy-enabled"'+
     (proxyStatus.enabled?' checked':'')+(mutation?' disabled':'')+'><span class="form-check-label">Проксирование</span></label>'+
     editor+'</div>'+(proxyStatus.error?'<div class="card-footer text-danger">'+esc(proxyStatus.error)+'</div>':'')+'</section>';
   const list=rules.map((r,i)=>'<section class="card rule-card"><div class="rule-head"><strong class="skip-wrap">'+
-    (r.group?'<a href="/proxy/groups" data-group="'+esc(r.group)+'">'+esc(r.destination)+'</a>':esc(r.destination))+'</strong>'+
+    (r.group?'<a href="'+scopePath('proxy','groups')+'" data-group="'+esc(r.group)+'">'+esc(r.destination)+'</a>':esc(r.destination))+'</strong>'+
     (r.group?badge('Группа'):button('Добавить выход','plus','new-rule',String(i),'btn-sm btn-outline-secondary',
       mutation||!proxyData.exits.some(n=>!r.entries.some(e=>e.exit===n.id))))+'</div>'+
-    r.entries.map((entry,j)=>exitRow(entry.exit,j,r.entries.length,'rule:'+i+':'+j)).join('')+'</section>').join('');
+    r.entries.map((entry,j)=>exitRow(entry.exit,j,r.entries.length,r.group?'':'rule:'+i+':'+j)).join('')+'</section>').join('');
   patch('proxy-body',proxyWarning()+headline+'<div class="stack-cards">'+(list||viewportEmpty('Правила ещё не добавлены.'))+'</div>');
 }
 
 function groupPanel() {
   const group=selectedGroup();
-  if(!group)return viewportEmpty('Создайте группу, чтобы использовать один список адресов на нескольких узлах.');
+  if(!group)return viewportEmpty(targetId?'Общие группы пока не созданы.':'Создайте группу для общего списка адресов.');
+  const editable=!targetId;
   const items=proxyData.groups.map(g=>'<button type="button" class="list-group-item list-group-item-action d-flex justify-content-between align-items-center'+
-    (g.id===group.id?' active':'')+'" data-do="select-group" data-id="'+esc(g.id)+'"><span class="skip-wrap">'+esc(g.name)+'</span><span>'+g.addresses.length+'</span></button>').join('');
+    (g.id===group.id?' active':'')+'"'+(g.id===group.id?' aria-current="true"':'')+' data-do="select-group" data-id="'+esc(g.id)+'"><span class="skip-wrap">'+esc(g.name)+'</span><span>'+g.addresses.length+'</span></button>').join('');
   const addresses=group.addresses.map((address,i)=>'<span class="badge bg-blue-lt text-blue address-chip"><span class="skip-wrap">'+esc(address)+
-    '</span>'+iconButton('cross','Удалить адрес '+address,'remove-address',String(i),mutation)+'</span>').join('');
-  const targets=group.targets.map((target,i)=>'<div class="rule-head"><strong>'+esc(proxyNodeName(target.node))+'</strong>'+
-    badge(target.node===state.self?'Локальный узел':'Узел применения')+'</div>'+
-    target.exits.map((exit,j)=>exitRow(exit,j,target.exits.length,'group:'+i+':'+j)).join('')).join('');
-  return '<div class="group-grid"><section class="card">'+cardHead('Группы')+'<div class="list-group list-group-flush group-list">'+items+'</div></section>'+
-    '<section class="card rule-card">'+cardHead(group.name,iconButton('delete','Удалить группу '+group.name,'remove-group','',mutation))+
+    '</span>'+(editable?iconButton('cross','Удалить адрес '+address,'remove-address',String(i),mutation):'')+'</span>').join('');
+  const targets=group.targets.map((target,i)=>{
+    if(targetId&&target.node!==targetId)return '';
+    const heading=editable?'<div class="rule-head"><strong>'+esc(proxyNodeName(target.node))+'</strong>'+
+      (target.node===state.self?badge('Локальный узел'):'')+'</div>':'';
+    return heading+target.exits.map((exit,j)=>exitRow(exit,j,target.exits.length,'group:'+i+':'+j)).join('');
+  }).join('');
+  const addAction=button(!editable&&targets?'Добавить выход':'Назначить','plus','assign-group','','btn-sm btn-outline-secondary',mutation||proxyData.nodes.length<2);
+  const assignmentsTitle=editable?'Назначения на узлы':'Выходы на узле '+nodeName(targetId);
+  return '<div class="group-grid'+(editable?'':' target-groups')+'"><section class="card">'+cardHead('Группы')+
+    '<div class="list-group list-group-flush group-list">'+items+'</div></section><section class="card rule-card">'+
+    cardHead(group.name,editable?iconButton('delete','Удалить группу '+group.name,'remove-group','',mutation):'')+
     '<div class="card-body"><div class="section-row mb-3"><h3 class="h4 mb-0">Адреса</h3>'+
-    button('Добавить адреса','plus','add-addresses','','btn-sm btn-outline-secondary',mutation)+'</div><div class="d-flex flex-wrap gap-2">'+
-    (addresses||'<span class="text-secondary">Адресов пока нет.</span>')+'</div></div>'+
-    '<div class="card-header section-row"><h3 class="h4 mb-0">Назначения на узлы</h3>'+
-    button('Назначить','plus','assign-group','','btn-sm btn-outline-secondary',mutation||proxyData.nodes.length<2)+'</div>'+
-    (targets||'<div class="card-body text-secondary">Группа пока не назначена.</div>')+'</section></div>';
+    (editable?button('Добавить адреса','plus','add-addresses','','btn-sm btn-outline-secondary',mutation):'')+
+    '</div><div class="d-flex flex-wrap gap-2">'+(addresses||'<span class="text-secondary">Адресов пока нет.</span>')+'</div></div>'+
+    '<div class="card-header section-row"><h3 class="h4 mb-0">'+esc(assignmentsTitle)+'</h3>'+addAction+'</div>'+
+    (targets||'<div class="card-body text-secondary">'+(editable?'Группа пока не назначена.':'Группа не назначена этому узлу.')+'</div>')+'</section></div>';
+}
+
+function syncProxyView() {
+  const view=active==='proxy'?(proxyGroupView()?'groups':targetId):active==='overview'&&!targetId?'groups':null;
+  if(view!==proxyKey){
+    proxyRequest?.abort();
+    proxyRequest=null;
+    proxyKey=view;
+    proxyData=null;
+    proxyError='';
+  }
+  return view;
 }
 
 async function refreshProxy() {
-  if((active!=='proxy'&&active!=='overview')||proxyRequest||mutation)return;
+  const view=syncProxyView();
+  if(!view||proxyRequest||mutation)return;
   const controller=new AbortController();
   proxyRequest=controller;
   try{
-    proxyData=await request('/api/proxy',{signal:controller.signal});
-    proxyError='';
+    const data=await request(view==='groups'?proxyUrl('/groups'):proxyTargetUrl(),{signal:controller.signal});
+    if(proxyRequest===controller){
+      proxyData=data;
+      proxyError='';
+    }
   }catch(error){
-    if(!controller.signal.aborted)proxyError=error.message;
+    if(proxyRequest===controller)proxyError=error.message;
   }finally{
     if(proxyRequest===controller)proxyRequest=null;
   }
-  if(active==='proxy')updateProxy();
-  if(active==='overview')updateOverview();
+  if(!controller.signal.aborted){
+    if(active==='proxy')updateProxy();
+    if(active==='overview'&&!targetId)updateOverview();
+  }
 }
 
 async function changeProxy(path,method,body,success) {
@@ -864,44 +973,50 @@ async function changeProxy(path,method,body,success) {
   updateProxy();
   try{
     const result=await request(path,{method,body});
-    proxyData=result.status?result:{...proxyData,status:result};
-    proxyError='';
     showToast(success);
+    return result;
   }finally{
     mutation=false;
     updateProxy();
+    await refreshProxy();
   }
 }
 
 function newRule(index) {
+  const url=proxyTargetUrl('/rules');
   const existing=index===''?null:directRules()[Number(index)];
   const exits=proxyData.exits.filter(n=>!existing?.entries.some(entry=>entry.exit===n.id));
   if(!exits.length)return;
   showModal(existing?'Добавить выход':'Новое правило',
     label('Домен, IP или подсеть',input('destination',existing?.destination??'','placeholder="*.example.org" required'+(existing?' readonly':'')))+
     label('Узел выхода',select('exit',exits.map(n=>option(n.id,n.name)).join(''),'required'),'mt-3'),{action:'Добавить',onSave:values=>
-      changeProxy(proxyUrl('/rules'),'POST',{destination:values.get('destination').trim(),exit:values.get('exit')},'Правило сохранено.')
+      changeProxy(url,'POST',{destination:values.get('destination').trim(),exit:values.get('exit')},'Правило сохранено.')
     });
 }
 
 function newGroup() {
   showModal('Создать группу',label('Имя группы',input('name','','required maxlength="64"')),{action:'Создать',onSave:async values=>{
     const name=values.get('name').trim();
-    await changeProxy(proxyUrl('/groups'),'POST',{name},'Группа создана.');
-    groupId=proxyData.groups.find(group=>group.name===name)?.id??groupId;
+    const result=await changeProxy(proxyUrl('/groups'),'POST',{name},'Группа создана.');
+    groupId=(result?.groups??proxyData?.groups)?.find(group=>group.name===name)?.id??groupId;
     updateProxy();
   }});
 }
 
 function assignGroup(group) {
-  const local=proxyData.node?.id??state.self;
-  const target=proxyData.nodes.map(n=>option(n.id,n.name,n.id===local?local:'')).join('');
-  const fill=(id)=>proxyData.nodes.filter(n=>n.id!==id).map(n=>option(n.id,n.name)).join('');
-  showModal('Назначить группу',label('Узел применения',select('target',target))+
-    label('Узел выхода',select('exit',fill(local)),'mt-3'),{action:'Назначить',
-    attach(form){form.elements.target.addEventListener('change',e=>{form.elements.exit.innerHTML=fill(e.target.value);});},
+  const fixed=targetId, local=fixed??state.self, nodes=proxyData.nodes;
+  const fill=id=>{
+    const exclusions=group.targets.find(target=>target.node===id)?.exits??[];
+    const options=nodes.filter(n=>n.id!==id&&!exclusions.includes(n.id));
+    return options.length?options.map(n=>option(n.id,n.name)).join(''):option('','Нет доступных выходов','');
+  };
+  const target=fixed?input('target-display',nodeName(fixed),'readonly'):
+    select('target',nodes.map(n=>option(n.id,n.name,local)).join(''));
+  showModal('Назначить группу',label('Узел применения',target)+
+    label('Узел выхода',select('exit',fill(local),'required'),'mt-3'),{action:'Назначить',
+    attach(form){form.elements.target?.addEventListener('change',e=>{form.elements.exit.innerHTML=fill(e.target.value);});},
     onSave:values=>changeProxy(proxyUrl('/groups/nodes',{group:group.name}),'POST',
-      {target:values.get('target'),exit:values.get('exit')},'Группа назначена.')
+      {target:fixed??values.get('target'),exit:values.get('exit')},'Группа назначена.')
   });
 }
 
@@ -914,28 +1029,30 @@ function proxyExitAction(action, key) {
   const direction=action==='priority-up'?'up':'down';
   if(!exit)return;
   if(action==='remove-exit'){
-    const path=groupName?proxyUrl('/groups/nodes',{group:groupName,target:target?.node,exit}):proxyUrl('/rules',{destination:rule.destination,exit});
+    const path=groupName?proxyUrl('/groups/nodes',{group:groupName,target:target?.node??targetId,exit}):proxyTargetUrl('/rules',{destination:rule.destination,exit});
     confirm('Удалить выход?',proxyNodeName(exit)+' будет удалён из списка выходов.',
       ()=>changeProxy(path,'DELETE',undefined,'Выход удалён.'));
   }else{
-    const path=groupName?proxyUrl('/groups/nodes/priority/'+direction,{group:groupName}):proxyUrl('/rules/priority/'+direction);
-    const body=groupName?{target:target?.node,exit}:{destination:rule.destination,exit};
+    const path=groupName?proxyUrl('/groups/nodes/priority/'+direction,{group:groupName}):proxyTargetUrl('/rules/priority/'+direction);
+    const body=groupName?{target:target?.node??targetId,exit}:{destination:rule.destination,exit};
     void changeProxy(path,'POST',body,'Приоритет выхода обновлён.').catch(error=>showToast(error.message,true));
   }
 }
 
 
 function forwardsPage() {
-  return header(button('Создать проброс','plus','new-forward','','btn-primary',!state.nodes.length))+
-    '<section class="card">'+cardHead('Пробросы в кластере',badge('TCP'))+
+  const title=targetId?'Входящие пробросы':'Пробросы в кластере';
+  return '<div id="forward-heading"></div><section class="card">'+cardHead(title,badge('TCP'))+
     '<div class="table-responsive"><table class="table card-table node-table"><thead><tr>'+
     '<th>Точка входа</th><th>Узел выхода</th><th>Назначение</th><th><span class="visually-hidden">Действия</span></th></tr>'+
     '</thead><tbody id="forward-rows"></tbody></table></div></section>';
 }
 function updateForwards() {
-  const create=$('main').querySelector('[data-do="new-forward"]');
-  if(create)create.disabled=!state.nodes.length;
-  patch('forward-rows',state.rules.map(f=>
+  if(!$('forward-rows'))return;
+  patch('forward-heading',header(button('Создать проброс','plus','new-forward','','btn-primary',targetId?!node(targetId):!state.nodes.length),
+    pageTitle('forwards'),targetId?nodeName(targetId):sections.forwards.subtitle));
+  const rules=targetId?state.rules.filter(rule=>rule.in===targetId):state.rules;
+  patch('forward-rows',rules.map(f=>
     '<tr><td><strong>'+esc(nodeName(f.in))+'</strong><div class="mono">'+esc(f.inAddress??'0.0.0.0')+':'+esc(f.inPort)+'</div>'+
     '<div class="node-meta">'+esc(f.inInterface??'Все интерфейсы')+'</div></td><td><strong>'+esc(f.via?nodeName(f.via):'Автоматически')+
     '</strong><div class="node-meta">'+esc(f.outInterface?[f.outInterface,f.outAddress].filter(Boolean).join(' · '):'Системный маршрут')+
@@ -983,10 +1100,11 @@ function startForwardForm(form) {
 }
 
 function newForward() {
-  const options=availableOptions(state.self);
-  if(!options)return;
+  const fixed=targetId, options=availableOptions(state.self);
+  if(!options||fixed&&!node(fixed))return;
+  const entryOptions=fixed?option(fixed,nodeName(fixed),fixed):options;
   const portAttrs='type="number" min="1" max="65535" required';
-  const entry='<fieldset><legend>Точка входа</legend>'+label('Узел входа',select('inNode',options))+
+  const entry='<fieldset><legend>Точка входа</legend>'+label('Узел входа',select('inNode',entryOptions,fixed?'disabled':''))+
     label('Интерфейс и IPv4',select('inInterface','','disabled'),'mt-2')+
     '<div class="form-hint" id="in-interface-hint"></div>'+label('Входной TCP-порт',input('inPort','8080',portAttrs),'mt-2')+'</fieldset>';
   const exit='<fieldset><legend>Точка выхода</legend>'+label('Узел выхода',select('outNode',options))+
@@ -998,7 +1116,7 @@ function newForward() {
       const incoming=values.get('inInterface'),outgoing=values.get('outInterface');
       if(!incoming||!outgoing)throw new Error('Дождитесь списка интерфейсов.');
       const a=incoming==='auto'?{address:'0.0.0.0'}:JSON.parse(incoming),b=outgoing==='auto'?{}:JSON.parse(outgoing);
-      const body={inNode:values.get('inNode'),inPort:Number(values.get('inPort')),inAddress:a.address,inInterface:a.name,
+      const body={inNode:fixed??values.get('inNode'),inPort:Number(values.get('inPort')),inAddress:a.address,inInterface:a.name,
         outNode:values.get('outNode'),outAddress:b.address,outInterface:b.name,destination:values.get('destination').trim(),
         destinationPort:Number(values.get('destinationPort'))};
       const result=await request('/api/forwards',{method:'POST',body});
@@ -1049,6 +1167,8 @@ function nodeLocation(id) {
 }
 
 function action(name,id) {
+  if(name==='select-target'){selectTarget(id);return;}
+  if(active==='storage'){void storageView.action?.(name,id);return;}
   const group=selectedGroup();
   switch(name){
     case 'fit':globe?.fit();break;
@@ -1066,21 +1186,21 @@ function action(name,id) {
     case 'show-route':
       if(findRoute()){routeState.highlighted=true;navigate(nodePath('map',routeState.to));}
       break;
-    case 'new-rule':if(proxyData)newRule(id);break;
-    case 'new-group':newGroup();break;
+    case 'new-rule':if(targetId&&!proxyGroupView()&&proxyData?.status)newRule(id);break;
+    case 'new-group':if(!targetId)newGroup();break;
     case 'select-group':groupId=id;updateProxy();break;
     case 'remove-group':
-      if(group)confirm('Удалить группу?',group.name+' и её назначения будут удалены.',
+      if(!targetId&&group)confirm('Удалить группу?',group.name+' и её назначения будут удалены.',
         ()=>changeProxy(proxyUrl('/groups',{group:group.name}),'DELETE',undefined,'Группа удалена.'));
       break;
     case 'add-addresses':
-      if(group)showModal('Добавить адреса',label('Домены, IP и подсети',
+      if(!targetId&&group)showModal('Добавить адреса',label('Домены, IP и подсети',
         '<textarea class="form-control" name="addresses" rows="3" placeholder="example.org, *.example.net, 203.0.113.0/24" required></textarea>'),
         {action:'Добавить',onSave:values=>changeProxy(proxyUrl('/groups/addresses',{group:group.name}),
           'POST',{address:values.get('addresses')},'Адреса добавлены.')});
       break;
     case 'remove-address':
-      if(group){
+      if(!targetId&&group){
         const address=group.addresses[Number(id)];
         if(address)confirm('Удалить адрес?',address+' будет удалён из группы «'+group.name+'».',
           ()=>changeProxy(proxyUrl('/groups/addresses',{group:group.name,address}),'DELETE',undefined,'Адрес удалён.'));
@@ -1112,54 +1232,125 @@ function closeMobileMenu() {
   $('mobile-menu').setAttribute('aria-expanded','false');
 }
 
-function activePath() {
-  const parts=window.location.pathname.split('/').filter(Boolean);
-  const page=Object.keys(sections).find(key=>pathGet(key)==='/'+(parts[0]??''))??'overview';
-  let detail='';
-  try { detail=decodeURIComponent(parts[1]??''); }
-  catch { /* Некорректный адрес не выбирает узел. */ }
-  return {page,detail};
+const nodePages=new Set(['overview','proxy','forwards','storage']);
+
+function activePath(pathname) {
+  let parts;
+  try{parts=pathname.split('/').filter(Boolean).map(decodeURIComponent);}
+  catch{return null;}
+  const [root='',argument='',section='',...scopedDetail]=parts;
+  if(root==='node'){
+    if(!/^[a-f0-9]{16}$/i.test(argument)||!nodePages.has(section))return null;
+    return {page:section,target:argument.toLowerCase(),detail:scopedDetail};
+  }
+  const page=Object.keys(sections).find(key=>pathGet(key)==='/'+root);
+  return page?{page,target:null,detail:parts.slice(1)}:null;
+}
+
+function renderTargetPicker() {
+  const currentName=targetId?nodeName(targetId):'Кластер';
+  const item=(n,level=0)=>{
+    const selected=n?n.id===targetId:!targetId, name=n?.name??'Кластер', parent=node(n?.parent);
+    const hasStatus=n&&!reachable(n);
+    const accessibleName=name+(parent?' — дочерний узел '+parent.name:'')+(hasStatus?' — нет свежих данных':'');
+    return '<button type="button" class="dropdown-item'+(level?' target-child':'')+'" data-do="select-target" data-id="'+esc(n?.id??'')+
+      '" aria-label="'+esc(accessibleName)+'"'+(selected?' aria-current="true"':'')+
+      (level?' style="padding-inline-start:'+(9+Math.min(level,4)*16)+'px"':'')+'>'+icon(n?(level?'chevron':'server'):'network')+
+      '<span class="skip-wrap">'+esc(name)+'</span>'+
+      (selected?icon('check'):hasStatus?'<i class="status-dot warn" aria-hidden="true"></i>':'')+'</button>';
+  };
+  const toggle=$('target-toggle');
+  toggle.setAttribute('aria-label','Цель управления — '+currentName);
+  toggle.title=currentName;
+  patch('target-toggle',(targetId?icon('server'):icon('network'))+'<span class="target-name">'+esc(currentName)+'</span>');
+  patch('target-menu',item(null)+'<div class="dropdown-divider"></div><div class="dropdown-header">Узлы</div>'+
+    '<div class="target-node-list">'+orderedNodes().map(({n,branch})=>item(n,branch.length)).join('')+
+    (state.nodes.length?'':'<div class="text-secondary px-2 py-1">'+esc(loaded?'Узлов пока нет.':'Загрузка узлов…')+'</div>')+'</div>');
+}
+
+function updateTargetContext() {
+  renderTargetPicker();
+  patch('breadcrumb','<span class="crumb-prefix">'+esc(targetId?nodeName(targetId):'Кластер')+
+    '</span><span class="crumb-divider" aria-hidden="true">/</span>'+esc(pageTitle(active)));
+}
+
+function selectTarget(id) {
+  const selected=id||null;
+  if(selected&&!node(selected))return;
+  tabler.Dropdown.getOrCreateInstance($('target-toggle')).hide();
+  if(selected===targetId){
+    $('target-toggle').focus();
+    return;
+  }
+  if(active==='proxy'){
+    navigate(scopedPath(selected,'proxy',!selected||!targetId||subpage==='groups'?'groups':'rules'));
+    return;
+  }
+  if(active==='storage'){
+    navigate(targetId&&selected&&subpage==='blocks'?scopedPath(selected,'storage','blocks'):scopedPath(selected,'storage'));
+    return;
+  }
+  navigate(scopedPath(selected,active==='forwards'?'forwards':'overview'));
 }
 
 function navigate(path) {
   if(location.pathname===path)return;
+  if($('dialog').classList.contains('show'))modal.hide();
   history.pushState(null,'',path);
   renderPage(true);
 }
 
 function updateVisiblePage() {
-  if(active==='overview')updateOverview();
+  if(active==='overview'){
+    if(targetId)updateNodeDetails();
+    else updateOverview();
+  }
   if(active==='nodes'){fillNodes();updateNodeDetails();}
   if(active==='routes')updateRoutes();
   if(active==='map')updateGlobe();
+  if(active==='settings')updateClusterSettings();
   if(active==='proxy')updateProxy();
   if(active==='forwards')updateForwards();
+  if(active==='storage')storageView.onState?.();
+}
+
+function updateNavigation() {
+  const network=targetId?'':'<div class="nav-section">Сеть</div>'+navItem('nodes')+navItem('routes')+navItem('map')+navItem('settings');
+  patch('navigation',navItem('overview')+network+'<div class="nav-section">Данные</div>'+navItem('storage')+
+    '<div class="nav-section">Доступ</div>'+navItem('proxy')+navItem('forwards'));
 }
 
 function renderPage(focus=false) {
-  const {page,detail}=activePath(), previous=active;
+  const route=activePath(location.pathname)??{page:'overview',target:null,detail:[]};
+  const {page,target,detail}=route, previous=active;
+  const [selected='']=detail;
+  if(previous==='storage')storageView.dispose?.();
   if(page!=='map'&&globe){globe.dispose();globe=null;}
   if(page==='map'&&previous!=='map')globeCollapsed=true;
-  if(page==='map')selectedMap=detail||null;
-  if(page==='routes'&&detail)routeState.to=detail;
-  if(page!=='nodes'||detail!==metricsNode){
+  if(page==='map')selectedMap=selected||null;
+  if(page==='routes'&&selected)routeState.to=selected;
+  const keepGlobe=page==='map'&&previous==='map'&&globe;
+  active=page;
+  targetId=target;
+  subpage=selected;
+  if(detailNodeId()!==metricsNode){
     metricsRequest?.abort();
     metricsRequest=null;
     metrics=null;
     metricsNode=null;
   }
-  const keepGlobe=page==='map'&&previous==='map'&&globe;
-  active=page;
-  subpage=detail;
-  document.title=sections[active].title+' · PNT';
-  patch('navigation',navItem('overview')+'<div class="nav-section">Сеть</div>'+navItem('nodes')+navItem('routes')+navItem('map')+
-    '<div class="nav-section">Доступ</div>'+navItem('proxy')+navItem('forwards'));
-  patch('breadcrumb','<span class="crumb-prefix">ACP</span><span class="crumb-divider" aria-hidden="true">/</span>'+sections[active].title);
+  syncProxyView();
+  document.title=pageTitle(active)+(target?' · '+nodeName(target):'')+' · PNT';
+  updateNavigation();
+  $('sidebar').querySelector('.brand').href=scopePath('overview');
+  updateTargetContext();
   closeMobileMenu();
   updateSidebar();
   if(!keepGlobe){
     mapObserver?.disconnect();
-    const pages={overview:overviewPage,nodes:nodesPage,routes:routesPage,map:globePage,proxy:proxyPage,forwards:forwardsPage};
+    clearNodeLocationMap();
+    const pages={overview:target?nodeOverviewPage:overviewPage,nodes:nodesPage,routes:routesPage,map:globePage,proxy:proxyPage,
+      forwards:forwardsPage,settings:clusterSettingsPage,storage:()=>storageView.render({target,detail})};
     $('main').innerHTML=pages[active]();
     if(active==='map'){
       const host=$('globe-scene');
@@ -1167,17 +1358,18 @@ function renderPage(focus=false) {
       mapObserver=new ResizeObserver(()=>globe?.resize());
       mapObserver.observe(host);
     }
-    if(active==='overview'){
+    if(active==='overview'&&!target){
       mapObserver=new ResizeObserver(drawTopology);
       mapObserver.observe($('topology'));
       loadTopology();
     }
   }
   updateVisiblePage();
+  if(active==='storage')void storageView.refresh?.();
   void refreshMetrics();
   void refreshProxy();
   if(focus){
-    const title=$('node-details-title');
+    const title=active==='nodes'?$('node-details-title'):null;
     if(title){
       title.focus({preventScroll:true});
       title.closest('section').scrollIntoView({block:'nearest'});
@@ -1190,7 +1382,9 @@ function renderPage(focus=false) {
 
 function reportConnection() {
   const marker=online?'ok':loaded?'warn':'';
-  patch('connection-status','<i class="status-dot '+marker+'"></i> '+esc(online?'Связь с PNT':stateIssue||'Подключение…'));
+  const status=online?'Связь с PNT':stateIssue||'Подключение…';
+  $('connection-status').title=status;
+  patch('connection-status','<i class="status-dot '+marker+'" aria-hidden="true"></i><span>'+esc(status)+'</span>');
 }
 
 function applyState(data, onlineNow=false) {
@@ -1211,8 +1405,11 @@ function applyState(data, onlineNow=false) {
       esc(self.name)+'</strong><small>Локальный узел</small></div>');
   }
   reportConnection();
+  updateNavigation();
+  updateTargetContext();
+  if(targetId)document.title=pageTitle(active)+' · '+nodeName(targetId)+' · PNT';
   updateVisiblePage();
-  if(active==='nodes'&&metricsNode!==subpage)void refreshMetrics();
+  if(detailNodeId()&&metricsNode!==detailNodeId())void refreshMetrics();
 }
 
 async function refreshState() {
@@ -1247,8 +1444,7 @@ document.addEventListener('click',event=>{
   if(event.target.closest('#mobile-backdrop'))closeMobileMenu();
   if(!$link||event.defaultPrevented||event.button||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey||$link.target||$link.download)return;
   const target=new URL($link.href,location.href);
-  if(target.origin!==location.origin||!Object.values(sections).some(s=>s.path===target.pathname||
-    s.path!=='/'&&target.pathname.startsWith(s.path+'/')))return;
+  if(target.origin!==location.origin||!activePath(target.pathname))return;
   event.preventDefault();
   if($link.dataset.group){
     groupId=proxyData?.groups.find(g=>g.name===$link.dataset.group)?.id??groupId;
@@ -1257,9 +1453,11 @@ document.addEventListener('click',event=>{
   navigate(target.pathname);
 });
 document.addEventListener('input',event=>{
+  if(active==='storage')storageView.input?.(event.target);
   if(event.target.id==='node-query'){nodeQuery=event.target.value;fillNodes();}
 });
 document.addEventListener('change',event=>{
+  if(active==='storage')storageView.change?.(event.target);
   const {id,value,checked}=event.target;
   if(id==='route-from'||id==='route-to'){
     routeState[id==='route-from'?'from':'to']=value;
@@ -1268,7 +1466,7 @@ document.addEventListener('change',event=>{
   }
   if(id==='graph-link'){routeState.channel=value;updateRoutes();}
   if(id==='globe-node'&&value)selectGlobeNode(value);
-  if(id==='proxy-enabled')void changeProxy(proxyUrl('/enabled'),'PUT',{enabled:checked},
+  if(id==='proxy-enabled'&&targetId)void changeProxy(proxyTargetUrl('/enabled'),'PUT',{enabled:checked},
     checked?'Проксирование включено.':'Проксирование выключено.').catch(error=>showToast(error.message,true));
 });
 document.addEventListener('keydown',event=>{
@@ -1281,7 +1479,7 @@ window.addEventListener('popstate',()=>{
   renderPage(true);
 });
 window.addEventListener('resize',()=>{
-  if(active==='nodes')updateMonitor();
+  if(detailNodeId())updateMonitor();
   if(active==='routes')updateRoutes();
 });
 document.addEventListener('visibilitychange',()=>{

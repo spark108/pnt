@@ -146,7 +146,8 @@ static class WebChecks
             proxyHosts, TimeSpan.FromSeconds(15), () => db.Nodes().Select(node => IPAddress.Parse(node.Ip)).ToArray()));
         var revision=new string('a',40);
         using var storage=new StorageControl(folder,self,cert,installationDirectory:folder);
-        storage.Attach(new StorageNetwork(db, cert));
+        var storageNetwork = new StorageNetwork(db, cert);
+        storage.Attach(storageNetwork);
         var sensors = new NodeMetrics();
         sensors.Sample();
         NodeMetricsResult SensorSnapshot(string node) => node == self ? sensors.Read() : NodeMetricsResult.Empty("unsupported");
@@ -168,7 +169,17 @@ static class WebChecks
             var root = files.List("system", "/var/www").Single(file => file.Entry.Name == "html");
             return root.Entry.Directory && files.List(root.Entry.Id).Length == 0;
         }, default), "The active web root was missing before a bundle was available.");
-        var panel=new WebPanel(db,cert,proxy,0,ionHttp) { ReadSensorFile = storage.ReadSensorFile };await panel.Refresh();
+        var storageOperations = new CoordinatorNodeOperations(db, cert, null, new RouteTransport(db, cert),
+            (operation, token) => operation.Kind == WebStorage.Operation
+                ? storage.ApplyWebStorage(operation.Payload, storageNetwork, token)
+                : throw new ArgumentException("Unexpected operation in the Storage web fixture."));
+        var panel=new WebPanel(db,cert,proxy,0,ionHttp)
+        {
+            ReadSensorFile = storage.ReadSensorFile,
+            Storage = storage,
+            SubmitNodeOperation = storageOperations.Submit
+        };
+        await panel.Refresh();
         using var client=new HttpClient(new HttpClientHandler{ServerCertificateCustomValidationCallback=(_,_,_,_)=>true}){BaseAddress=new Uri("https://127.0.0.1:"+panel.ListeningPort)};
         const string sensorApi = "/api/storage/system/dev/cluster/sensors/";
         const string sensorDirectory = "/dev/cluster/sensors";
@@ -180,6 +191,12 @@ static class WebChecks
             Assert((await client.GetAsync("/api/cesium/ion/v1/assets/11/endpoint")).StatusCode==HttpStatusCode.Unauthorized,"Ion endpoint bypassed authentication");
             client.DefaultRequestHeaders.Authorization=new AuthenticationHeaderValue("Basic",Convert.ToBase64String(Encoding.UTF8.GetBytes("admin:web-test-password")));
             Assert((await client.GetAsync("/")).StatusCode==HttpStatusCode.ServiceUnavailable,"Unpublished web assets unexpectedly served.");
+            using (var unauthenticatedStorage = new HttpRequestMessage(HttpMethod.Get, "/api/storage/areas"))
+            {
+                unauthenticatedStorage.Headers.Authorization = new AuthenticationHeaderValue("Basic", "invalid");
+                Assert((await client.SendAsync(unauthenticatedStorage)).StatusCode == HttpStatusCode.Unauthorized,
+                    "Storage inventory bypassed web authentication");
+            }
             using (var unauthenticatedSensor = new HttpRequestMessage(HttpMethod.Get, sensorApi + self))
             {
                 unauthenticatedSensor.Headers.Authorization = new AuthenticationHeaderValue("Basic", "invalid");
@@ -295,16 +312,26 @@ static class WebChecks
             Assert((await client.PostAsJsonAsync(proxyRules, rule)).StatusCode == HttpStatusCode.Forbidden, "Proxy API bypassed CSRF");
             Assert((await client.PostAsJsonAsync(proxyPriority + "up", rule)).StatusCode == HttpStatusCode.Forbidden, "Priority API bypassed CSRF");
             Assert((await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup })).StatusCode == HttpStatusCode.Forbidden, "Group API bypassed CSRF");
+            Assert((await client.PostAsJsonAsync("/api/storage/areas", new { name = "web-check" })).StatusCode == HttpStatusCode.Forbidden,
+                "Storage mutation bypassed CSRF");
             client.DefaultRequestHeaders.Add("X-PNT-CSRF",csrf);
-            foreach (var page in new[] { "/", "/nodes", "/nodes/" + self, "/routes", "/map", "/proxy", "/proxy/groups", "/forwards" })
+            foreach (var page in new[] { "/", "/nodes", "/nodes/" + self, "/routes", "/map", "/proxy", "/proxy/groups", "/forwards",
+                "/settings", "/storage", "/storage/area/" + StorageMetadata.General, "/node/" + self + "/overview",
+                "/node/" + self + "/proxy/groups", "/node/" + self + "/storage/blocks" })
                 Assert((await client.GetByteArrayAsync(page)).SequenceEqual(expectedHtml), "The ACP shell is unavailable at " + page);
-            foreach (var (asset, type) in new[] { ("acp.js", "text/javascript"), ("acp-globe.js", "text/javascript"), ("tabler.min.js", "text/javascript"),
-                ("acp.css", "text/css"), ("tabler.min.css", "text/css") })
+            foreach (var asset in WebBundle.AcpAssets)
             {
                 using var response = await client.GetAsync("/assets/" + asset);
+                var type = asset.EndsWith(".css", StringComparison.Ordinal) ? "text/css" : "text/javascript";
                 Assert(response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType == type, "Missing ACP asset " + asset);
             }
+            await CheckStorageHttp(folder, storage, client, self);
             var proxyState = await client.GetFromJsonAsync<JsonElement>("/api/proxy");
+            var clusterProxy = await client.GetFromJsonAsync<JsonElement>(proxyGroups);
+            Assert(clusterProxy.GetProperty("status").ValueKind == JsonValueKind.Null &&
+                clusterProxy.GetProperty("groups").ValueKind == JsonValueKind.Array, "Cluster proxy view attempted to read a node's proxy");
+            Assert((await client.GetAsync("/api/proxy?target=not-a-node")).StatusCode == HttpStatusCode.BadRequest,
+                "An invalid selected target fell back to the panel's own proxy");
             Assert(proxyState.GetProperty("node").GetProperty("id").GetString() == self &&
                 proxyState.GetProperty("exits").EnumerateArray().All(node => node.GetProperty("id").GetString() != self) &&
                 !proxyState.GetProperty("status").GetProperty("enabled").GetBoolean(), "Wrong proxy node or initial status");
@@ -400,6 +427,7 @@ static class WebChecks
             var removedGroup = await ProxySnapshot(await client.DeleteAsync(proxyGroups + groupQuery));
             Assert(removedGroup.GetProperty("groups").GetArrayLength() == 0 &&
                 ProxyGroups.Find(db.ProxyGroupSnapshot(), managedGroup)?.Removed == true, "Group deletion was not persisted or hidden from the list");
+            panel.SubmitNodeOperation = null;
             await CheckNodeEdits(folder, db, panel, client, self);
             using var events=await client.GetAsync("/api/events",HttpCompletionOption.ResponseHeadersRead);
             using var reader=new StreamReader(await events.Content.ReadAsStreamAsync());
@@ -437,6 +465,74 @@ static class WebChecks
             Console.WriteLine("PASS: geolocation, web auth/CSRF, local Cesium assets, SSE live ping and proxy rule management.");
         }
         finally{await panel.Stop();}
+    }
+
+    static async Task CheckStorageHttp(string folder, StorageControl storage, HttpClient client, string self)
+    {
+        const string areas = "/api/storage/areas";
+        var node = "/api/storage/nodes/" + self;
+        var initial = await client.GetFromJsonAsync<JsonElement>(areas);
+        Assert(initial.EnumerateArray().Count(area => area.GetProperty("fixed").GetBoolean()) == 2,
+            "The ACP didn't return both fixed Storage areas");
+        using (var fixedRemove = await client.DeleteAsync(areas + "/" + StorageMetadata.SystemArea))
+            Assert(!fixedRemove.IsSuccessStatusCode, "The ACP removed system");
+
+        using var create = await client.PostAsJsonAsync(areas, new { name = "web-check", policy = "balanced" });
+        Assert(create.IsSuccessStatusCode, "Couldn't create a Storage area: " + await create.Content.ReadAsStringAsync());
+        var id = (await create.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var areaPath = areas + "/" + id;
+        using (var policy = await client.PatchAsJsonAsync(areaPath + "/policy", new { policy = "protected", minimum = 1, target = 3 }))
+            Assert(policy.IsSuccessStatusCode, "ACP Storage policy setting failed");
+        var details = await client.GetFromJsonAsync<JsonElement>(areaPath);
+        Assert(details.GetProperty("target").GetInt32() == 3 && details.GetProperty("canRemove").GetBoolean(),
+            "Area details did not reflect the committed policy and empty state");
+        using (var remove = await client.DeleteAsync(areaPath))
+            Assert(remove.IsSuccessStatusCode, "Empty Storage area wasn't removed");
+        Assert((await client.GetAsync(areaPath)).StatusCode == HttpStatusCode.NotFound, "Removed Storage area still visible");
+
+        var local = await client.GetFromJsonAsync<JsonElement>(node + "/volumes");
+        var defaultId = local.GetProperty("volumes").EnumerateArray().Single(volume => volume.GetProperty("default").GetBoolean())
+            .GetProperty("id").GetGuid();
+        using (var rejectDefault = await client.DeleteAsync(node + "/volumes/" + defaultId))
+            Assert(!rejectDefault.IsSuccessStatusCode, "ACP removed the default volume");
+        var path = Directory.CreateDirectory(Path.Combine(folder, "acp-volume")).FullName;
+        using var add = await client.PostAsJsonAsync(node + "/volumes", new { path, priority = 2 });
+        Assert(add.IsSuccessStatusCode, "Couldn't register volume through ACP: " + await add.Content.ReadAsStringAsync());
+        var volumeId = (await add.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        var volumePath = node + "/volumes/" + volumeId;
+        using (var change = await client.PatchAsJsonAsync(volumePath, new { mode = "read-only", priority = 9, limit = 0 }))
+            Assert(change.IsSuccessStatusCode, "Could not edit volume mode, priority and limit");
+        local = await client.GetFromJsonAsync<JsonElement>(node + "/volumes");
+        var entry = local.GetProperty("volumes").EnumerateArray().Single(volume => volume.GetProperty("id").GetGuid() == volumeId);
+        Assert(entry.GetProperty("mode").GetString() == "read-only" && entry.GetProperty("priority").GetInt32() == 9,
+            "ACP volume changes didn't persist");
+        using (var offline = await client.PatchAsJsonAsync(volumePath, new { mode = "offline" }))
+            Assert(offline.IsSuccessStatusCode, "Empty volume did not detach through Storage");
+        using (var remove = await client.DeleteAsync(volumePath))
+            Assert(remove.IsSuccessStatusCode, "Empty detached volume was not removed");
+        using (var balance = await client.PatchAsJsonAsync(node + "/balance", new { mode = "most-free" }))
+            Assert(balance.IsSuccessStatusCode, "Failed to set allocation mode");
+        using (var restore = await client.PatchAsJsonAsync(node + "/balance", new { mode = "same-volume" }))
+            Assert(restore.IsSuccessStatusCode, "Failed to restore allocation mode");
+
+        using var content = new MemoryStream("PNT ACP HTTP placement fixture"u8.ToArray());
+        await storage.UseFilesAsync(files => files.Write("general", "/acp-block.txt", content, null, default), default);
+        var generalBlocks = node + "/blocks?area=" + StorageMetadata.General + "&limit=1";
+        var page = await client.GetFromJsonAsync<JsonElement>(generalBlocks);
+        var block = page.GetProperty("items").EnumerateArray().Single();
+        Assert(block.GetProperty("volumes").EnumerateArray().Single().GetGuid() == defaultId,
+            "Real block was not found on the default volume");
+        var blockDetails = await client.GetFromJsonAsync<JsonElement>(node + "/blocks/" + StorageMetadata.General + "/" +
+            block.GetProperty("hash").GetString());
+        Assert(blockDetails.GetProperty("files").EnumerateArray().Single().GetProperty("path").GetString() == "/acp-block.txt",
+            "Block detail omitted its actual file reference");
+        var systemBlocks = await client.GetFromJsonAsync<JsonElement>(node + "/blocks?area=" + StorageMetadata.SystemArea + "&limit=1");
+        var systemHash = systemBlocks.GetProperty("items")[0].GetProperty("hash").GetString();
+        var systemBlock = await client.GetFromJsonAsync<JsonElement>(node + "/blocks/" + StorageMetadata.SystemArea + "/" + systemHash);
+        Assert(systemBlock.GetProperty("files").GetArrayLength() == 0, "A system block exposed protected file names");
+        var remote = await client.GetAsync("/api/storage/nodes/bbbbbbbbbbbbbbbb/volumes");
+        Assert(!remote.IsSuccessStatusCode, "Remote storage read silently returned local data without a coordinator");
+        Console.WriteLine("PASS: authenticated Storage areas, volumes, policies and real block placement through ACP HTTP.");
     }
 
     static void CheckWebBundleProfile(string folder)

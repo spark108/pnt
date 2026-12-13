@@ -12,7 +12,9 @@ internal static class WebBundle
     static readonly string[] SharedNames = ["index.html", "geography.json", "cesium.zip"];
     static readonly string[] LegacyProxy = ["proxy/index.html", "proxy/proxy.css", "proxy/proxy.js"];
     static readonly string[] Acp = ["acp.css", "acp.js", "acp-globe.js", "tabler.min.css", "tabler.min.js"];
-    static readonly HashSet<string> AllowedNames = new([.. SharedNames, .. LegacyProxy, .. Acp], StringComparer.Ordinal);
+    static readonly string[] AcpTarget = ["acp-storage.css", "acp-storage.js", "tabler-vector-map.min.js", "tabler-vector-world.min.js"];
+    internal static IReadOnlyList<string> AcpAssets { get; } = [.. Acp, .. AcpTarget];
+    static readonly HashSet<string> AllowedNames = new([.. SharedNames, .. LegacyProxy, .. AcpAssets], StringComparer.Ordinal);
 
     internal static string Name(string revision) => "pnt-web-" + revision;
     internal static bool IsName(string name) => name.StartsWith("pnt-web-", StringComparison.Ordinal) &&
@@ -24,7 +26,13 @@ internal static class WebBundle
         var output = new MemoryStream();
         try
         {
-            var panel = Acp.Any(name => File.Exists(Path.Combine(directory, name))) ? Acp : LegacyProxy;
+            var index = Path.Combine(directory, "index.html");
+            if (new FileInfo(index) is not { Exists: true, Length: > 0 and <= Maximum, LinkTarget: null })
+                throw new InvalidDataException("Отсутствует файл веб-панели: index.html");
+            var panel = AcpAssets.Any(name => File.Exists(Path.Combine(directory, name))) ?
+                AcpTarget.Any(name => File.Exists(Path.Combine(directory, name))) || UsesTargetAssets(File.ReadAllText(index))
+                    ? AcpAssets : Acp
+                : LegacyProxy;
             string[] names = ["index.html", .. panel, "geography.json", "cesium.zip"];
             using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
                 foreach (var name in names)
@@ -56,12 +64,16 @@ internal static class WebBundle
     {
         var files = ReadZip(input, AllowedNames.Contains, Maximum);
         var acpCount = Acp.Count(files.ContainsKey);
+        var targetCount = AcpTarget.Count(files.ContainsKey);
         var proxyCount = LegacyProxy.Count(files.ContainsKey);
-        var completeAcp = acpCount == Acp.Length && (proxyCount == 0 || proxyCount == LegacyProxy.Length);
-        var completeLegacy = acpCount == 0 && proxyCount == LegacyProxy.Length;
+        var completeAcp = acpCount == Acp.Length && (targetCount == 0 || targetCount == AcpTarget.Length) &&
+            (proxyCount == 0 || proxyCount == LegacyProxy.Length);
+        var completeLegacy = acpCount == 0 && targetCount == 0 && proxyCount == LegacyProxy.Length;
         if (SharedNames.Any(name => !files.ContainsKey(name)) || (!completeAcp && !completeLegacy) ||
             files.Values.Any(data => data.Length == 0))
             throw new InvalidDataException("Комплект веб-панели неполный.");
+        if (completeAcp && targetCount == 0 && UsesTargetAssets(Encoding.UTF8.GetString(files["index.html"])))
+            throw new InvalidDataException("Отсутствуют файлы управления узлами и хранилищем Tabler ACP.");
         if (completeLegacy) EnsureLegacyIndex(files["index.html"]);
         using var cesium = new MemoryStream(files["cesium.zip"], writable: false);
         var globe = ReadZip(cesium, PortableAssetPath, 96 * 1024 * 1024);
@@ -71,6 +83,8 @@ internal static class WebBundle
             foreach (var name in LegacyProxy) files.Remove(name);
         return (files, globe);
     }
+
+    static bool UsesTargetAssets(string index) => AcpTarget.Any(name => index.Contains(name, StringComparison.Ordinal));
 
     static void EnsureLegacyIndex(byte[] index)
     {

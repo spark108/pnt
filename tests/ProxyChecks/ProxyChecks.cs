@@ -753,6 +753,23 @@ static class ProxyChecks
             await hostedProxy.ApplyCoordinatedSettings(coordinated, token);
             var added = await Remote(request with { Command = "list" });
             Check(added is { Enabled: false, Active: 0 } && added.Rules is [{ Destination: "*.example.net", Priority: 1 }], "Typed rule not stored");
+            var webProxy = new WebProxyTarget(sourceDb, a, source, transport: route);
+            Check((await webProxy.Status(exit.Id, token)).Rules.SequenceEqual(added.Rules) &&
+                (await webProxy.Status(null, token)).Rules.Length == 0, "Web proxy status ignored its selected node");
+            try
+            {
+                await webProxy.Status(exit.Name, token);
+                throw new InvalidOperationException("Web proxy accepted a display name as a target ID");
+            }
+            catch (ArgumentException) { }
+            try
+            {
+                await webProxy.Change(exit.Id, "remove", request.Name, request.Via, token);
+                throw new InvalidOperationException("Web proxy changed a remote node without a coordinator");
+            }
+            catch (IOException error) when (error.Message.Contains("координатор", StringComparison.Ordinal)) { }
+            Check(ProxyControl.Read(exitDb).Rules.SequenceEqual(added.Rules) && ProxyControl.Read(sourceDb).Rules.Length == 0,
+                "Web proxy changed settings after refusing an uncoordinated operation");
             exitDb.Set(ProxyControl.StateKey, JsonSerializer.Serialize(new { enabled = false,
                 rules = new[] { new { destination = "*.example.net", exit = original.Id } } }, App.Json));
             var listed = await Remote(request with { Command = "list" });

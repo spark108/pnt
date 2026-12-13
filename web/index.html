@@ -8,6 +8,7 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/tabler.min.css">
 <link rel="stylesheet" href="/assets/acp.css">
+<link rel="stylesheet" href="/assets/acp-storage.css">
 </head>
 <body>
 <div class="app">
@@ -22,11 +23,17 @@
   <button class="mobile-backdrop" id="mobile-backdrop" type="button" aria-label="Закрыть меню"></button>
   <div class="page-content">
     <header class="acp-topbar">
-      <div class="d-flex align-items-center gap-3">
+      <div class="topbar-current d-flex align-items-center gap-3">
         <button class="btn btn-icon mobile-menu" id="mobile-menu" aria-label="Открыть меню" aria-expanded="false" aria-controls="sidebar" data-icon="menu"></button>
         <span id="breadcrumb"></span>
       </div>
-      <span id="connection-status" class="connection-label"><i class="status-dot"></i> Подключение…</span>
+      <div class="topbar-controls">
+        <span id="connection-status" class="connection-label"><i class="status-dot" aria-hidden="true"></i><span>Подключение…</span></span>
+        <div class="dropdown target-dropdown">
+          <button class="btn btn-outline-secondary dropdown-toggle target-trigger" id="target-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" aria-controls="target-menu">Кластер</button>
+          <div id="target-menu" class="dropdown-menu dropdown-menu-end target-menu" aria-labelledby="target-toggle"></div>
+        </div>
+      </div>
     </header>
     <main id="main" class="acp-content"></main>
   </div>
@@ -47,6 +54,8 @@
   </div>
 </div>
 <script src="/assets/tabler.min.js"></script>
+<script src="/assets/tabler-vector-world.min.js"></script>
+<script src="/assets/tabler-vector-map.min.js"></script>
 <script type="module" src="/assets/acp.js"></script>
 </body>
 </html>

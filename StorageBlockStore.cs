@@ -199,7 +199,7 @@ internal sealed partial class StorageBlockStore : IDisposable
     }
 
     internal StorageVolume Configure(Guid id, long? limit = null, long? reserve = null, StorageVolumeMode? mode = null,
-        long? systemReserve = null)
+        long? systemReserve = null, int? priority = null)
     {
         if (mode == StorageVolumeMode.Offline)
             throw new ArgumentException("Для отключения тома требуется проверка переноса блоков.");
@@ -212,7 +212,7 @@ internal sealed partial class StorageBlockStore : IDisposable
             var next = current with
             {
                 Limit = limit ?? current.Limit, Reserve = reserve ?? current.Reserve,
-                Mode = mode ?? current.Mode, SystemReserve = systemReserve ?? current.SystemReserve,
+                Mode = mode ?? current.Mode, SystemReserve = systemReserve ?? current.SystemReserve, Priority = priority ?? current.Priority,
                 DetachRequested = mode is null && current.DetachRequested
             };
             ValidateCapacity(next.Limit, next.Reserve);

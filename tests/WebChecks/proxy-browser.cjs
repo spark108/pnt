@@ -15,6 +15,16 @@ async function checkProxyPanel(url) {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url + '/proxy');
+    const appState=await (await page.request.get(url+'/api/state')).json();
+    const selectTarget=async id=>{
+      await page.locator('#target-toggle').click();
+      await page.locator('#target-menu [data-id="'+id+'"]').click();
+    };
+    await page.getByRole('heading',{name:'Группы прокси',exact:true}).waitFor();
+    assert.equal(await page.getByRole('switch',{name:'Проксирование'}).count(),0);
+    await selectTarget(appState.self);
+    await page.waitForURL(url+'/node/'+appState.self+'/proxy/groups');
+    await page.getByRole('link',{name:'Правила',exact:true}).click();
     await page.getByText('Правила ещё не добавлены.', { exact: true }).waitFor();
     const dialog = page.getByRole('dialog');
     const heading = name => dialog.getByRole('heading', { name, exact: true });
@@ -84,6 +94,7 @@ async function checkProxyPanel(url) {
     }
 
     await page.getByRole('link', { name: 'Группы', exact: true }).click();
+    await page.getByRole('link', { name: 'Группы кластера', exact: true }).click();
     await page.getByRole('button', { name: 'Создать группу', exact: true }).click();
     await dialog.getByLabel('Имя группы').fill('Рабочие ресурсы');
     await submit('Создать');
@@ -109,6 +120,15 @@ async function checkProxyPanel(url) {
     const nat = rows.filter({ hasText: 'NAT node' });
     await up(nat).click();
     await nat.getByText('Основной выход', { exact: true }).waitFor();
+    await selectTarget('bbbbbbbbbbbbbbbb');
+    await page.getByRole('heading',{name:'Выходы на узле Frankfurt',exact:true}).waitFor();
+    assert.equal(await frankfurt.count(),0);
+    assert.equal(await page.getByRole('button', { name: 'Добавить адреса', exact: true }).count(),0);
+    await page.getByRole('button',{name:'Добавить выход',exact:true}).click();
+    assert.equal(await dialog.getByLabel('Узел применения').inputValue(),'Frankfurt');
+    await submit('Отмена');
+    await closed();
+    await page.getByRole('link', { name: 'Группы кластера', exact: true }).click();
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.screenshot({ path: '.test-data/proxy-groups-desktop.png' });
     assert(await page.locator('.group-list').evaluate(list=>{
@@ -122,9 +142,11 @@ async function checkProxyPanel(url) {
     await page.getByText(/Создайте группу/).waitFor();
 
     await page.locator('#navigation').getByRole('link',{name:'Пробросы портов',exact:true}).click();
+    await selectTarget(appState.self);
+    await page.waitForURL(url+'/node/'+appState.self+'/forwards');
     await page.getByRole('button',{name:'Создать проброс',exact:true}).click();
-    const appState=await (await page.request.get(url+'/api/state')).json();
-    await dialog.locator('[name=inNode]').selectOption(appState.self);
+    assert.equal(await dialog.locator('[name=inNode]').inputValue(),appState.self);
+    assert.equal(await dialog.locator('[name=inNode]').isDisabled(),true);
     await dialog.locator('[name=outNode]').selectOption(appState.self);
     await dialog.locator('[name=inPort]').fill('48887');
     await dialog.locator('[name=destination]').fill('127.0.0.1');
@@ -137,7 +159,7 @@ async function checkProxyPanel(url) {
     await closed();
     await page.getByText(/48887/).first().waitFor({state:'hidden'});
     assert.deepEqual(errors, []);
-    console.log('PASS: Tabler proxy rules, validation, fallback priorities, groups, modal actions, mobile and TCP forwarding.');
+    console.log('PASS: Tabler target switching, proxy rules, validation, fallback priorities, cluster and node groups, modal actions, mobile and scoped TCP forwarding.');
   } finally {
     await browser.close();
   }

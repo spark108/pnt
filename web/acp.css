@@ -141,7 +141,53 @@ svg.icon {
 }
 #breadcrumb {
   font-weight:650;
+  min-width:0;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
 }
+.topbar-current,.topbar-controls,.target-dropdown { min-width:0; }
+.topbar-controls { display:flex; align-items:center; gap:12px; flex-shrink:0; }
+.target-trigger {
+  min-height:35px;
+  max-width:230px;
+  justify-content:flex-start;
+  background:#fff;
+  color:#253b58;
+}
+.target-trigger .icon { width:17px; height:17px; color:#47648e; flex:none; }
+.target-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.target-trigger::after { flex:none; }
+.target-menu { width:min(286px,calc(100vw - 32px)); padding:6px; }
+.target-node-list { max-height:min(338px,calc(100dvh - 152px)); overflow:auto; }
+.target-menu .dropdown-item {
+  min-height:40px;
+  display:grid;
+  grid-template-columns:20px minmax(0,1fr) 16px;
+  align-items:center;
+  gap:8px;
+  border-radius:5px;
+  padding:7px 9px;
+  white-space:normal;
+}
+.target-menu .dropdown-item .icon { height:17px; width:17px; }
+.target-menu .dropdown-item[aria-current=true] { background:#eaf1ff; color:#214fae; font-weight:700; }
+.target-menu .dropdown-item:focus-visible { background:#f0f5ff; }
+.target-menu .target-child .icon { width:15px; height:15px; color:#788fae; }
+.target-menu .dropdown-header { padding:5px 9px; color:var(--muted); }
+.target-menu .dropdown-divider { margin-block:5px; }
+.node-detail-aside { display:grid; align-content:start; gap:16px; min-width:0; }
+.node-location-map {
+  height:220px;
+  border-radius:0;
+  background:#f5f8fd;
+  --tblr-vector-map-region-fill:#d7e3f3;
+  --tblr-vector-map-region-stroke:#f5f8fd;
+  --tblr-vector-map-color:#2d60cf;
+}
+.node-location-caption { display:flex; justify-content:space-between; gap:8px; color:var(--muted); padding-block:9px; }
+.target-groups .address-chip { padding:6px 8px; }
+.cluster-settings-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:16px; }
 .crumb-prefix {
   color:var(--muted);
   font-weight:500;
@@ -885,10 +931,18 @@ svg.icon {
   .page-intro>div {
     min-width:0;
   }
-  .acp-topbar .connection-label {
-    max-width:60%;
-    font-size:11px;
+  .topbar-controls { gap:8px; }
+  .target-trigger { max-width:min(150px,38vw); }
+  .acp-topbar .connection-label { background:none; padding:0; }
+  .connection-label span {
+    position:absolute;
+    width:1px;
+    height:1px;
+    overflow:hidden;
+    clip-path:inset(50%);
   }
+  .cluster-settings-grid { grid-template-columns:minmax(0,1fr); }
+  .node-location-map { height:185px; }
   .quick-link.card {
     min-height:60px;
   }

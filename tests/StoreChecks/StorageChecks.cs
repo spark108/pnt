@@ -115,6 +115,7 @@ static class StorageChecks
         await CheckVolumeBalancing(root, device.Space().AllocationUnit);
         await CheckFileCoverage(root);
         await CheckAreaStatus(root);
+        await CheckWebAdministration(root);
         var domain = Guid.NewGuid();
         var sample = Enumerable.Range(0, 900_000).Select(i => (byte)(i % 251)).ToArray();
         StorageVolume a, b;
@@ -863,6 +864,73 @@ static class StorageChecks
             catch (UnauthorizedAccessException) { return; }
             throw new Exception("An unauthorized system write succeeded.");
         }
+    }
+
+    static async Task CheckWebAdministration(string root)
+    {
+        const string self = "0000000000000001";
+        const string peer = "0000000000000002";
+        var folder = Directory.CreateDirectory(Path.Combine(root, "web-administration")).FullName;
+        var frozen = false;
+        using var storage = new StorageControl(folder, self, installationDirectory: folder, auditReadOnly: () => frozen);
+        Task<JsonElement?> Mutate(WebStorageMutation command) =>
+            storage.ApplyWebStorage(JsonSerializer.SerializeToElement(command, App.Json), null, default);
+        JsonElement Read(WebStorageRead request) => storage.ReadWebStorage(request, default);
+        async Task RejectMutation(WebStorageMutation request)
+        {
+            try { await Mutate(request); }
+            catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException) { return; }
+            throw new Exception("Invalid Web Storage mutation unexpectedly succeeded.");
+        }
+
+        var created = (await Mutate(new("area-create", Name: "projects", Policy: "balanced", Minimum: 1, Target: 3)))!
+            .Value.Deserialize<StorageArea>(App.Json)!;
+        var detail = Read(new("area", Area: created.Id)).Deserialize<WebStorageArea>(App.Json)!;
+        Require(detail.CanRemove && detail.Policy == "balanced" && detail.Target == 3,
+            "ACP area creation omitted the custom policy or empty-area state.");
+        await Mutate(new("member-admit", Area: created.Id, Member: peer));
+        Require(Read(new("area", Area: created.Id)).GetProperty("members").EnumerateArray()
+            .Select(member => member.GetString()).SequenceEqual([self, peer]), "ACP area detail omitted membership.");
+        await Mutate(new("member-revoke", Area: created.Id, Member: peer));
+        await RejectMutation(new("area-remove", Area: StorageMetadata.General));
+        await RejectMutation(new("area-policy", Area: StorageMetadata.SystemArea, Policy: "capacity"));
+
+        var secondary = Directory.CreateDirectory(Path.Combine(folder, "secondary")).FullName;
+        var volume = (await Mutate(new("volume-add", Path: secondary, Limit: 10_000_000,
+            Priority: 5)))!.Value.Deserialize<StorageVolume>(App.Json)!;
+        await Mutate(new("balance", Mode: "priority"));
+        await Mutate(new("volume-change", Volume: volume.Id, Limit: 0, Priority: 8));
+        var volumes = Read(new("volumes"));
+        var reported = volumes.GetProperty("volumes").EnumerateArray().Single(item => item.GetProperty("id").GetGuid() == volume.Id);
+        Require(volumes.GetProperty("balance").GetString() == "priority" && reported.GetProperty("limit").GetInt64() == long.MaxValue &&
+            reported.GetProperty("priority").GetInt32() == 8 && reported.GetProperty("state").GetString() == "read-write",
+            "ACP volume configuration differs from core volume state.");
+        await RejectMutation(new("volume-change", Volume: volume.Id, Mode: "offline", Reserve: 1));
+
+        var first = await storage.UseFilesAsync(async files =>
+        {
+            files.Mkdir("projects", "/reports");
+            var version = await files.Write("projects", "/reports/data.bin", new MemoryStream([1, 2, 3]), null, default);
+            await files.Write("projects", "/second.bin", new MemoryStream([4, 5, 6]), null, default);
+            await files.Write("general", "/third.bin", new MemoryStream([1, 2, 3]), null, default);
+            return files.InspectBlocks(version.File, version.Id, 0).Single().Extent.Hash;
+        }, default);
+        var page = Read(new("blocks", Area: created.Id, Volume: volume.Id, Limit: 1)).Deserialize<WebStorageBlocks>(App.Json)!;
+        var next = Read(new("blocks", Area: created.Id, Volume: volume.Id, After: page.Next, Limit: 1))
+            .Deserialize<WebStorageBlocks>(App.Json)!;
+        Require(page.Items is [{ Volumes: [var found] }] && found == volume.Id && page.Next is not null &&
+            next.Items.Length == 1 && next.Items[0].Hash != page.Items[0].Hash && next.Next is null,
+            "ACP volume inventory did not paginate unique blocks in the selected area.");
+        var block = Read(new("block", Area: created.Id, Hash: first));
+        Require(block.GetProperty("files")[0].GetProperty("path").GetString() == "/reports/data.bin" &&
+            block.GetProperty("size").GetInt32() == 3 && block.GetProperty("volumes").GetArrayLength() == 1,
+            "ACP block detail did not resolve the kernel's file reference and volume.");
+        Reject(() => Read(new("blocks", After: "bad cursor")));
+        await RejectMutation(new("area-remove", Area: created.Id));
+        frozen = true;
+        Require(Read(new("areas")).GetArrayLength() == 3, "ACP reads were incorrectly disabled by the local Storage audit.");
+        await RejectMutation(new("balance", Mode: "most-free"));
+        Console.WriteLine("PASS: ACP Storage administration, area guards and paginated physical block placement.");
     }
 
     static async Task CheckFileSystem(StorageBlockStore blocks)

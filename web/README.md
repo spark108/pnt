@@ -1,8 +1,9 @@
 # PNT ACP
 
 The Tabler single-page application is served from `/`. Its overview, node list,
-routes, globe, proxy rules and groups, and TCP forwards have separate URLs.
-Development sources are `index.html`, `acp.css`, `acp.js`, and `acp-globe.js`.
+routes, globe, proxy rules and groups, TCP forwards, and Storage have separate URLs.
+Development sources include `index.html`, `acp.js`, `acp-globe.js`,
+`acp-storage.js`, and the associated stylesheets.
 The bundled Tabler CSS and JavaScript are served from the same node. The current
 ACP requires no npm build. The React proxy assets are kept for older bundles.
 
@@ -28,6 +29,18 @@ local mappings are visible through the local mount and CLI.
 Run the WebChecks server described below and use
 `node tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright
 available to verify proxy rules, groups, and TCP forward dialogs.
+
+The selector in the header switches between the cluster and an individual
+node. The cluster Storage section shows areas, replication policy, statistics,
+and node access. Choose a node to manage its volumes and inspect its local
+blocks by area or volume. Block details show local volume paths, known remote
+holders, and available file references. Remote Storage reads and changes use
+signed coordinator operations. Refresh Storage from the toolbar after a
+background operation or if a node was temporarily unavailable.
+
+With the same test server, run
+`node tests/WebChecks/storage-browser.cjs <printed-BROWSER_URL>` to exercise
+area management and inspect a real block created by the fixture.
 
 # Globe assets
 

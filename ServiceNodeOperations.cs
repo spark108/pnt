@@ -12,6 +12,14 @@ sealed partial class Service
     {
         if (operation.Target != id)
             throw new UnauthorizedAccessException("Операция предназначена другому узлу PNT.");
+        if (operation.Kind == WebStorage.ReadOperation)
+        {
+            var request = operation.Payload?.Deserialize<WebStorageRead>(App.Json) ??
+                throw new ArgumentException("Не указаны параметры чтения PNT Storage.");
+            if (WebStorage.IsClusterRead(request) && WebStorage.ClusterTarget(db, id) != id)
+                throw new UnauthorizedAccessException("Сведения об областях предоставляет координатор PNT.");
+            return Storage?.ReadWebStorage(request, token) ?? throw new IOException("PNT Storage недоступно на узле.");
+        }
         if (Migration?.ReadOnly == true || Rollout?.ReadOnly == true)
             throw new IOException("Управление узлом приостановлено на время обновления PNT.");
 
@@ -28,6 +36,11 @@ sealed partial class Service
                 return await VpnControl.ApplyCoordinatedInstall(db, operation.Payload, token, Rollout);
             case WebPanel.NodeLocationOperation:
                 return WebPanel.ApplyNodeLocation(db, operation);
+            case WebStorage.Operation:
+                if (WebStorage.IsClusterMutation(operation.Payload) && WebStorage.ClusterTarget(db, id) != id)
+                    throw new UnauthorizedAccessException("Настройки областей меняет координатор PNT.");
+                return await (Storage ?? throw new IOException("PNT Storage недоступно на узле."))
+                    .ApplyWebStorage(operation.Payload, storageNetwork, token);
             case NodeManagement.PruneOperation when operation.Payload is { ValueKind: JsonValueKind.String } node:
                 if (Migration?.Current?.Configuration is not { Mode: CoordinatorState.Ready } current ||
                     current.Coordinator != id || !Migration.SystemWrites)
