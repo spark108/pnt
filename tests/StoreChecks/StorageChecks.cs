@@ -103,6 +103,13 @@ static class StorageChecks
         var second = Directory.CreateDirectory(Path.Combine(root, "volume-b")).FullName;
         var mount = Directory.CreateDirectory(Path.Combine(root, "mount")).FullName;
         using var device = StorageDisk.Open(root);
+        if (OperatingSystem.IsLinux() && new DriveInfo(root).DriveFormat.Equals("btrfs", StringComparison.OrdinalIgnoreCase))
+        {
+            const string prefix = "linux:9123683e:";
+            Require(device.SupportsBlocks && device.Identity.StartsWith(prefix, StringComparison.Ordinal) &&
+                Guid.TryParseExact(device.Identity[prefix.Length..], "N", out var fsid) && fsid != Guid.Empty,
+                "Btrfs must support blocks and use the full filesystem UUID for shared capacity.");
+        }
         if (!device.SupportsBlocks)
         {
             Console.WriteLine("PASS: FastCDC. SKIP: set PNT_STORAGE_TEST_DIR to a local durable filesystem for block checks.");
