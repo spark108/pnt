@@ -18,6 +18,7 @@ internal sealed class StorageDisk : IDisposable
     static readonly int NoFollow = ArmDirectoryFlags ? 0x8000 : 0x20000;
     const int CloseOnExec = 0x80000;
     const int AtCurrentDirectory = -100;
+    const long BtrfsMagic = 0x9123683e;
     const UnixFileMode PrivateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     readonly SafeFileHandle handle;
     readonly string path;
@@ -34,9 +35,19 @@ internal sealed class StorageDisk : IDisposable
         this.path = path;
         this.handle = handle;
         Root = "/proc/self/fd/" + handle.DangerousGetHandle();
-        Identity = $"linux:{stats.Type:x}:{stats.Id0:x8}{stats.Id1:x8}";
         Location = LinuxLocation(handle, path);
-        // Debian ext filesystems and XFS use the native fsync/rename contract.
+        if (stats.Type == BtrfsMagic)
+        {
+            // statfs can report a different ID for each subvolume. All of them
+            // share the same space and must share the disk reservation budget.
+            BtrfsFsInfo info = default;
+            if (ioctl(handle, BtrfsIocFsInfo, ref info) != 0) throw NativeError(path);
+            // Keep the on-disk UUID byte order rather than Guid's mixed-endian text format.
+            Identity = $"linux:{stats.Type:x}:{Convert.ToHexStringLower(info.Fsid.ToByteArray())}";
+            SupportsBlocks = info.Fsid != Guid.Empty;
+            return;
+        }
+        Identity = $"linux:{stats.Type:x}:{stats.Id0:x8}{stats.Id1:x8}";
         SupportsBlocks = stats.Type is 0xef53 or 0x58465342 && (stats.Id0 != 0 || stats.Id1 != 0);
     }
 
@@ -233,6 +244,14 @@ internal sealed class StorageDisk : IDisposable
         public long NameLength, FragmentSize, Flags, Spare0, Spare1, Spare2, Spare3;
     }
 
+    // linux/btrfs.h: _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args) on x64 and arm64.
+    const uint BtrfsIocFsInfo = 0x8400941f;
+    [StructLayout(LayoutKind.Explicit, Size = 1024)]
+    struct BtrfsFsInfo
+    {
+        [FieldOffset(16)] public Guid Fsid;
+    }
+
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     struct LinuxStatx
     {
@@ -246,6 +265,7 @@ internal sealed class StorageDisk : IDisposable
 
     [DllImport("libc", SetLastError = true)] static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
     [DllImport("libc", SetLastError = true)] static extern int fstatfs(SafeFileHandle handle, out LinuxStatFs value);
+    [DllImport("libc", SetLastError = true)] static extern int ioctl(SafeFileHandle handle, nuint request, ref BtrfsFsInfo info);
     [DllImport("libc", SetLastError = true)] static extern int statx(SafeFileHandle handle, string path, int flags, uint mask, out LinuxStatx value);
     [DllImport("libc", SetLastError = true)] static extern int fsync(SafeFileHandle handle);
     [DllImport("libc")] static extern uint geteuid();
