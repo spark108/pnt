@@ -413,6 +413,23 @@ static class WebChecks
                     return await response.Content.ReadFromJsonAsync<JsonElement>();
                 }
             }
+            // The coordinator can commit a change before its acknowledgement is lost.
+            const string unconfirmedGroup = "Confirmation lost";
+            var previousGroupChanged = proxy.GroupChanged;
+            proxy.GroupChanged = () => throw new OperationCanceledException();
+            try
+            {
+                using var response = await client.PostAsJsonAsync(proxyGroups, new { name = unconfirmedGroup });
+                Assert(response.StatusCode == HttpStatusCode.ServiceUnavailable, "A lost proxy confirmation must return HTTP 503");
+                var warning = await response.Content.ReadFromJsonAsync<JsonElement>();
+                Assert(warning.GetProperty("outcomeUnknown").GetBoolean() &&
+                    !string.IsNullOrWhiteSpace(warning.GetProperty("error").GetString()), "Missing proxy confirmation warning");
+            }
+            finally { proxy.GroupChanged = previousGroupChanged; }
+            var saved = await client.GetFromJsonAsync<JsonElement>(proxyGroups);
+            Assert(saved.GetProperty("groups").EnumerateArray().Count(g => g.GetProperty("name").GetString() == unconfirmedGroup) == 1,
+                "The saved group must be visible after a lost confirmation without replaying the POST");
+            await ProxySnapshot(await client.DeleteAsync(proxyGroups + "?group=" + Uri.EscapeDataString(unconfirmedGroup)));
             var created = await ProxySnapshot(await client.PostAsJsonAsync(proxyGroups, new { name = managedGroup }));
             Assert(created.GetProperty("groups")[0].GetProperty("name").GetString() == managedGroup, "Group not created in the web panel");
             var groupAddresses = proxyGroups + "/addresses" + groupQuery;

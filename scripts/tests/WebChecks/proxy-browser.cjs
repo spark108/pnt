@@ -31,7 +31,39 @@ async function checkProxyPanel(url) {
     const submit = name => dialog.getByRole('button', { name, exact: true }).click();
     const closed = () => dialog.waitFor({ state: 'hidden' });
     const toggle = page.getByRole('switch', { name: 'Проксирование' });
-    await toggle.check();
+    // Lose the response only after the real test server has accepted the write.
+    const loseConfirmation = async (action, mode='disconnect') => {
+      await page.evaluate(mode => {
+        const original=window.fetch;
+        window.proxyProbe={writes:0,reads:0};
+        window.fetch=async (url,options)=>{
+          if(!String(url).startsWith('/api/proxy'))return original(url,options);
+          if(options?.method==='GET'){
+            window.proxyProbe.reads++;
+            return original(url,options);
+          }
+          window.proxyProbe.writes++;
+          if(mode==='undelivered')throw new TypeError('Failed to fetch');
+          const response=await original(url,options);
+          if(!response.ok)return response;
+          await response.text();
+          if(mode==='timeout')return Response.json({outcomeUnknown:true},{status:503});
+          throw new TypeError('Failed to fetch');
+        };
+        window.restoreFetch=()=>{window.fetch=original;};
+      },mode);
+      try{
+        await action();
+        if(mode==='undelivered'){
+          await page.locator('#toast-message').filter({hasText:/Не удалось подтвердить изменение/}).waitFor();
+        }
+        await page.waitForFunction(()=>window.proxyProbe.writes && window.proxyProbe.reads>=2);
+        assert.equal(await page.evaluate(()=>window.proxyProbe.writes),1);
+      }finally{await page.evaluate(()=>window.restoreFetch());}
+    };
+    await loseConfirmation(()=>toggle.click(),'undelivered');
+    assert.equal(await toggle.isChecked(),false);
+    await loseConfirmation(()=>toggle.click());
     await page.getByText(/Включено · активно 0 из 0/).waitFor();
     await toggle.uncheck();
     await page.getByText('Выключено', { exact: true }).waitFor();
@@ -62,7 +94,7 @@ async function checkProxyPanel(url) {
     await submit('Добавить');
     await closed();
     await london.getByText('Резервный выход', { exact: true }).waitFor();
-    await up(london).click();
+    await loseConfirmation(()=>up(london).click());
     await london.getByText('Основной выход', { exact: true }).waitFor();
     assert(await up(london).isDisabled() && await down(frankfurt).isDisabled());
 
@@ -114,11 +146,11 @@ async function checkProxyPanel(url) {
       await submit('Назначить');
       await closed();
     }
-    await assign('bbbbbbbbbbbbbbbb');
+    await loseConfirmation(()=>assign('bbbbbbbbbbbbbbbb'),'timeout');
     await assign('cccccccccccccccc','bbbbbbbbbbbbbbbb');
     await assign('dddddddddddddddd','bbbbbbbbbbbbbbbb');
     const nat = rows.filter({ hasText: 'NAT node' });
-    await up(nat).click();
+    await loseConfirmation(()=>up(nat).click());
     await nat.getByText('Основной выход', { exact: true }).waitFor();
     await selectTarget('bbbbbbbbbbbbbbbb');
     await page.getByRole('heading',{name:'Выходы на узле Frankfurt',exact:true}).waitFor();

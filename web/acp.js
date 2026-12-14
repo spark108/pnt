@@ -128,11 +128,24 @@ async function request(path,{method='GET',body,signal}={}) {
     headers['X-PNT-CSRF']=state.csrfToken||proxyData.csrfToken;
   }
   if(body!==undefined)headers['Content-Type']='application/json';
-  const response=await fetch(path,{method,headers,body:body===undefined?undefined:JSON.stringify(body),signal,cache:'no-store'});
-  const data=await response.json().catch(()=>null);
+  const payload=body===undefined?undefined:JSON.stringify(body);
+  let response,data;
+  try{
+    response=await fetch(path,{method,headers,body:payload,signal,cache:'no-store'});
+    data=await response.json();
+  }catch(cause){
+    if(signal?.aborted)throw cause;
+    if(!response||response.ok){
+      const error=new Error(method==='GET'?'Не удалось получить данные панели.':
+        'Ответ потерян. Проверьте состояние перед повтором операции.',{cause});
+      error.outcomeUnknown=method!=='GET';
+      throw error;
+    }
+  }
   if(!response.ok){
     const error=new Error(data?.error||(response.status===401?'Требуется вход в панель PNT.':'Ошибка HTTP '+response.status));
     error.status=response.status;
+    error.outcomeUnknown=data?.outcomeUnknown===true;
     throw error;
   }
   return data;
@@ -968,6 +981,69 @@ async function refreshProxy() {
   }
 }
 
+// A TAP/DNS change may close the browser connection after the write.
+// Read back the original target. Never replay a mutation (especially a priority swap).
+function proxyChangeConfirmed(url,method,body,before,after) {
+  const params=url.searchParams, path=url.pathname;
+  const target=body?.target??params.get('target'), exit=body?.exit??params.get('exit');
+  const remove=method==='DELETE';
+  const groupName=params.get('group')??body?.name;
+  const previous=before.groups.find(g=>g.name===groupName);
+  const current=after.groups.find(g=>g.name===groupName);
+  if(path==='/api/proxy/groups')return remove?!!previous&&!current:!previous&&!!current;
+
+  function exitsMatch(oldList,newList){
+    const from=oldList.indexOf(exit), to=newList.indexOf(exit);
+    if(remove)return from>=0&&to<0;
+    if(!path.includes('/priority/'))return from<0&&to>=0;
+    const adjacent=from+(path.endsWith('/up')?-1:1);
+    return from>=0&&to>=0&&to===adjacent&&newList[from]===oldList[adjacent];
+  }
+
+  if(groupName){
+    if(!previous||current?.id!==previous.id)return false;
+    if(path.endsWith('/addresses')){
+      const addresses=(body?.address??params.get('address')).split(',').map(a=>a.trim().toLowerCase());
+      return addresses.some(a=>previous.addresses.includes(a)===remove)&&
+        addresses.every(a=>current.addresses.includes(a)!==remove);
+    }
+    const exits=g=>g.targets.find(t=>t.node===target)?.exits??[];
+    return exitsMatch(exits(previous),exits(current));
+  }
+  if(before.node?.id!==target||after.node?.id!==target||!after.status||after.status.error)return false;
+  if(path.endsWith('/enabled')){
+    const {enabled,active,destinations}=after.status;
+    return before.status.enabled!==enabled&&enabled===body.enabled&&
+      (enabled?active===destinations:active===0);
+  }
+  const destinations=(body?.destination??params.get('destination')).split(',');
+  return destinations.every(value=>{
+    const exits=s=>s.status.rules.filter(r=>!r.group&&r.destination===value.trim().toLowerCase())
+      .sort((a,b)=>a.priority-b.priority).map(r=>r.exit);
+    return exitsMatch(exits(before),exits(after));
+  });
+}
+
+async function confirmProxyChange(path,method,body,before) {
+  const url=new URL(path,location.origin);
+  const read=url.pathname.startsWith('/api/proxy/groups')?proxyUrl('/groups'):
+    proxyUrl('',{target:url.searchParams.get('target')});
+  const deadline=AbortSignal.timeout(15000);
+  for(const delay of [200,500,1000,2000,3000,3500]){
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    if(deadline.aborted)break;
+    let snapshot;
+    try{snapshot=await request(read,{signal:deadline});}
+    catch(error){
+      if(error.status&&error.status<500)throw error;
+      continue;
+    }
+    if(snapshot.status?.error)throw new Error(snapshot.status.error);
+    if(proxyChangeConfirmed(url,method,body,before,snapshot))return snapshot;
+  }
+  throw new Error('Не удалось подтвердить изменение прокси. Проверьте настройки перед повтором.');
+}
+
 async function changeProxy(path,method,body,success) {
   if(mutation)throw new Error('Дождитесь завершения текущей операции.');
   mutation=true;
@@ -975,7 +1051,13 @@ async function changeProxy(path,method,body,success) {
   proxyRequest=null;
   updateProxy();
   try{
-    const result=await request(path,{method,body});
+    const before=proxyData;
+    let result;
+    try{result=await request(path,{method,body});}
+    catch(error){
+      if(!error.outcomeUnknown||!before)throw error;
+      result=await confirmProxyChange(path,method,body,before);
+    }
     showToast(success);
     return result;
   }finally{

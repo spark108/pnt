@@ -362,6 +362,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             return Results.Json(ProxySnapshot(currentNode, await control.Status(currentNode.Id, token)));
         }
         catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        { return Results.Json(new { error = "Не удалось получить состояние прокси вовремя." }, statusCode: 503); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
         { return Results.Json(new { error = error.Message }, statusCode: 503); }
     }
@@ -385,6 +387,15 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
         return new { status, csrfToken, self = db.Self()?.Id, node = currentNode is null ? null : new { currentNode.Id, currentNode.Name }, nodes, exits, groups };
     }
 
+    static bool ProxyConfirmationLost(Exception error, CancellationToken token) =>
+        !token.IsCancellationRequested && error is OperationCanceledException or TimeoutException or SocketException or AuthenticationException;
+
+    static IResult ProxyOutcomeUnknown() => Results.Json(new
+    {
+        error = "Не удалось получить подтверждение изменения прокси. Проверьте текущее состояние перед повтором.",
+        outcomeUnknown = true
+    }, statusCode: StatusCodes.Status503ServiceUnavailable);
+
     async Task<IResult> ChangeProxyGroup(Message request, CancellationToken token)
     {
         try
@@ -393,6 +404,7 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
             return await ProxyState(null, token);
         }
         catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        catch (Exception e) when (ProxyConfirmationLost(e, token)) { return ProxyOutcomeUnknown(); }
         catch (IOException e) { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 
@@ -420,7 +432,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
                 return Results.Json(await control.Status(node.Id, token));
             }
             catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
+            catch (Exception e) when (ProxyConfirmationLost(e, token)) { return ProxyOutcomeUnknown(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             { return Results.Json(new { error = e.Message }, statusCode: 409); }
         }
         if (action == "add" && db.Resolve(exit)?.Id != exit)
@@ -432,7 +445,8 @@ sealed class WebPanel(Store db, X509Certificate2 cert, ProxyService proxy, int l
     {
         try { return Results.Json(await ProxyTarget().Change(target, action, destination, exit, token)); }
         catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or SocketException or AuthenticationException or TimeoutException)
+        catch (Exception e) when (ProxyConfirmationLost(e, token)) { return ProxyOutcomeUnknown(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { return Results.Json(new { error = e.Message }, statusCode: 409); }
     }
 

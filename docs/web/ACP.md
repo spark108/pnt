@@ -35,6 +35,13 @@ file. Only cluster-readable registrations appear under
 corresponding local device through the authenticated PNT transport. Private
 local mappings are visible through the local mount and CLI.
 
+If a proxy change loses its response or the API returns HTTP 503 with
+`outcomeUnknown: true`, the ACP reads the original node or group settings
+again and checks for the requested change. It never resends the write.
+For a priority change, it verifies that the two adjacent exits swapped
+places. If the panel cannot confirm the result, check the current settings
+before trying again.
+
 Run the WebChecks server described below and use
 `node scripts/tests/WebChecks/proxy-browser.cjs <printed-BROWSER_URL>` with Playwright
 available to verify proxy rules, groups, and TCP forward dialogs.
