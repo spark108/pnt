@@ -221,7 +221,9 @@ pnt web off
 
 TCP streams travel through PNT routes to a node or an external IP reached from the exit. The web interface also selects entry/exit addresses and interfaces. UDP forwarding and a general L3 network are not implemented.
 
-`web on` asks for a password and synchronizes settings across the cluster. Open `https://<node-ip>:8016/`, username `admin`; disabling clears the password. A generated certificate is used. The full-window globe shows geolocated nodes, direct links/latency, VPN markers and selected routes. Locations support manual overrides. A collapsible sidebar, node rename/properties menus and a forwarding page provide management.
+`web on` asks for a password and synchronizes settings across the cluster. Open `https://<node-ip>:8016/`, username `admin`; disabling clears the password. On a cluster node, the panel requires a certificate from the PNT CA. The full-window globe shows geolocated nodes, direct links/latency, VPN markers and selected routes. Locations support manual overrides. A collapsible sidebar, node rename/properties menus and a forwarding page provide management.
+
+If port 8016 is listening but the TLS handshake fails, run `pnt pki status`. If the CA reports insufficient Storage space, use `pnt storage volume list` and `pnt storage status` to check writable volumes, quotas and reserves. PNT 1.1.6 supports Linux Btrfs block storage. Subvolumes with the same filesystem UUID share free space and reservations.
 
 ```sh
 pnt cesium token
